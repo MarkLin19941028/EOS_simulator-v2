@@ -38,7 +38,7 @@ def _build_viridis_rgb_lut() -> NDArray[np.uint8]:
     n_stops = len(_VIRIDIS_STOPS)
     for k in range(256):
         pos = (k / 255.0) * (n_stops - 1)
-        lo = min(n_stops - 2, int(math.floor(pos)))
+        lo = min(n_stops - 2, math.floor(pos))
         frac = pos - lo
         c0 = _VIRIDIS_STOPS[lo]
         c1 = _VIRIDIS_STOPS[lo + 1]
@@ -64,7 +64,7 @@ _RING_BGR = (74, 67, 61)  # rgba(150,170,190,0.25) over #23252a
 
 
 def _load_mono_font(size_px: int) -> tuple[ImageFont.ImageFont | ImageFont.FreeTypeFont, bool]:
-    size = max(8, int(size_px))
+    size = max(8, size_px)
     candidates: list[Path] = []
     try:
         import matplotlib
@@ -91,7 +91,7 @@ def _load_mono_font(size_px: int) -> tuple[ImageFont.ImageFont | ImageFont.FreeT
 
 
 def _load_sans_font(size_px: int) -> tuple[ImageFont.ImageFont | ImageFont.FreeTypeFont, bool]:
-    size = max(8, int(size_px))
+    size = max(8, size_px)
     candidates: list[Path] = []
     try:
         import matplotlib
@@ -144,7 +144,7 @@ class _Viewport:
         return self.cy_px - (y - self.cy_world) * self.scale
 
     def to_pt(self, x: float, y: float) -> tuple[int, int]:
-        return int(round(self.to_x(x))), int(round(self.to_y(y)))
+        return round(self.to_x(x)), round(self.to_y(y))
 
 
 def _sample_payload_at_time(payload: dict[str, Any], t: float) -> dict[str, Any]:
@@ -284,9 +284,9 @@ def _draw_notch_bgr(
     for x0, y0 in pts_world:
         xw = x0 * c - y0 * s
         yw = x0 * s + y0 * c
-        pts_px.append([int(round(vp.to_x(xw))), int(round(vp.to_y(yw)))])
+        pts_px.append([round(vp.to_x(xw)), round(vp.to_y(yw))])
     poly = np.array(pts_px, dtype=np.int32).reshape((-1, 1, 2))
-    thick = max(1, int(round(max(1.3, vp.scale * 1.4))))
+    thick = max(1, round(max(1.3, vp.scale * 1.4)))
     cv2.polylines(img_bgr, [poly], isClosed=True, color=_CYAN_BGR, thickness=thick, lineType=cv2.LINE_AA)
 
 
@@ -356,12 +356,12 @@ def _draw_dashed_circle_bgr(
     if radius_px <= 1.0:
         return
     circumference = 2.0 * math.pi * radius_px
-    n_seg = max(12, int(round(circumference / max(2.0, 2.0 * dash_px))))
+    n_seg = max(12, round(circumference / max(2.0, 2.0 * dash_px)))
     for s_idx in range(n_seg):
         a0 = (2.0 * math.pi * s_idx) / n_seg
         a1 = (2.0 * math.pi * (s_idx + 0.5)) / n_seg
-        p0 = (int(round(cx + radius_px * math.cos(a0))), int(round(cy + radius_px * math.sin(a0))))
-        p1 = (int(round(cx + radius_px * math.cos(a1))), int(round(cy + radius_px * math.sin(a1))))
+        p0 = (round(cx + radius_px * math.cos(a0)), round(cy + radius_px * math.sin(a0)))
+        p1 = (round(cx + radius_px * math.cos(a1)), round(cy + radius_px * math.sin(a1)))
         cv2.line(img_bgr, p0, p1, color_bgr, thickness=thickness, lineType=cv2.LINE_AA)
 
 
@@ -395,7 +395,7 @@ def _validate_video_params(
         raise ValueError(f"playback_speed must be > 0, got {playback_speed}")
     if fps <= 0.0:
         raise ValueError(f"output_fps must be > 0, got {output_fps}")
-    w, h = int(frame_size[0]), int(frame_size[1])
+    w, h = frame_size[0], frame_size[1]
     if w <= 0 or h <= 0:
         raise ValueError(f"frame_size dimensions must be > 0, got {frame_size}")
     return speed, fps, w, h
@@ -405,7 +405,7 @@ def _build_sim_times(total_dur: float, speed: float, fps: float) -> list[float]:
     if total_dur <= 0.0:
         return [0.0]
     real_dur = total_dur / speed
-    n_frames = max(2, int(round(real_dur * fps)) + 1)
+    n_frames = max(2, round(real_dur * fps) + 1)
     sim_times = [min(total_dur, (k * speed) / fps) for k in range(n_frames)]
     if sim_times[-1] < total_dur - 1e-6:
         sim_times.append(total_dur)
@@ -519,15 +519,15 @@ def render_live_preview_video_mp4(
 
     # Pre-render static chamber grid background once
     bg_bgr = np.full((h, w, 3), _BG_BGR, dtype=np.uint8)
-    y_top_grid = int(round(vp.to_y(230.0)))
-    y_bot_grid = int(round(vp.to_y(-270.0)))
-    x_left_grid = int(round(vp.to_x(-340.0)))
-    x_right_grid = int(round(vp.to_x(340.0)))
+    y_top_grid = round(vp.to_y(230.0))
+    y_bot_grid = round(vp.to_y(-270.0))
+    x_left_grid = round(vp.to_x(-340.0))
+    x_right_grid = round(vp.to_x(340.0))
     for gx in range(-300, 301, 100):
-        px = int(round(vp.to_x(float(gx))))
+        px = round(vp.to_x(float(gx)))
         cv2.line(bg_bgr, (px, y_top_grid), (px, y_bot_grid), _GRID_BGR, thickness=1)
     for gy in range(-200, 201, 100):
-        py = int(round(vp.to_y(float(gy))))
+        py = round(vp.to_y(float(gy)))
         cv2.line(bg_bgr, (x_left_grid, py), (x_right_grid, py), _GRID_BGR, thickness=1)
 
     # Tick labels via Pillow
@@ -557,10 +557,10 @@ def render_live_preview_video_mp4(
     )
 
     ox, oy = vp.to_pt(0.0, 0.0)
-    r_px = max(2, int(round(r_mm * vp.scale)))
-    rim_thick = max(1, int(round(2.0 * scale_ui)))
-    center_dot_r = max(2, int(round(3.2 * scale_ui)))
-    arm_thick = max(2, int(round(4.6 * scale_ui)))
+    r_px = max(2, round(r_mm * vp.scale))
+    rim_thick = max(1, round(2.0 * scale_ui))
+    center_dot_r = max(2, round(3.2 * scale_ui))
+    arm_thick = max(2, round(4.6 * scale_ui))
 
     # Decode optional liquid film keyframes via typed PreviewFilmData
     film_gn = 0
@@ -663,7 +663,7 @@ def render_live_preview_video_mp4(
                     thickness=arm_thick,
                     lineType=cv2.LINE_AA,
                 )
-                tip_r = max(3, int(round((7.5 if is_act else 6.0) * scale_ui)))
+                tip_r = max(3, round((7.5 if is_act else 6.0) * scale_ui))
                 if is_act and is_spraying:
                     tip_col = _TIP_SPRAY_BGR
                 elif is_act:
@@ -725,7 +725,7 @@ def render_live_liquid_film_video_mp4(
     wafer = payload_dict.get("wafer") or {}
     r_mm = float(wafer.get("radius_mm", 150.0))
     vp = _Viewport(
-        int(round(plot_w)),
+        round(plot_w),
         h,
         -r_mm * 1.12,
         r_mm * 1.12,
@@ -736,33 +736,33 @@ def render_live_liquid_film_video_mp4(
 
     # Pre-render static wafer-frame grid, colorbar, and labels once
     bg_bgr = np.full((h, w, 3), _BG_BGR, dtype=np.uint8)
-    y_bot_grid = int(round(vp.to_y(-r_mm * 1.05)))
-    y_top_grid = int(round(vp.to_y(r_mm * 1.05)))
-    x_left_grid = int(round(vp.to_x(-r_mm * 1.05)))
-    x_right_grid = int(round(vp.to_x(r_mm * 1.05)))
+    y_bot_grid = round(vp.to_y(-r_mm * 1.05))
+    y_top_grid = round(vp.to_y(r_mm * 1.05))
+    x_left_grid = round(vp.to_x(-r_mm * 1.05))
+    x_right_grid = round(vp.to_x(r_mm * 1.05))
     ticks = (-100, -50, 0, 50, 100)
     for g in ticks:
         if abs(g) <= r_mm:
-            px = int(round(vp.to_x(float(g))))
+            px = round(vp.to_x(float(g)))
             cv2.line(bg_bgr, (px, y_top_grid), (px, y_bot_grid), _GRID_BGR, thickness=1)
-            py = int(round(vp.to_y(float(g))))
+            py = round(vp.to_y(float(g)))
             cv2.line(bg_bgr, (x_left_grid, py), (x_right_grid, py), _GRID_BGR, thickness=1)
 
-    cb_x = int(round(plot_w + 10.0 * scale_ui))
-    cb_w = max(6, int(round(14.0 * scale_ui)))
-    cb_top = int(round(44.0 * scale_ui))
-    cb_bot = int(round(float(h) - 24.0 * scale_ui))
-    cb_h = max(int(round(40.0 * scale_ui)), cb_bot - cb_top)
+    cb_x = round(plot_w + 10.0 * scale_ui)
+    cb_w = max(6, round(14.0 * scale_ui))
+    cb_top = round(44.0 * scale_ui)
+    cb_bot = round(float(h) - 24.0 * scale_ui)
+    cb_h = max(round(40.0 * scale_ui), cb_bot - cb_top)
     cb_bot = cb_top + cb_h
     steps = 64
     for si in range(steps):
         frac = 1.0 - (si / float(steps - 1))
-        lut_idx = min(255, max(0, int(round(frac * 255.0))))
+        lut_idx = min(255, max(0, round(frac * 255.0)))
         col_bgr = tuple(int(c) for c in _VIRIDIS_BGR_LUT[lut_idx])
-        y0_s = int(round(cb_top + (si / float(steps)) * cb_h))
-        y1_s = max(y0_s + 1, int(round(cb_top + ((si + 1) / float(steps)) * cb_h)))
+        y0_s = round(cb_top + (si / float(steps)) * cb_h)
+        y1_s = max(y0_s + 1, round(cb_top + ((si + 1) / float(steps)) * cb_h))
         cv2.rectangle(bg_bgr, (cb_x, y0_s), (cb_x + cb_w, y1_s), col_bgr, thickness=-1)
-    cv2.rectangle(bg_bgr, (cb_x, cb_top), (cb_x + cb_w, cb_bot), (80, 66, 58), thickness=max(1, int(round(scale_ui))))
+    cv2.rectangle(bg_bgr, (cb_x, cb_top), (cb_x + cb_w, cb_bot), (80, 66, 58), thickness=max(1, round(scale_ui)))
 
     tick_font, has_ttf_tick = _load_mono_font(round(10 * scale_ui))
     bg_pil = Image.fromarray(cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2RGB)).convert("RGBA")
@@ -809,8 +809,8 @@ def render_live_liquid_film_video_mp4(
     )
 
     ox, oy = vp.to_pt(0.0, 0.0)
-    r_px = max(2, int(round(r_mm * vp.scale)))
-    rim_thick = max(1, int(round(1.8 * scale_ui)))
+    r_px = max(2, round(r_mm * vp.scale))
+    rim_thick = max(1, round(1.8 * scale_ui))
 
     film_gn = 0
     film_times: list[float] = []
@@ -882,16 +882,16 @@ def render_live_liquid_film_video_mp4(
                         v_edges = (wet_grid[:, :-1] & dry_grid[:, 1:]) | (dry_grid[:, :-1] & wet_grid[:, 1:])
                         v_rows, v_cols = np.nonzero(v_edges)
                         for r_i, c_i in zip(v_rows.tolist(), v_cols.tolist()):
-                            ex = int(round(x0_disc + (c_i + 1) * cell_px))
-                            ey0 = int(round(y0_disc + r_i * cell_px))
-                            ey1 = int(round(y0_disc + (r_i + 1) * cell_px))
+                            ex = round(x0_disc + (c_i + 1) * cell_px)
+                            ey0 = round(y0_disc + r_i * cell_px)
+                            ey1 = round(y0_disc + (r_i + 1) * cell_px)
                             cached_front_segs.append(((ex, ey0), (ex, ey1)))
                         h_edges = (wet_grid[:-1, :] & dry_grid[1:, :]) | (dry_grid[:-1, :] & wet_grid[1:, :])
                         h_rows, h_cols = np.nonzero(h_edges)
                         for r_i, c_i in zip(h_rows.tolist(), h_cols.tolist()):
-                            ey = int(round(y0_disc + (r_i + 1) * cell_px))
-                            ex0 = int(round(x0_disc + c_i * cell_px))
-                            ex1 = int(round(x0_disc + (c_i + 1) * cell_px))
+                            ey = round(y0_disc + (r_i + 1) * cell_px)
+                            ex0 = round(x0_disc + c_i * cell_px)
+                            ex1 = round(x0_disc + (c_i + 1) * cell_px)
                             cached_front_segs.append(((ex0, ey), (ex1, ey)))
 
                     cached_film_idx = f_idx
@@ -912,7 +912,7 @@ def render_live_liquid_film_video_mp4(
                     )
 
                 if cached_front_segs:
-                    front_thick = max(1, int(round(max(1.5, 2.0 * scale_ui))))
+                    front_thick = max(1, round(max(1.5, 2.0 * scale_ui)))
                     for p0, p1 in cached_front_segs:
                         cv2.line(frame, p0, p1, (48, 59, 255), thickness=front_thick, lineType=cv2.LINE_AA)
 
@@ -922,14 +922,14 @@ def render_live_liquid_film_video_mp4(
             # Active Nozzle marker in wafer frame (no trajectory)
             if s["wx"] is not None and s["wy"] is not None and int(s["spray"]) == 1:
                 n_pt = vp.to_pt(float(s["wx"]), float(s["wy"]))
-                noz_r = max(3, int(round(5.8 * scale_ui)))
+                noz_r = max(3, round(5.8 * scale_ui))
                 cv2.circle(frame, n_pt, noz_r, (0, 149, 255), thickness=-1, lineType=cv2.LINE_AA)
                 cv2.circle(
                     frame,
                     n_pt,
                     noz_r,
                     (255, 255, 255),
-                    thickness=max(1, int(round(1.6 * scale_ui))),
+                    thickness=max(1, round(1.6 * scale_ui)),
                     lineType=cv2.LINE_AA,
                 )
 
@@ -959,7 +959,7 @@ def render_live_moving_pattern_png(
     image_size: tuple[int, int] = (840, 624),
 ) -> Path:
     """Export the final Moving Pattern (Wafer Frame) PNG matching the live Moving Pattern canvas."""
-    w, h = int(image_size[0]), int(image_size[1])
+    w, h = image_size[0], image_size[1]
     if w <= 0 or h <= 0:
         raise ValueError(f"image_size dimensions must be > 0, got {image_size}")
 
@@ -977,15 +977,15 @@ def render_live_moving_pattern_png(
 
     img: NDArray[np.uint8] = np.full((h, w, 3), _BG_BGR, dtype=np.uint8)
     ox, oy = vp.to_pt(0.0, 0.0)
-    r_px = max(2, int(round(r_mm * vp.scale)))
-    rim_thick = max(1, int(round(2.0 * scale_ui)))
+    r_px = max(2, round(r_mm * vp.scale))
+    rim_thick = max(1, round(2.0 * scale_ui))
 
     # Wafer disc + rim
     cv2.circle(img, (ox, oy), r_px, _WAFER_BGR, thickness=-1, lineType=cv2.LINE_AA)
     cv2.circle(img, (ox, oy), r_px, _CYAN_BGR, thickness=rim_thick, lineType=cv2.LINE_AA)
 
     # Faint dashed concentric rings at 50 mm and 100 mm
-    ring_thick = max(1, int(round(1.0 * scale_ui)))
+    ring_thick = max(1, round(1.0 * scale_ui))
     for ring_r in (50.0, 100.0):
         if ring_r < r_mm:
             _draw_dashed_circle_bgr(
@@ -999,17 +999,17 @@ def render_live_moving_pattern_png(
             )
 
     # Center dot & fixed notch at wafer angle 0
-    center_dot_r = max(2, int(round(3.2 * scale_ui)))
+    center_dot_r = max(2, round(3.2 * scale_ui))
     cv2.circle(img, (ox, oy), center_dot_r, _CYAN_BGR, thickness=-1, lineType=cv2.LINE_AA)
     _draw_notch_bgr(img, vp, r_mm, notch_depth, notch_half_w, 0.0)
 
     # Complete wafer-frame trajectory
     pat_x, pat_y, pat_break = _substep_wafer_trajectory(payload_dict)
-    traj_thick = max(1, int(round(1.9 * scale_ui)))
+    traj_thick = max(1, round(1.9 * scale_ui))
     if pat_x:
         seg_pts: list[list[int]] = []
         for idx, (wx_p, wy_p, brk) in enumerate(zip(pat_x, pat_y, pat_break)):
-            pt = [int(round(vp.to_x(wx_p))), int(round(vp.to_y(wy_p)))]
+            pt = [round(vp.to_x(wx_p)), round(vp.to_y(wy_p))]
             if (brk == 1 or idx == 0) and seg_pts:
                 if len(seg_pts) >= 2:
                     arr = np.array(seg_pts, dtype=np.int32).reshape((-1, 1, 2))
@@ -1030,7 +1030,7 @@ def render_live_moving_pattern_png(
         wy_e = float(s_end["wy"])
         r_noz_text = f"{math.hypot(wx_e, wy_e):.1f} mm"
         n_pt = vp.to_pt(wx_e, wy_e)
-        noz_r = max(3, int(round(5.8 * scale_ui)))
+        noz_r = max(3, round(5.8 * scale_ui))
         noz_col = _TIP_SPRAY_BGR if int(s_end["spray"]) == 1 else _TIP_ACT_BGR
         cv2.circle(img, n_pt, noz_r, noz_col, thickness=-1, lineType=cv2.LINE_AA)
         cv2.circle(
@@ -1038,7 +1038,7 @@ def render_live_moving_pattern_png(
             n_pt,
             noz_r,
             (255, 255, 255),
-            thickness=max(1, int(round(1.3 * scale_ui))),
+            thickness=max(1, round(1.3 * scale_ui)),
             lineType=cv2.LINE_AA,
         )
 

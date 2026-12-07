@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import py_compile
+from typing import Any
 
 import plotly.graph_objects as go
 import pytest
@@ -802,6 +803,7 @@ class TestPlotlyFigures:
         machine = MachineConfig.eos()
         cfg = SimConfig()
         film = compute_live_preview_film(recipe, machine, cfg, preview_grid_resolution=56)
+        assert film is not None
 
         tl = build_kinematics_timeline(recipe, machine, cfg)
         run_iv = next(iv for iv in tl.intervals if iv.state == ArmState.RUNNING_PROCESS)
@@ -853,7 +855,7 @@ class TestPlotlyFigures:
         assert "Generate Moving Pattern PNG & CSV" not in button_labels
         assert "Reset to POR.txt" not in button_labels
 
-        download_labels = [d.label for d in at.get("download_button")]
+        download_labels = [getattr(d, "label", "") for d in at.get("download_button")]
         assert "Download Recipe (v2 JSON)" not in download_labels
         assert "Download Video (.mp4)" not in download_labels
         assert "Download Moving Pattern (.png)" not in download_labels
@@ -874,7 +876,7 @@ class TestPlotlyFigures:
         monkeypatch.setattr(ui_app.sys, "platform", "darwin")
 
         # Selected path already containing extension
-        def _run_selected_ext(cmd, **kwargs):
+        def _run_selected_ext(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
             return subprocess.CompletedProcess(cmd, 0, stdout="/tmp/my_video.mp4\n", stderr="")
 
         monkeypatch.setattr(ui_app.subprocess, "run", _run_selected_ext)
@@ -885,7 +887,7 @@ class TestPlotlyFigures:
         assert chosen == Path("/tmp/my_video.mp4")
 
         # Selected path missing extension -> auto-appends .png
-        def _run_selected_noext(cmd, **kwargs):
+        def _run_selected_noext(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
             return subprocess.CompletedProcess(cmd, 0, stdout="/tmp/my_pattern\n", stderr="")
 
         monkeypatch.setattr(ui_app.subprocess, "run", _run_selected_noext)
@@ -896,7 +898,7 @@ class TestPlotlyFigures:
         assert chosen == Path("/tmp/my_pattern.png")
 
         # User canceled dialog (-128)
-        def _run_canceled(cmd, **kwargs):
+        def _run_canceled(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
             return subprocess.CompletedProcess(
                 cmd, 1, stdout="", stderr="execution error: User canceled. (-128)\n"
             )
@@ -909,7 +911,7 @@ class TestPlotlyFigures:
         assert chosen is None
 
         # osascript unavailable / failed unexpectedly
-        def _run_failed(cmd, **kwargs):
+        def _run_failed(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="osascript failed")
 
         monkeypatch.setattr(ui_app.subprocess, "run", _run_failed)

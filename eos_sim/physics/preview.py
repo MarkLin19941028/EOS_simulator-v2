@@ -103,7 +103,7 @@ class PreviewFilmData:
     def radial_frame(self, frame_idx: int) -> PreviewRadialFrame:
         """Decode and return the radial thickness statistics at the clamped keyframe index."""
         n_frames = max(1, len(self.times))
-        f_idx = max(0, min(n_frames - 1, int(frame_idx)))
+        f_idx = max(0, min(n_frames - 1, frame_idx))
         t_val = float(self.times[f_idx]) if self.times else 0.0
         decoded = self._decode_radial_arrays()
         if decoded is None:
@@ -644,15 +644,15 @@ def substep_wafer_trajectory(
     pat_break: list[int] = []
 
     for i in range(len(f_proc)):
-        spr = int(f_spray[i] or 0) == 1
+        spr = (f_spray[i] or 0) == 1
         cx = f_cx[i]
         cy = f_cy[i]
         if not (spr and cx is not None and cy is not None):
             continue
         cont = (
             i > 0
-            and int(f_spray[i - 1] or 0) == 1
-            and int(f_proc[i] or 0) == int(f_proc[i - 1] or 0)
+            and (f_spray[i - 1] or 0) == 1
+            and (f_proc[i] or 0) == (f_proc[i - 1] or 0)
             and f_cx[i - 1] is not None
             and f_cy[i - 1] is not None
         )
@@ -722,11 +722,11 @@ def compute_nozzle_coverage_series(
     covered = np.zeros((grid_size, grid_size), dtype=np.uint8)
     span_px = float(grid_size - 1)
     inv_diam = 1.0 / (2.0 * r_mm)
-    r_px = max(1, int(round(max(0.0, float(nozzle_radius_mm)) * inv_diam * span_px)))
+    r_px = max(1, round(max(0.0, float(nozzle_radius_mm)) * inv_diam * span_px))
 
     def to_px_wafer(wx: float, wy: float) -> tuple[int, int]:
-        px = int(round((wx + r_mm) * inv_diam * span_px))
-        py = int(round((r_mm - wy) * inv_diam * span_px))
+        px = round((wx + r_mm) * inv_diam * span_px)
+        py = round((r_mm - wy) * inv_diam * span_px)
         return px, py
 
     cov_series: list[float] = []
@@ -734,14 +734,14 @@ def compute_nozzle_coverage_series(
     prev_pt: tuple[int, int] | None = None
 
     for i in range(n):
-        spr = int(f_spray[i] or 0) == 1
+        spr = (f_spray[i] or 0) == 1
         cx = f_cx[i]
         cy = f_cy[i]
         if spr and cx is not None and cy is not None:
             cont = (
                 i > 0
-                and int(f_spray[i - 1] or 0) == 1
-                and int(f_proc[i] or 0) == int(f_proc[i - 1] or 0)
+                and (f_spray[i - 1] or 0) == 1
+                and (f_proc[i] or 0) == (f_proc[i - 1] or 0)
                 and f_cx[i - 1] is not None
                 and f_cy[i - 1] is not None
             )
@@ -760,12 +760,12 @@ def compute_nozzle_coverage_series(
                     cur_pt = to_px_wafer(wx, wy)
                     seg_steps = max(
                         1,
-                        int(math.ceil(math.hypot(cur_pt[0] - prev_pt[0], cur_pt[1] - prev_pt[1]) / max(1.0, r_px * 0.5))),
+                        math.ceil(math.hypot(cur_pt[0] - prev_pt[0], cur_pt[1] - prev_pt[1]) / max(1.0, r_px * 0.5)),
                     )
                     for s_idx in range(1, seg_steps + 1):
                         su = s_idx / seg_steps
-                        ix = int(round(prev_pt[0] + (cur_pt[0] - prev_pt[0]) * su))
-                        iy = int(round(prev_pt[1] + (cur_pt[1] - prev_pt[1]) * su))
+                        ix = round(prev_pt[0] + (cur_pt[0] - prev_pt[0]) * su)
+                        iy = round(prev_pt[1] + (cur_pt[1] - prev_pt[1]) * su)
                         _stamp_disk_numpy(covered, ix, iy, r_px, grid_size)
                     prev_pt = cur_pt
             else:

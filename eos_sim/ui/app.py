@@ -428,8 +428,8 @@ def _render_live_preview_section(
         {"recipe": recipe.to_dict(), "machine": machine.to_dict(), "cfg": cfg.to_dict()},
         sort_keys=True,
     )
-    fast_res = min(56, int(cfg.grid_resolution))
-    sim_res = int(cfg.grid_resolution)
+    fast_res = min(56, cfg.grid_resolution)
+    sim_res = cfg.grid_resolution
     fast_key = f"{base_key}|res={fast_res}"
     sim_key = f"{base_key}|res={sim_res}"
 
@@ -620,9 +620,9 @@ def _render_live_preview_section(
                 default_name = f"{safe_name}_radial_t{t_tag}.csv"
                 dialog_prompt = "Save Radial Profile CSV (.csv)"
 
-                def _export_csv(target: Path, _f_idx: int = f_idx) -> None:
+                def _export_csv(target: Path) -> None:
                     assert cached_film is not None
-                    rf = cached_film.radial_frame(_f_idx)
+                    rf = cached_film.radial_frame(f_idx)
                     export_preview_radial_csv(
                         target,
                         r_centers_mm=list(rf.r_centers_mm),

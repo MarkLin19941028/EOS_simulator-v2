@@ -1787,9 +1787,9 @@ def _get_live_preview_component() -> Any:
     """Lazily register and return the singleton Streamlit v2 live preview component."""
     global _LIVE_PREVIEW_COMPONENT
     if _LIVE_PREVIEW_COMPONENT is None:
-        import streamlit as st
+        import streamlit.components.v2 as st_components_v2
 
-        _LIVE_PREVIEW_COMPONENT = st.components.v2.component(
+        _LIVE_PREVIEW_COMPONENT = st_components_v2.component(
             "eos_sim_live_preview",
             html=_PREVIEW_HTML,
             css=_PREVIEW_CSS,
@@ -1815,10 +1815,10 @@ def render_live_preview_component(
     result = comp(
         data={
             "payload": payload_dict,
-            "initial_show_film": bool(initial_show_film),
+            "initial_show_film": initial_show_film,
             "initial_speed": float(initial_speed),
-            "initial_radial_current_time": bool(initial_radial_current_time),
-            "canvas_height_px": max(240, int(canvas_height_px)),
+            "initial_radial_current_time": initial_radial_current_time,
+            "canvas_height_px": max(240, canvas_height_px),
             "pending_download": pending_download,
         },
         on_action_change=lambda: None,

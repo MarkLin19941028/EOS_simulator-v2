@@ -669,7 +669,7 @@ def _sample_moving_pattern(
         raise ValueError(f"sample_fps must be > 0, got {sample_fps}")
     timeline = build_kinematics_timeline(recipe, machine_config, sim_config)
     total_t = max(0.0, float(timeline.total_duration_s))
-    n_samples = max(2, int(math.ceil(total_t * float(sample_fps))) + 1)
+    n_samples = max(2, math.ceil(total_t * float(sample_fps)) + 1)
     times = np.linspace(0.0, total_t, n_samples, dtype=np.float64)
     return [timeline.sample(float(t)) for t in times]
 
