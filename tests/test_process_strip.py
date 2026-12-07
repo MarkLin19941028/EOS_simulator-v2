@@ -92,7 +92,8 @@ class TestProcessStripActions:
         assert mutated is True
         assert len(procs) == 4
         assert procs[0].arm_id == 0
-        assert procs[0].fluid.name == "IPA"
+        assert procs[0].fluid.name == "DIW"
+        assert procs[0].fluid == FluidProperties.diw()
 
         # Insert in middle (slot 2)
         sel, mutated = apply_process_strip_action(procs, 0, {"type": "insert", "index": 2})

@@ -494,13 +494,13 @@ export default function(component) {
 
 
 def default_new_process() -> Process:
-    """Create a default dry-spin IPA process when inserting via the strip."""
+    """Create a default dry-spin DIW process when inserting via the strip."""
     return Process(
         arm_id=0,
         flow_rate_ml_min=0.0,
         total_duration_s=5.0,
         spin_params=SpinParams(mode="Simple", rpm=1000.0),
-        fluid=FluidProperties.ipa(),
+        fluid=FluidProperties.diw(),
     )
 
 

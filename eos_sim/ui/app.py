@@ -43,7 +43,6 @@ from eos_sim.core.models import (
     Step,
 )
 from eos_sim.core.recipe_io import (
-    format_legacy_recipe_text,
     load_legacy_recipe,
     parse_recipe_bytes,
     serialize_recipe_json,
@@ -379,7 +378,6 @@ def _render_live_preview_section(
     cfg: SimConfig,
 ) -> None:
     """Render 60 FPS HTML5 live recipe simulation, Moving Pattern, and Water Film Analysis."""
-    st.divider()
     st.markdown(
         """
         <style>
@@ -387,6 +385,7 @@ def _render_live_preview_section(
             background-color: #175d73 !important;
             border-color: #4ce8ff !important;
             color: #ffffff !important;
+            white-space: nowrap !important;
         }
         .st-key-btn_refresh_live_preview button:hover {
             background-color: #1e7894 !important;
@@ -397,11 +396,26 @@ def _render_live_preview_section(
             background-color: #1e3a5f !important;
             border-color: #60a5fa !important;
             color: #ffffff !important;
+            white-space: nowrap !important;
         }
         .st-key-btn_run_film_simulation button:hover {
             background-color: #274c7d !important;
             border-color: #93c5fd !important;
             color: #ffffff !important;
+        }
+        .st-key-sim_header_row h3 {
+            margin: 0 !important;
+            padding: 0 !important;
+            line-height: 1.2 !important;
+        }
+        .st-key-sim_header_row [data-testid="stCaptionContainer"],
+        .st-key-sim_header_row [data-testid="stCaptionContainer"] p {
+            margin: 0 !important;
+            padding: 0 !important;
+            line-height: 1.2 !important;
+        }
+        .st-key-sim_header_row [data-testid="stElementContainer"] {
+            margin-bottom: 0 !important;
         }
         </style>
         """,
@@ -416,29 +430,24 @@ def _render_live_preview_section(
     fast_key = f"{base_key}|res={fast_res}"
     sim_key = f"{base_key}|res={sim_res}"
 
-    h_title, h_btn, h_run, h_auto, h_status = st.columns(
-        [2.0, 0.85, 0.95, 0.75, 1.45], vertical_alignment="center"
-    )
-    with h_title:
-        st.subheader("Live Recipe Simulation & Moving Pattern")
-    with h_btn:
-        refresh_clicked = st.button(
-            "Refresh Preview", key="btn_refresh_live_preview", type="primary"
+    with st.container(key="sim_header_row"):
+        h_title, h_btn, h_run, h_status = st.columns(
+            [0.9, 1.05, 1.35, 2.7], vertical_alignment="center"
         )
-    with h_run:
-        run_sim_clicked = st.button(
-            "Run Simulation",
-            key="btn_run_film_simulation",
-            help=f"Run high-resolution {sim_res}×{sim_res} continuum film simulation using Solver & Physics Settings.",
-        )
-    with h_auto:
-        auto_update = st.checkbox(
-            "Auto Film",
-            value=bool(st.session_state.live_preview_auto_update),
-            key="chk_auto_live_film",
-            help="Automatically recompute 56×56 preview liquid film in the background when parameters change.",
-        )
-        st.session_state.live_preview_auto_update = bool(auto_update)
+        with h_title:
+            st.subheader("Simulator")
+        with h_btn:
+            refresh_clicked = st.button(
+                "Refresh Preview", key="btn_refresh_live_preview", type="primary"
+            )
+        with h_run:
+            run_sim_clicked = st.button(
+                "Run Liquid Simulation",
+                key="btn_run_film_simulation",
+                help=f"Run high-resolution {sim_res}×{sim_res} continuum film simulation using Rendor Settings.",
+            )
+
+    auto_update = bool(st.session_state.live_preview_auto_update)
 
     mgr = get_live_preview_manager()
     session_id = str(st.session_state.live_preview_session_id)
@@ -500,7 +509,7 @@ def _render_live_preview_section(
         elif fast_st.state == PreviewJobState.ERROR:
             st.warning(f"Film preview error: {fast_st.error}")
         else:
-            st.caption('Click "Refresh Preview" or "Run Simulation" to compute liquid film')
+            st.caption('Click "Refresh Preview" or "Run Liquid Simulation" to compute liquid film')
 
     with h_status:
         sim_st_now = mgr.status(sim_key, session_id=session_id)
@@ -509,10 +518,7 @@ def _render_live_preview_section(
             _poll_live_preview_film()
         elif cached_film is not None and fast_st_now.state != PreviewJobState.RUNNING:
             mode_lbl = "Simulation" if cached_sim is not None else "Preview"
-            st.caption(
-                f"{mode_lbl} ({cached_film.gn}×{cached_film.gn} TVD) · "
-                f"{cached_film.compute_ms:.0f} ms · max {cached_film.vmax_um:.1f} µm"
-            )
+            st.caption(f"{mode_lbl}({cached_film.gn}x{cached_film.gn})")
         elif auto_update or refresh_clicked or run_sim_clicked:
             _poll_live_preview_film()
         else:
@@ -521,7 +527,7 @@ def _render_live_preview_section(
             elif fast_st_now.state == PreviewJobState.ERROR:
                 st.warning(f"Film preview error: {fast_st_now.error}")
             else:
-                st.caption('Click "Refresh Preview" or "Run Simulation" to compute liquid film')
+                st.caption('Click "Refresh Preview" or "Run Liquid Simulation" to compute liquid film')
 
     try:
         bundle = build_live_preview_bundle(
@@ -666,7 +672,7 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool, rev: int
     with p_c3:
         proc.total_duration_s = float(
             st.number_input(
-                "Duration (s)",
+                "Process Time (s)",
                 min_value=0.1,
                 max_value=300.0,
                 value=float(proc.total_duration_s),
@@ -724,20 +730,26 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool, rev: int
             )
         proc.spin_params = SpinParams(mode="Speed Ramp", start_rpm=sr_val, end_rpm=er_val)
 
-    st.markdown("**Process FluidProperties**")
+    st.markdown("**Fluid Properties**")
     if compact:
-        p_sel, p_btn = st.columns([1.4, 1.0])
+        p_sel, p_btn = st.columns([1.4, 1.0], vertical_alignment="bottom")
     else:
-        p_sel, p_btn, _ = st.columns([1.2, 1.0, 2.8])
+        p_sel, p_btn, _ = st.columns([1.2, 1.0, 2.8], vertical_alignment="bottom")
     with p_sel:
+        fluid_options = ["DIW", "IPA", "DHF"]
+        fluid_idx = (
+            fluid_options.index(proc.fluid.name)
+            if proc.fluid.name in fluid_options
+            else 0
+        )
         preset_choice = st.selectbox(
-            "Fluid Preset",
-            options=["DIW", "IPA", "DHF"],
+            "Fluid",
+            options=fluid_options,
+            index=fluid_idx,
             key=f"fpreset_{rev}_{idx}",
         )
     with p_btn:
-        st.write("")
-        if st.button("Apply Fluid Preset", key=f"fapply_{rev}_{idx}"):
+        if st.button("Apply", key=f"fapply_{rev}_{idx}"):
             if preset_choice == "DIW":
                 proc.fluid = FluidProperties.diw()
             elif preset_choice == "IPA":
@@ -776,7 +788,7 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool, rev: int
     with f_c3:
         proc.fluid.evaporation_rate_um_s = float(
             st.number_input(
-                "Evap Rate (um/s)",
+                "Evaporation Rate (um/s)",
                 min_value=0.0,
                 max_value=100.0,
                 value=float(proc.fluid.evaporation_rate_um_s),
@@ -807,7 +819,7 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool, rev: int
     with f_c6:
         proc.fluid.relative_permittivity = float(
             st.number_input(
-                "Rel. Permittivity",
+                "Relative Permittivity",
                 min_value=1.0,
                 max_value=200.0,
                 value=float(proc.fluid.relative_permittivity),
@@ -817,132 +829,140 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool, rev: int
 
 
 def _render_recipe_editor_page() -> None:
-    st.header("Recipe & Machine Editor")
-
-    with st.expander("Import / Export Recipe (v2 JSON / Legacy .txt / .csv)", expanded=False):
-        col_import, col_export = st.columns([1.6, 1.4])
-        with col_import:
-            uploaded = st.file_uploader("Upload Recipe File", type=["txt", "csv", "json"])
-            b_imp, b_por = st.columns(2)
-            with b_imp:
-                if uploaded is not None and st.button("Apply Uploaded Recipe"):
-                    bundle = parse_recipe_bytes(uploaded.name, uploaded.getvalue())
-                    _set_active_bundle(bundle.recipe, bundle.machine_config, bundle.sim_config)
-                    st.success(f"Imported {uploaded.name}")
-                    st.rerun()
-            with b_por:
-                por_path = resolve_por_path()
-                if por_path.exists() and st.button("Reset to POR.txt"):
-                    bundle = load_legacy_recipe(por_path)
-                    _set_active_bundle(bundle.recipe, bundle.machine_config, bundle.sim_config)
-                    st.success("Loaded POR.txt")
-                    st.rerun()
-        with col_export:
-            st.markdown("**Export Recipe**")
-            export_slot = st.container()
+    st.header("Recipe Editor")
 
     recipe: Recipe = st.session_state.recipe
     machine: MachineConfig = st.session_state.machine_config
     cfg: SimConfig = st.session_state.sim_config
     rev = int(st.session_state.get("recipe_editor_rev", 0))
+    # Temporarily force dry wafer start (0.0 um) for all simulations.
+    st.session_state.initial_film_um = 0.0
 
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        with st.expander("Tool / MachineConfig", expanded=False):
-            preset_options = ["EOS (250 mm/s)", "DNS (366 mm/s)", "Custom"]
-            current_idx = (
-                0 if abs(machine.max_nozzle_speed_mms - 250.0) < 0.5 else
-                1 if abs(machine.max_nozzle_speed_mms - 366.0) < 0.5 else 2
-            )
-            choice = st.selectbox(
-                "Machine Preset",
-                preset_options,
-                index=current_idx,
-                key=f"machine_preset_{rev}",
-            )
-            if choice.startswith("EOS"):
-                machine = MachineConfig.eos()
-            elif choice.startswith("DNS"):
-                machine = MachineConfig.dns()
-            else:
-                custom_spd = st.number_input(
-                    "Max Nozzle Speed (mm/s)",
-                    min_value=10.0,
-                    max_value=1000.0,
-                    value=float(machine.max_nozzle_speed_mms),
-                    key=f"custom_nozzle_spd_{rev}",
-                )
-                machine = machine.with_max_nozzle_speed(custom_spd, name="Custom")
-            st.session_state.machine_config = machine
+    st.markdown(
+        """
+        <style>
+        .st-key-settings_row details[open] {
+            min-height: 205px;
+        }
+        .st-key-recipe_file_uploader [data-testid="stFileUploaderDropzoneInstructions"] {
+            display: none !important;
+        }
+        .st-key-recipe_file_uploader [data-testid="stFileUploaderDropzone"] {
+            padding: 0.25rem 0.5rem !important;
+            min-height: 2.5rem !important;
+        }
+        .st-key-recipe_file_uploader [data-testid="stFileUploaderDropzone"] [data-testid="stBaseButton-secondary"] [data-testid="stMarkdownContainer"] p {
+            font-size: 0 !important;
+            line-height: 0 !important;
+        }
+        .st-key-recipe_file_uploader [data-testid="stFileUploaderDropzone"] [data-testid="stBaseButton-secondary"] [data-testid="stMarkdownContainer"] p::after {
+            content: "Import";
+            font-size: 0.875rem;
+            line-height: 1.4;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
-    with col2:
-        with st.expander("Global Recipe Settings", expanded=False):
-            recipe.name = st.text_input("Recipe Name", value=recipe.name, key=f"recipe_name_{rev}")
-            spin_dir_choice = st.selectbox(
-                "Spin Direction",
-                options=["ccw", "cw"],
-                index=0 if recipe.spin_dir == "ccw" else 1,
-                key=f"spin_dir_{rev}",
-            )
-            recipe.spin_dir = "ccw" if spin_dir_choice == "ccw" else "cw"
-            # Temporarily force dry wafer start (0.0 um) for all simulations.
-            # Re-enable Initial Film Thickness (um) when needed for:
-            # 1) Standalone Dry Spin testing without running upstream dispense steps
-            # 2) Wet-in / mid-process sub-recipes (wafer enters already wet)
-            # 3) Spin-dry physics calibration against known initial liquid volume
-            st.session_state.initial_film_um = 0.0
-            # st.session_state.initial_film_um = st.number_input(
-            #     "Initial Film Thickness (um)",
-            #     min_value=0.0,
-            #     max_value=500.0,
-            #     value=float(st.session_state.initial_film_um),
-            #     step=1.0,
-            #     key=f"init_film_um_{rev}",
-            # )
+    with st.container(key="settings_row"):
+        col_ie, col_tool, col_rendor = st.columns(3, gap="small")
+        with col_ie:
+            with st.expander("Import / Export Recipe", expanded=False):
+                col_up, col_apply = st.columns(
+                    [2.2, 1.0], gap="small", vertical_alignment="bottom"
+                )
+                with col_up:
+                    uploaded = st.file_uploader(
+                        "Import Recipe",
+                        type=["txt", "csv", "json"],
+                        key="recipe_file_uploader",
+                    )
+                with col_apply:
+                    if uploaded is not None and st.button(
+                        "Apply", key="btn_apply_uploaded_recipe", use_container_width=True
+                    ):
+                        bundle = parse_recipe_bytes(uploaded.name, uploaded.getvalue())
+                        _set_active_bundle(
+                            bundle.recipe, bundle.machine_config, bundle.sim_config
+                        )
+                        st.success(f"Imported {uploaded.name}")
+                        st.rerun()
 
-    with col3:
-        with st.expander("Solver & Physics Settings", expanded=False):
-            cfg.grid_resolution = st.number_input(
-                "Grid Resolution (N x N)",
-                min_value=30,
-                max_value=300,
-                value=cfg.grid_resolution,
-                step=10,
-                key=f"grid_res_{rev}",
-            )
-            cfg.critical_dewetting_thickness_um = float(
-                st.number_input(
-                    "Critical Dewetting h_crit (um)",
-                    min_value=0.05,
-                    max_value=50.0,
-                    value=float(cfg.critical_dewetting_thickness_um),
-                    step=0.5,
-                    key=f"h_crit_{rev}",
+                col_exp_name, col_exp_btn = st.columns(
+                    [2.2, 1.0], gap="small", vertical_alignment="bottom"
                 )
-            )
-            cfg.edge_exclusion_mm = float(
-                st.number_input(
-                    "Edge Exclusion (mm)",
-                    min_value=0.0,
-                    max_value=20.0,
-                    value=float(cfg.edge_exclusion_mm),
-                    step=0.5,
-                    key=f"edge_excl_{rev}",
-                )
-            )
-            cfg.keyframe_fps = float(
-                st.number_input(
-                    "Keyframe FPS (Time Scrubber)",
-                    min_value=1.0,
-                    max_value=30.0,
-                    value=float(cfg.keyframe_fps),
-                    step=1.0,
-                    key=f"keyframe_fps_{rev}",
-                )
-            )
-            st.session_state.sim_config = cfg
+                with col_exp_name:
+                    export_name_input = st.text_input(
+                        "Export Recipe",
+                        value="",
+                        placeholder="Enter recipe name...",
+                        key=f"export_recipe_name_{rev}",
+                    )
+                    if export_name_input.strip():
+                        recipe.name = export_name_input.strip()
+                with col_exp_btn:
+                    export_slot = st.container()
 
-    st.subheader(f"Processes ({len(recipe.processes)})")
+        with col_tool:
+            with st.expander("Tool Settings", expanded=False):
+                preset_options = ["EOS (250 mm/s)", "DNS (366 mm/s)", "Custom"]
+                current_idx = (
+                    0 if abs(machine.max_nozzle_speed_mms - 250.0) < 0.5 else
+                    1 if abs(machine.max_nozzle_speed_mms - 366.0) < 0.5 else 2
+                )
+                choice = st.selectbox(
+                    "Tool",
+                    preset_options,
+                    index=current_idx,
+                    key=f"machine_preset_{rev}",
+                )
+                if choice.startswith("EOS"):
+                    machine = MachineConfig.eos()
+                elif choice.startswith("DNS"):
+                    machine = MachineConfig.dns()
+                else:
+                    custom_spd = st.number_input(
+                        "Max Nozzle Speed (mm/s)",
+                        min_value=10.0,
+                        max_value=1000.0,
+                        value=float(machine.max_nozzle_speed_mms),
+                        key=f"custom_nozzle_spd_{rev}",
+                    )
+                    machine = machine.with_max_nozzle_speed(custom_spd, name="Custom")
+                st.session_state.machine_config = machine
+
+                spin_dir_choice = st.selectbox(
+                    "Spin Direction",
+                    options=["ccw", "cw"],
+                    index=0 if recipe.spin_dir == "ccw" else 1,
+                    key=f"spin_dir_{rev}",
+                )
+                recipe.spin_dir = "ccw" if spin_dir_choice == "ccw" else "cw"
+
+        with col_rendor:
+            with st.expander("Rendor Settings", expanded=False):
+                cfg.grid_resolution = st.number_input(
+                    "Grid Resolution (N x N)",
+                    min_value=30,
+                    max_value=300,
+                    value=cfg.grid_resolution,
+                    step=10,
+                    key=f"grid_res_{rev}",
+                )
+                cfg.critical_dewetting_thickness_um = float(
+                    st.number_input(
+                        "Critical Dewetting Thickness (um)",
+                        min_value=0.05,
+                        max_value=50.0,
+                        value=float(cfg.critical_dewetting_thickness_um),
+                        step=0.5,
+                        key=f"h_crit_{rev}",
+                    )
+                )
+                st.session_state.sim_config = cfg
+
+    st.subheader(f"Process Flow ({len(recipe.processes)})")
     process_strip_slot = st.container()
 
     selected_idx = (
@@ -967,7 +987,7 @@ def _render_recipe_editor_page() -> None:
                 if proc.arm_id == 0:
                     st.rerun()
                 with right_col:
-                    st.markdown("**Nozzle Sweep Steps (Arc % in [-100, 100], Speed % in [0, 100])**")
+                    st.markdown("**Arm Profile**")
                     sweep_update = render_sweep_steps_editor(
                         proc.steps,
                         selected_idx,
@@ -1003,26 +1023,14 @@ def _render_recipe_editor_page() -> None:
     with export_slot:
         safe_recipe_name = sanitize_output_name(recipe.name)
         st.download_button(
-            "Export Recipe (v2 JSON)",
+            "Export",
             data=serialize_recipe_json(recipe, machine_config=machine, sim_config=cfg).encode("utf-8"),
             file_name=f"{safe_recipe_name}.json",
             mime="application/json",
             key="btn_export_recipe_json",
             width="stretch",
         )
-        st.download_button(
-            "Export Legacy Recipe (.txt)",
-            data=format_legacy_recipe_text(recipe, machine_config=machine, sim_config=cfg).encode("utf-8"),
-            file_name=f"{safe_recipe_name}.txt",
-            mime="text/plain",
-            key="btn_export_recipe_txt",
-            width="stretch",
-        )
-        st.caption(
-            "v2 JSON preserves per-process fluids and full solver config; .txt exports legacy POR.txt format."
-        )
 
-    st.divider()
     _render_live_preview_section(recipe, machine, cfg)
 
 
@@ -2050,7 +2058,7 @@ def main() -> None:
     page = st.sidebar.radio(
         "Workspace",
         options=[
-            "Recipe & Machine Editor",
+            "Recipe Editor",
             "Etching Amount Explorer",
             "PRE & Defect Map Explorer",
             "Charging (KPFM) Explorer",
@@ -2061,7 +2069,7 @@ def main() -> None:
         index=0,
     )
 
-    if page == "Recipe & Machine Editor":
+    if page == "Recipe Editor":
         _render_recipe_editor_page()
     elif page == "Etching Amount Explorer":
         _render_etching_explorer_page()

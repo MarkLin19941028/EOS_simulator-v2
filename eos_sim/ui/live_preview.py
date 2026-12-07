@@ -180,12 +180,6 @@ input[type="range"] {
   justify-content: space-between;
   gap: 8px;
 }
-.footer-meta {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-  color: #9aa6b4;
-  white-space: nowrap;
-}
 canvas {
   display: block;
   width: 100%;
@@ -210,39 +204,36 @@ _PREVIEW_HTML = """
   <div class="canvases">
     <div class="section-card">
       <div class="panel">
-        <div class="panel-title">Live Recipe Simulation (Chamber Frame)</div>
+        <div class="panel-title">Recipe Simulation</div>
         <canvas id="chamberCanvas"></canvas>
       </div>
       <div class="card-footer">
         <button id="btnGenVideo" class="btn" type="button">Generate video (.mp4)</button>
-        <span id="videoMeta" class="footer-meta">Film: ON · 1x</span>
       </div>
     </div>
     <div class="section-card">
       <div class="panel">
-        <div class="panel-title">Live Moving Pattern (Wafer Frame)</div>
+        <div class="panel-title">Moving Pattern</div>
         <canvas id="patternCanvas"></canvas>
       </div>
       <div class="card-footer">
         <button id="btnGenPatternPng" class="btn" type="button">Generate moving pattern (.png)</button>
-        <span id="patternMeta" class="footer-meta">Final Coverage: 0.0%</span>
       </div>
     </div>
   </div>
   <div class="section-card film-analysis-card">
     <div class="film-analysis-panels">
       <div class="panel">
-        <div class="panel-title">2D Liquid Film Thickness (Wafer Frame)</div>
+        <div class="panel-title">Liquid Film</div>
         <canvas id="film2dCanvas"></canvas>
       </div>
       <div class="panel">
-        <div class="panel-title">1D Radial Film Thickness Profile</div>
+        <div class="panel-title">Radial Liquid Distribution</div>
         <canvas id="radial1dCanvas"></canvas>
       </div>
     </div>
     <div class="card-footer">
       <button id="btnExportRadialCsv" class="btn" type="button">Export Radial CSV (.csv)</button>
-      <span id="filmAnalysisMeta" class="footer-meta">Film: Not computed</span>
     </div>
   </div>
 </div>
@@ -291,9 +282,6 @@ function initLivePreview(rootEl, DATA, opts) {
   const btnGenVideo = rootEl.querySelector("#btnGenVideo");
   const btnGenPatternPng = rootEl.querySelector("#btnGenPatternPng");
   const btnExportRadialCsv = rootEl.querySelector("#btnExportRadialCsv");
-  const videoMeta = rootEl.querySelector("#videoMeta");
-  const patternMeta = rootEl.querySelector("#patternMeta");
-  const filmAnalysisMeta = rootEl.querySelector("#filmAnalysisMeta");
   const speedLbl = rootEl.querySelector("#speedLbl");
   const scrubber = rootEl.querySelector("#scrubber");
   const timeReadout = rootEl.querySelector("#timeReadout");
@@ -307,24 +295,12 @@ function initLivePreview(rootEl, DATA, opts) {
   const ctxF = film2dCanvas ? film2dCanvas.getContext("2d") : null;
   const ctxR = radial1dCanvas ? radial1dCanvas.getContext("2d") : null;
 
-  function syncFooterMeta() {
-    if (videoMeta) {
-      videoMeta.textContent = `Film: ${showFilm ? "ON" : "OFF"} · ${SPEEDS[speedIdx]}x`;
-    }
-    if (patternMeta) {
-      const covArr = Array.isArray(F.cov) ? F.cov : [];
-      const finalCov = covArr.length > 0 ? Number(covArr[covArr.length - 1] || 0) : 0;
-      patternMeta.textContent = `Final Coverage: ${finalCov.toFixed(1)}%`;
-    }
-  }
-
   scrubber.max = String(Math.max(0, N - 1));
   scrubber.value = "0";
   btnPlay.textContent = "Play";
   btnToggleFilm.textContent = showFilm ? "Hide Film" : "Show Film";
   btnToggleFilm.classList.toggle("btn-primary", showFilm);
   speedLbl.textContent = `${SPEEDS[speedIdx]}x`;
-  syncFooterMeta();
 
   // Precomputed continuum thin-film uint8 keyframes from backend ContinuumFilmSolver
   const FILM = (DATA && DATA.film) || null;
@@ -332,7 +308,7 @@ function initLivePreview(rootEl, DATA, opts) {
   const filmTimes = (FILM && Array.isArray(FILM.times)) ? FILM.times : [];
   const filmAngs = (FILM && Array.isArray(FILM.angs)) ? FILM.angs : [];
   const filmVmaxUm = FILM ? Math.max(1.0, Number(FILM.vmax_um || 10.0)) : 10.0;
-  const filmHCritUm = FILM ? Number(FILM.h_crit_um || 1.0) : 1.0;
+  const filmHCritUm = FILM ? Number(FILM.h_crit_um || 3.0) : 3.0;
   const filmWetArr = (FILM && Array.isArray(FILM.wet_coverage_pct)) ? FILM.wet_coverage_pct : [];
   const filmMinArr = (FILM && Array.isArray(FILM.min_thickness_um)) ? FILM.min_thickness_um : [];
   const filmMaxArr = (FILM && Array.isArray(FILM.max_thickness_um)) ? FILM.max_thickness_um : [];
@@ -1197,7 +1173,7 @@ function initLivePreview(rootEl, DATA, opts) {
       ctxR.font = `${Math.round(13 * dpr)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
       ctxR.fillStyle = "#9aa6b4";
       ctxR.textAlign = "center";
-      ctxR.fillText('Film not computed — click "Refresh Preview" or "Run Simulation"', w * 0.5, h * 0.5);
+      ctxR.fillText('Film not computed — click "Refresh Preview" or "Run Liquid Simulation"', w * 0.5, h * 0.5);
       ctxR.textAlign = "left";
       return;
     }
@@ -1389,18 +1365,6 @@ function initLivePreview(rootEl, DATA, opts) {
     }
   }
 
-  function syncFilmAnalysisFooter(filmIdx, tVal) {
-    if (!filmAnalysisMeta) return;
-    if (!FILM || filmIdx < 0 || !filmBytes) {
-      filmAnalysisMeta.textContent = "Film: Not computed";
-      return;
-    }
-    const tFilm = (filmIdx < filmTimes.length) ? Number(filmTimes[filmIdx]) : tVal;
-    const meanUm = (filmIdx < filmMeanArr.length) ? Number(filmMeanArr[filmIdx]) : 0.0;
-    const wetPct = (filmIdx < filmWetArr.length) ? Number(filmWetArr[filmIdx]) : 0.0;
-    filmAnalysisMeta.textContent = `Grid: ${filmGn}x${filmGn} · t = ${tFilm.toFixed(2)}s · Mean: ${meanUm.toFixed(2)} um · Wet: ${wetPct.toFixed(1)}%`;
-  }
-
   function updateUI(idx, tOverride) {
     curIdx = Math.max(0, Math.min(N - 1, idx));
     scrubber.value = String(curIdx);
@@ -1410,7 +1374,6 @@ function initLivePreview(rootEl, DATA, opts) {
     drawPatternFrame(curIdx, tVal);
     const filmIdx = drawFilm2D(curIdx, tVal);
     drawRadial1D(curIdx, tVal, filmIdx);
-    syncFilmAnalysisFooter(filmIdx, tVal);
   }
 
   function tick(ts) {
@@ -1476,7 +1439,6 @@ function initLivePreview(rootEl, DATA, opts) {
     showFilm = !showFilm;
     btnToggleFilm.textContent = showFilm ? "Hide Film" : "Show Film";
     btnToggleFilm.classList.toggle("btn-primary", showFilm);
-    syncFooterMeta();
     updateUI(curIdx, curTime);
   }
   btnToggleFilm.addEventListener("click", onToggleFilmClick);
@@ -1484,14 +1446,12 @@ function initLivePreview(rootEl, DATA, opts) {
   function onSlowerClick() {
     speedIdx = Math.max(0, speedIdx - 1);
     speedLbl.textContent = `${SPEEDS[speedIdx]}x`;
-    syncFooterMeta();
   }
   btnSlower.addEventListener("click", onSlowerClick);
 
   function onFasterClick() {
     speedIdx = Math.min(SPEEDS.length - 1, speedIdx + 1);
     speedLbl.textContent = `${SPEEDS[speedIdx]}x`;
-    syncFooterMeta();
   }
   btnFaster.addEventListener("click", onFasterClick);
 

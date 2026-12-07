@@ -128,7 +128,7 @@ class TestPlotlyFigures:
         at = AppTest.from_file(str(UI_APP_PATH), default_timeout=30.0)
         at.run()
         assert not at.exception
-        assert len(at.header) >= 1 and "Recipe & Machine Editor" in at.header[0].value
+        assert len(at.header) >= 1 and "Recipe Editor" in at.header[0].value
         assert "Film & Spin-Dry Explorer" not in list(at.sidebar.radio[0].options)
 
         # Verify another explorer page still renders cleanly
@@ -661,7 +661,13 @@ class TestPlotlyFigures:
         assert "Nozzle Coverage:" in html
         assert "Generate video (.mp4)" in html
         assert "Generate moving pattern (.png)" in html
-        assert "Live Recipe Simulation (Chamber Frame)" in html
+        assert ">Recipe Simulation</div>" in html
+        assert ">Moving Pattern</div>" in html
+        assert ">Liquid Film</div>" in html
+        assert ">Radial Liquid Distribution</div>" in html
+        assert "videoMeta" not in html
+        assert "patternMeta" not in html
+        assert "filmAnalysisMeta" not in html
         assert "Lab Frame" not in html
         assert ".seg-group" not in html
         assert "spinSign" not in html
@@ -822,36 +828,37 @@ class TestPlotlyFigures:
 
         expander_map = {e.label: e for e in at.expander}
         for label in (
-            "Import / Export Recipe (v2 JSON / Legacy .txt / .csv)",
-            "Tool / MachineConfig",
-            "Global Recipe Settings",
-            "Solver & Physics Settings",
+            "Import / Export Recipe",
+            "Tool Settings",
+            "Rendor Settings",
         ):
             assert label in expander_map
             assert expander_map[label].proto.expanded is False
+        assert "Recipe Settings" not in expander_map
 
         subheaders = [sh.value for sh in at.subheader]
-        idx_live = subheaders.index("Live Recipe Simulation & Moving Pattern")
-        idx_proc = next(i for i, s in enumerate(subheaders) if s.startswith("Processes ("))
+        idx_live = subheaders.index("Simulator")
+        idx_proc = next(i for i, s in enumerate(subheaders) if s.startswith("Process Flow ("))
         assert idx_proc < idx_live
 
         button_labels = [b.label for b in at.button]
         assert "+ Add Process" not in button_labels
         assert "- Remove Last Process" not in button_labels
         assert "Generate Moving Pattern PNG & CSV" not in button_labels
+        assert "Reset to POR.txt" not in button_labels
 
         download_labels = [d.label for d in at.get("download_button")]
         assert "Download Recipe (v2 JSON)" not in download_labels
         assert "Download Video (.mp4)" not in download_labels
         assert "Download Moving Pattern (.png)" not in download_labels
-        assert "Export Recipe (v2 JSON)" in download_labels
-        assert "Export Legacy Recipe (.txt)" in download_labels
+        assert "Export" in download_labels
+        assert "Export Legacy Recipe (.txt)" not in download_labels
 
         ref_btn = next(b for b in at.button if b.label == "Refresh Preview")
         assert ref_btn.key == "btn_refresh_live_preview"
         assert ref_btn.proto.type == "primary"
 
-        run_btn = next(b for b in at.button if b.label == "Run Simulation")
+        run_btn = next(b for b in at.button if b.label == "Run Liquid Simulation")
         assert run_btn.key == "btn_run_film_simulation"
 
     def test_prompt_save_file_path_dialog_outcomes(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1080,9 +1087,6 @@ function createDOM() {
     "#btnGenVideo": makeElement("btnGenVideo"),
     "#btnGenPatternPng": makeElement("btnGenPatternPng"),
     "#btnExportRadialCsv": makeElement("btnExportRadialCsv"),
-    "#videoMeta": makeElement("videoMeta"),
-    "#patternMeta": makeElement("patternMeta"),
-    "#filmAnalysisMeta": makeElement("filmAnalysisMeta"),
     "#speedLbl": makeElement("speedLbl"),
     "#scrubber": makeElement("scrubber"),
     "#timeReadout": makeElement("timeReadout"),

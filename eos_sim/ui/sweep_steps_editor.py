@@ -330,11 +330,6 @@ _EDITOR_CSS = """
     opacity: 0.4;
     cursor: not-allowed;
 }
-
-.footer-hint {
-    font-size: 11px;
-    color: rgba(203, 213, 225, 0.65);
-}
 """
 
 _EDITOR_JS = """
@@ -515,7 +510,7 @@ export default function(component) {
         y: VB_H - 3,
         "text-anchor": "middle",
     });
-    xAxisLbl.textContent = "Pos (%)";
+    xAxisLbl.textContent = "Position (%)";
     svg.appendChild(xAxisLbl);
 
     const yAxisLbl = createSvgEl("text", {
@@ -607,7 +602,7 @@ export default function(component) {
     thIdx.textContent = "#";
 
     const thPos = document.createElement("th");
-    thPos.textContent = "pos (%)";
+    thPos.textContent = "Position (%)";
 
     const thSpd = document.createElement("th");
     thSpd.textContent = "speed (%)";
@@ -631,12 +626,7 @@ export default function(component) {
     addBtn.className = "add-btn";
     addBtn.textContent = "+ Add Step";
 
-    const hint = document.createElement("span");
-    hint.className = "footer-hint";
-    hint.textContent = "Drag points or edit cells · pos strictly ascending";
-
     footer.appendChild(addBtn);
-    footer.appendChild(hint);
     tableCard.appendChild(footer);
     root.appendChild(tableCard);
 
