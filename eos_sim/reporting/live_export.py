@@ -1,0 +1,725 @@
+"""Headless MP4 and PNG exporters matching the HTML5 Live Preview & Moving Pattern canvases."""
+
+from __future__ import annotations
+
+from bisect import bisect_right
+import math
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from numpy.typing import NDArray
+from PIL import Image, ImageDraw, ImageFont
+
+from eos_sim.physics.preview import (
+    LivePreviewBundle,
+    PreviewFilmData,
+    substep_wafer_trajectory,
+)
+
+# Exact 10-stop Viridis LUT from eos_sim.ui.live_preview
+_VIRIDIS_STOPS: tuple[tuple[int, int, int], ...] = (
+    (68, 1, 84),
+    (72, 40, 120),
+    (62, 74, 137),
+    (49, 104, 142),
+    (38, 130, 142),
+    (31, 158, 137),
+    (53, 183, 121),
+    (109, 205, 89),
+    (180, 222, 44),
+    (253, 231, 37),
+)
+
+
+def _build_viridis_rgb_lut() -> NDArray[np.uint8]:
+    lut = np.zeros((256, 3), dtype=np.uint8)
+    n_stops = len(_VIRIDIS_STOPS)
+    for k in range(256):
+        pos = (k / 255.0) * (n_stops - 1)
+        lo = min(n_stops - 2, int(math.floor(pos)))
+        frac = pos - lo
+        c0 = _VIRIDIS_STOPS[lo]
+        c1 = _VIRIDIS_STOPS[lo + 1]
+        lut[k, 0] = round(c0[0] + (c1[0] - c0[0]) * frac)
+        lut[k, 1] = round(c0[1] + (c1[1] - c0[1]) * frac)
+        lut[k, 2] = round(c0[2] + (c1[2] - c0[2]) * frac)
+    return lut
+
+
+_VIRIDIS_RGB_LUT = _build_viridis_rgb_lut()
+_VIRIDIS_BGR_LUT = _VIRIDIS_RGB_LUT[:, ::-1].copy()
+
+_BG_BGR = (8, 6, 5)  # #050608
+_WAFER_BGR = (42, 37, 35)  # #23252a
+_CYAN_BGR = (255, 232, 76)  # #4ce8ff
+_ARM_ACT_BGR = (163, 153, 148)  # #9499a3
+_ARM_IDLE_BGR = (122, 113, 108)  # #6c717a
+_TIP_SPRAY_BGR = (0, 230, 255)  # #ffe600
+_TIP_ACT_BGR = (0, 170, 255)  # #ffaa00
+_TIP_IDLE_BGR = (140, 132, 128)  # #80848c
+_GRID_BGR = (30, 26, 23)  # rgba(120,135,155,0.16) over #050608
+_RING_BGR = (74, 67, 61)  # rgba(150,170,190,0.25) over #23252a
+
+
+def _load_mono_font(size_px: int) -> tuple[ImageFont.ImageFont | ImageFont.FreeTypeFont, bool]:
+    size = max(8, int(size_px))
+    candidates: list[Path] = []
+    try:
+        import matplotlib
+
+        candidates.append(Path(matplotlib.get_data_path()) / "fonts" / "ttf" / "DejaVuSansMono.ttf")
+    except Exception:
+        pass
+    candidates.extend(
+        [
+            Path("/System/Library/Fonts/Menlo.ttc"),
+            Path("/System/Library/Fonts/Supplemental/Courier New.ttf"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+        ]
+    )
+    for cand in candidates:
+        if cand.exists():
+            try:
+                return ImageFont.truetype(str(cand), size=size), True
+            except Exception:
+                continue
+    return ImageFont.load_default(), False
+
+
+def _load_sans_font(size_px: int) -> tuple[ImageFont.ImageFont | ImageFont.FreeTypeFont, bool]:
+    size = max(8, int(size_px))
+    candidates: list[Path] = []
+    try:
+        import matplotlib
+
+        candidates.append(Path(matplotlib.get_data_path()) / "fonts" / "ttf" / "DejaVuSans-Bold.ttf")
+    except Exception:
+        pass
+    candidates.extend(
+        [
+            Path("/System/Library/Fonts/Helvetica.ttc"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        ]
+    )
+    for cand in candidates:
+        if cand.exists():
+            try:
+                return ImageFont.truetype(str(cand), size=size), True
+            except Exception:
+                continue
+    return ImageFont.load_default(), False
+
+
+class _Viewport:
+    """World-to-pixel viewport matching live_preview.js makeViewport."""
+
+    def __init__(
+        self,
+        w: int,
+        h: int,
+        xmin: float,
+        xmax: float,
+        ymin: float,
+        ymax: float,
+        pad_px: float,
+    ) -> None:
+        uw = max(1.0, float(w) - 2.0 * float(pad_px))
+        uh = max(1.0, float(h) - 2.0 * float(pad_px))
+        self.scale = min(uw / (xmax - xmin), uh / (ymax - ymin))
+        self.cx_world = 0.5 * (xmin + xmax)
+        self.cy_world = 0.5 * (ymin + ymax)
+        self.cx_px = 0.5 * float(w)
+        self.cy_px = 0.5 * float(h)
+
+    def to_x(self, x: float) -> float:
+        return self.cx_px + (x - self.cx_world) * self.scale
+
+    def to_y(self, y: float) -> float:
+        return self.cy_px - (y - self.cy_world) * self.scale
+
+    def to_pt(self, x: float, y: float) -> tuple[int, int]:
+        return int(round(self.to_x(x))), int(round(self.to_y(y)))
+
+
+def _sample_payload_at_time(payload: dict[str, Any], t: float) -> dict[str, Any]:
+    """Interpolate frame telemetry at simulation time t (matching JS sampleAtTime)."""
+    frames = payload.get("frames") or {}
+    times = frames.get("t") or [0.0]
+    n = len(times)
+    if n <= 0:
+        return {
+            "t": 0.0,
+            "proc": 1,
+            "state": "",
+            "step": "",
+            "pt": 0.0,
+            "pd": 0.0,
+            "rpm": 0.0,
+            "ang": 0.0,
+            "arm": 0,
+            "spray": 0,
+            "cx": None,
+            "cy": None,
+            "wx": None,
+            "wy": None,
+            "cov": 0.0,
+        }
+
+    t_clamped = max(float(times[0]), min(float(times[-1]), float(t)))
+    if n == 1 or t_clamped <= float(times[0]):
+        i0 = 0
+    elif t_clamped >= float(times[-1]):
+        i0 = n - 1
+    else:
+        i0 = max(0, min(n - 1, bisect_right(times, t_clamped) - 1))
+    i1 = min(n - 1, i0 + 1)
+
+    dt_frame = float(times[i1]) - float(times[i0])
+    u = max(0.0, min(1.0, (t_clamped - float(times[i0])) / dt_frame)) if (i1 > i0 and dt_frame > 1e-9) else 0.0
+
+    f_proc = frames.get("proc") or [1] * n
+    f_state = frames.get("state") or [""] * n
+    f_step = frames.get("step") or [""] * n
+    f_pt = frames.get("pt") or [0.0] * n
+    f_pd = frames.get("pd") or [0.0] * n
+    f_rpm = frames.get("rpm") or [0.0] * n
+    f_ang = frames.get("ang") or [0.0] * n
+    f_arm = frames.get("arm") or [0] * n
+    f_spray = frames.get("spray") or [0] * n
+    f_cx = frames.get("cx") or [None] * n
+    f_cy = frames.get("cy") or [None] * n
+    f_cov = frames.get("cov") or [0.0] * n
+
+    same_proc = int(f_proc[i0]) == int(f_proc[i1])
+    ang0 = float(f_ang[i0] or 0.0)
+    ang1 = float(f_ang[i1] or 0.0)
+    ang = ang0 + (ang1 - ang0) * u if same_proc else ang0
+
+    rpm0 = float(f_rpm[i0] or 0.0)
+    rpm1 = float(f_rpm[i1] or 0.0)
+    rpm = rpm0 + (rpm1 - rpm0) * u if same_proc else rpm0
+
+    pt0 = float(f_pt[i0] or 0.0)
+    pt1 = float(f_pt[i1] or 0.0)
+    pt = pt0 + (pt1 - pt0) * u if (same_proc and str(f_state[i0]) == str(f_state[i1])) else pt0
+
+    cov0 = float(f_cov[i0] or 0.0)
+    cov1 = float(f_cov[i1] or 0.0)
+    cov = cov0 + (cov1 - cov0) * u
+
+    cx = float(f_cx[i0]) if f_cx[i0] is not None else None
+    cy = float(f_cy[i0]) if f_cy[i0] is not None else None
+    if (
+        same_proc
+        and int(f_arm[i0]) == int(f_arm[i1])
+        and f_cx[i0] is not None
+        and f_cy[i0] is not None
+        and f_cx[i1] is not None
+        and f_cy[i1] is not None
+    ):
+        cx = float(f_cx[i0]) + (float(f_cx[i1]) - float(f_cx[i0])) * u
+        cy = float(f_cy[i0]) + (float(f_cy[i1]) - float(f_cy[i0])) * u
+
+    wx: float | None = None
+    wy: float | None = None
+    if cx is not None and cy is not None:
+        cos_a = math.cos(ang)
+        sin_a = math.sin(ang)
+        wx = cx * cos_a + cy * sin_a
+        wy = -cx * sin_a + cy * cos_a
+
+    return {
+        "t": t_clamped,
+        "proc": int(f_proc[i0] or 1),
+        "state": str(f_state[i0] or ""),
+        "step": str(f_step[i0] or ""),
+        "pt": pt,
+        "pd": float(f_pd[i0] or 0.0),
+        "rpm": rpm,
+        "ang": ang,
+        "arm": int(f_arm[i0] or 0),
+        "spray": int(f_spray[i0] or 0),
+        "cx": cx,
+        "cy": cy,
+        "wx": wx,
+        "wy": wy,
+        "cov": cov,
+    }
+
+
+def _substep_wafer_trajectory(payload: dict[str, Any]) -> tuple[list[float], list[float], list[int]]:
+    """Build angularly sub-stepped wafer-frame trajectory matching live_preview.js."""
+    frames = payload.get("frames") or {}
+    return substep_wafer_trajectory(
+        frames.get("proc") or (),
+        frames.get("spray") or (),
+        frames.get("ang") or (),
+        frames.get("cx") or (),
+        frames.get("cy") or (),
+    )
+
+
+def _draw_notch_bgr(
+    img_bgr: NDArray[np.uint8],
+    vp: _Viewport,
+    radius_mm: float,
+    depth_mm: float,
+    half_w_mm: float,
+    angle_rad: float,
+) -> None:
+    c = math.cos(angle_rad)
+    s = math.sin(angle_rad)
+    pts_world = (
+        (radius_mm, 0.0),
+        (radius_mm - depth_mm, half_w_mm),
+        (radius_mm - depth_mm, -half_w_mm),
+    )
+    pts_px = []
+    for x0, y0 in pts_world:
+        xw = x0 * c - y0 * s
+        yw = x0 * s + y0 * c
+        pts_px.append([int(round(vp.to_x(xw))), int(round(vp.to_y(yw)))])
+    poly = np.array(pts_px, dtype=np.int32).reshape((-1, 1, 2))
+    thick = max(1, int(round(max(1.3, vp.scale * 1.4))))
+    cv2.polylines(img_bgr, [poly], isClosed=True, color=_CYAN_BGR, thickness=thick, lineType=cv2.LINE_AA)
+
+
+def _draw_hud_and_badge(
+    img_bgr: NDArray[np.uint8],
+    hud_lines: list[str],
+    badge_text: str,
+    scale_ui: float,
+) -> NDArray[np.uint8]:
+    """Render top-left monospace HUD lines and top-right badge using Pillow."""
+    w = img_bgr.shape[1]
+    img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    pil_img = Image.fromarray(img_rgb).convert("RGBA")
+    overlay = Image.new("RGBA", pil_img.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    hud_font, has_ttf_hud = _load_mono_font(round(12 * scale_ui))
+    badge_font, has_ttf_badge = _load_sans_font(round(11 * scale_ui))
+
+    for li, line in enumerate(hud_lines):
+        x = 12.0 * scale_ui
+        y = (20.0 + li * 16.0) * scale_ui
+        if has_ttf_hud:
+            draw.text((x, y), line, font=hud_font, fill=(238, 244, 250, 255), anchor="ls")
+        else:
+            draw.text((x, y - 10.0 * scale_ui), line, font=hud_font, fill=(238, 244, 250, 255))
+
+    if badge_text:
+        pad_x = 6.0 * scale_ui
+        pad_y = 2.0 * scale_ui
+        bbox = draw.textbbox((0, 0), badge_text, font=badge_font)
+        tw = max(1, bbox[2] - bbox[0])
+        th = max(1, bbox[3] - bbox[1])
+        bx1 = w - 10.0 * scale_ui
+        bx0 = bx1 - tw - 2.0 * pad_x
+        by0 = 7.0 * scale_ui
+        by1 = by0 + th + 2.0 * pad_y + 2.0 * scale_ui
+        draw.rounded_rectangle(
+            [bx0, by0, bx1, by1],
+            radius=max(2, round(4 * scale_ui)),
+            fill=(5, 6, 8, 184),
+        )
+        tx = bx0 + pad_x
+        ty = by0 + pad_y
+        if has_ttf_badge:
+            draw.text((tx, ty), badge_text, font=badge_font, fill=(154, 166, 180, 255))
+        else:
+            draw.text((tx, ty), badge_text, font=badge_font, fill=(154, 166, 180, 255))
+
+    composed = Image.alpha_composite(pil_img, overlay).convert("RGB")
+    out_bgr: NDArray[np.uint8] = np.asarray(
+        cv2.cvtColor(np.asarray(composed, dtype=np.uint8), cv2.COLOR_RGB2BGR),
+        dtype=np.uint8,
+    )
+    return out_bgr
+
+
+def _draw_dashed_circle_bgr(
+    img_bgr: NDArray[np.uint8],
+    cx: int,
+    cy: int,
+    radius_px: float,
+    color_bgr: tuple[int, int, int],
+    thickness: int,
+    dash_px: float,
+) -> None:
+    if radius_px <= 1.0:
+        return
+    circumference = 2.0 * math.pi * radius_px
+    n_seg = max(12, int(round(circumference / max(2.0, 2.0 * dash_px))))
+    for s_idx in range(n_seg):
+        a0 = (2.0 * math.pi * s_idx) / n_seg
+        a1 = (2.0 * math.pi * (s_idx + 0.5)) / n_seg
+        p0 = (int(round(cx + radius_px * math.cos(a0))), int(round(cy + radius_px * math.sin(a0))))
+        p1 = (int(round(cx + radius_px * math.cos(a1))), int(round(cy + radius_px * math.sin(a1))))
+        cv2.line(img_bgr, p0, p1, color_bgr, thickness=thickness, lineType=cv2.LINE_AA)
+
+
+def _unwrap_preview_payload(
+    payload: LivePreviewBundle | dict[str, Any], *, include_film: bool
+) -> tuple[dict[str, Any], PreviewFilmData | None]:
+    if isinstance(payload, LivePreviewBundle):
+        payload_dict = {
+            "recipe_name": payload.recipe_name,
+            "spin_dir": payload.spin_dir,
+            "total_duration_s": payload.total_duration_s,
+            "wafer": payload.wafer,
+            "arms": payload.arms,
+            "frames": payload.frames,
+        }
+        film_obj = payload.film if include_film else None
+        return payload_dict, film_obj
+    raw_film = payload.get("film") if include_film else None
+    film_obj = PreviewFilmData.from_dict(raw_film) if isinstance(raw_film, dict) else None
+    return payload, film_obj
+
+
+def render_live_preview_video_mp4(
+    filepath: str | Path,
+    payload: LivePreviewBundle | dict[str, Any],
+    *,
+    show_film: bool = True,
+    playback_speed: float = 1.0,
+    output_fps: float = 30.0,
+    frame_size: tuple[int, int] = (840, 624),
+) -> Path:
+    """Export the left Live Recipe Simulation (Chamber Frame) canvas to an MP4 matching live UI settings."""
+    speed = float(playback_speed)
+    fps = float(output_fps)
+    if speed <= 0.0:
+        raise ValueError(f"playback_speed must be > 0, got {playback_speed}")
+    if fps <= 0.0:
+        raise ValueError(f"output_fps must be > 0, got {output_fps}")
+    w, h = int(frame_size[0]), int(frame_size[1])
+    if w <= 0 or h <= 0:
+        raise ValueError(f"frame_size dimensions must be > 0, got {frame_size}")
+
+    payload_dict, film_obj = _unwrap_preview_payload(payload, include_film=show_film)
+
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    scale_ui = float(h) / 410.0
+    vp = _Viewport(w, h, -350.0, 350.0, -280.0, 240.0, 14.0 * scale_ui)
+    wafer = payload_dict.get("wafer") or {}
+    r_mm = float(wafer.get("radius_mm", 150.0))
+    notch_depth = float(wafer.get("notch_depth_mm", 15.0))
+    notch_half_w = float(wafer.get("notch_half_width_mm", 7.5))
+    arms = payload_dict.get("arms") or []
+
+    # Pre-render static chamber grid background once
+    bg_bgr = np.full((h, w, 3), _BG_BGR, dtype=np.uint8)
+    y_top_grid = int(round(vp.to_y(230.0)))
+    y_bot_grid = int(round(vp.to_y(-270.0)))
+    x_left_grid = int(round(vp.to_x(-340.0)))
+    x_right_grid = int(round(vp.to_x(340.0)))
+    for gx in range(-300, 301, 100):
+        px = int(round(vp.to_x(float(gx))))
+        cv2.line(bg_bgr, (px, y_top_grid), (px, y_bot_grid), _GRID_BGR, thickness=1)
+    for gy in range(-200, 201, 100):
+        py = int(round(vp.to_y(float(gy))))
+        cv2.line(bg_bgr, (x_left_grid, py), (x_right_grid, py), _GRID_BGR, thickness=1)
+
+    # Tick labels via Pillow
+    tick_font, has_ttf_tick = _load_mono_font(round(10 * scale_ui))
+    bg_pil = Image.fromarray(cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2RGB)).convert("RGBA")
+    tick_overlay = Image.new("RGBA", bg_pil.size, (0, 0, 0, 0))
+    tdraw = ImageDraw.Draw(tick_overlay)
+    tick_fill = (160, 175, 195, 115)
+    for gx in range(-300, 301, 100):
+        tx = vp.to_x(float(gx)) - 10.0 * scale_ui
+        ty = vp.to_y(-275.0) + 9.0 * scale_ui
+        if has_ttf_tick:
+            tdraw.text((tx, ty), str(gx), font=tick_font, fill=tick_fill, anchor="ls")
+        else:
+            tdraw.text((tx, ty - 8.0 * scale_ui), str(gx), font=tick_font, fill=tick_fill)
+    for gy in range(-200, 201, 100):
+        tx = vp.to_x(-345.0)
+        ty = vp.to_y(float(gy)) + 3.0 * scale_ui
+        if has_ttf_tick:
+            tdraw.text((tx, ty), str(gy), font=tick_font, fill=tick_fill, anchor="ls")
+        else:
+            tdraw.text((tx, ty - 8.0 * scale_ui), str(gy), font=tick_font, fill=tick_fill)
+    bg_composed = Image.alpha_composite(bg_pil, tick_overlay).convert("RGB")
+    static_bg_bgr: NDArray[np.uint8] = np.asarray(
+        cv2.cvtColor(np.asarray(bg_composed, dtype=np.uint8), cv2.COLOR_RGB2BGR),
+        dtype=np.uint8,
+    )
+
+    ox, oy = vp.to_pt(0.0, 0.0)
+    r_px = max(2, int(round(r_mm * vp.scale)))
+    rim_thick = max(1, int(round(2.0 * scale_ui)))
+    center_dot_r = max(2, int(round(3.2 * scale_ui)))
+    arm_thick = max(2, int(round(4.6 * scale_ui)))
+
+    # Decode optional liquid film keyframes via typed PreviewFilmData
+    film_gn = 0
+    film_times: list[float] = []
+    film_angs: list[float] = []
+    film_arr: NDArray[np.uint8] | None = None
+    if film_obj is not None:
+        decoded = film_obj.decode_film_frames()
+        if decoded is not None:
+            film_gn = film_obj.gn
+            film_times = list(film_obj.times)
+            film_angs = list(film_obj.angs)
+            film_arr = decoded
+
+    # Precompute wafer disc ROI bounds and circular clip mask for film blending
+    x0_roi = max(0, ox - r_px)
+    y0_roi = max(0, oy - r_px)
+    x1_roi = min(w, ox + r_px)
+    y1_roi = min(h, oy + r_px)
+    roi_w = max(0, x1_roi - x0_roi)
+    roi_h = max(0, y1_roi - y0_roi)
+    disc_mask_roi: NDArray[np.bool_] | None = None
+    if roi_w > 0 and roi_h > 0:
+        yy_roi, xx_roi = np.ogrid[y0_roi:y1_roi, x0_roi:x1_roi]
+        disc_mask_roi = ((xx_roi - ox) ** 2 + (yy_roi - oy) ** 2) <= (r_px * r_px)
+
+    film_alpha = 232.0 / 255.0
+    cached_film_idx = -1
+    cached_film_bgr_full: NDArray[np.uint8] | None = None
+    cached_film_wet_full: NDArray[np.bool_] | None = None
+
+    total_dur = max(0.0, float(payload_dict.get("total_duration_s", 0.0)))
+    if total_dur <= 0.0:
+        sim_times = [0.0]
+    else:
+        real_dur = total_dur / speed
+        n_frames = max(2, int(round(real_dur * fps)) + 1)
+        sim_times = [min(total_dur, (k * speed) / fps) for k in range(n_frames)]
+        if sim_times[-1] < total_dur - 1e-6:
+            sim_times.append(total_dur)
+
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")  # type: ignore[attr-defined]
+    writer = cv2.VideoWriter(str(path), fourcc, fps, (w, h))
+    if not writer.isOpened():
+        raise RuntimeError(f"Failed to open cv2.VideoWriter for {path}")
+
+    try:
+        for t_sim in sim_times:
+            frame = static_bg_bgr.copy()
+            s = _sample_payload_at_time(payload_dict, t_sim)
+            ang = float(s["ang"])
+
+            # Wafer disc
+            cv2.circle(frame, (ox, oy), r_px, _WAFER_BGR, thickness=-1, lineType=cv2.LINE_AA)
+
+            # Film overlay when show_film is True
+            if show_film and film_arr is not None and film_times and disc_mask_roi is not None:
+                if len(film_times) == 1 or s["t"] <= film_times[0]:
+                    f_idx = 0
+                elif s["t"] >= film_times[-1]:
+                    f_idx = len(film_times) - 1
+                else:
+                    f_idx = max(0, min(len(film_times) - 1, bisect_right(film_times, s["t"]) - 1))
+
+                if f_idx != cached_film_idx or cached_film_bgr_full is None or cached_film_wet_full is None:
+                    q_slice = film_arr[f_idx]
+                    wet_small = (q_slice > 0).astype(np.uint8)
+                    lut_idx = np.where(
+                        q_slice > 0,
+                        np.clip(np.rint(((q_slice.astype(np.float32) - 1.0) / 254.0) * 255.0), 0, 255).astype(
+                            np.uint8
+                        ),
+                        0,
+                    )
+                    bgr_small = _VIRIDIS_BGR_LUT[lut_idx]
+                    diam = max(2, 2 * r_px)
+                    bgr_resized = cv2.resize(bgr_small, (diam, diam), interpolation=cv2.INTER_LINEAR)
+                    alpha_resized = cv2.resize(
+                        wet_small.astype(np.float32), (diam, diam), interpolation=cv2.INTER_LINEAR
+                    )
+                    film_ang = film_angs[f_idx] if f_idx < len(film_angs) else ang
+                    rot_mat = cv2.getRotationMatrix2D((diam * 0.5, diam * 0.5), math.degrees(film_ang), 1.0)
+                    bgr_rot = cv2.warpAffine(
+                        bgr_resized, rot_mat, (diam, diam), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0)
+                    )
+                    alpha_rot = cv2.warpAffine(
+                        alpha_resized, rot_mat, (diam, diam), flags=cv2.INTER_LINEAR, borderValue=0.0
+                    )
+                    cached_film_bgr_full = np.asarray(bgr_rot, dtype=np.uint8)
+                    cached_film_wet_full = alpha_rot > 0.25
+                    cached_film_idx = f_idx
+
+                sx0 = x0_roi - (ox - r_px)
+                sy0 = y0_roi - (oy - r_px)
+                sx1 = sx0 + roi_w
+                sy1 = sy0 + roi_h
+                if cached_film_bgr_full is not None and cached_film_wet_full is not None:
+                    film_crop = cached_film_bgr_full[sy0:sy1, sx0:sx1]
+                    blend_mask = disc_mask_roi & cached_film_wet_full[sy0:sy1, sx0:sx1]
+                    if np.any(blend_mask):
+                        roi = frame[y0_roi:y1_roi, x0_roi:x1_roi]
+                        blended = (
+                            roi[blend_mask].astype(np.float32) * (1.0 - film_alpha)
+                            + film_crop[blend_mask].astype(np.float32) * film_alpha
+                        ).astype(np.uint8)
+                        roi[blend_mask] = blended
+
+            # Wafer rim, center dot, rotating notch
+            cv2.circle(frame, (ox, oy), r_px, _CYAN_BGR, thickness=rim_thick, lineType=cv2.LINE_AA)
+            cv2.circle(frame, (ox, oy), center_dot_r, _CYAN_BGR, thickness=-1, lineType=cv2.LINE_AA)
+            _draw_notch_bgr(frame, vp, r_mm, notch_depth, notch_half_w, ang)
+
+            # Dispense arms
+            active_arm = int(s["arm"])
+            is_spraying = int(s["spray"]) == 1
+            cx_val = s["cx"]
+            cy_val = s["cy"]
+            for arm in arms:
+                arm_id = int(arm["arm_id"])
+                pivot = arm["pivot_mm"]
+                home = arm["home_mm"]
+                is_act = (arm_id == active_arm) and (cx_val is not None) and (cy_val is not None)
+                tip_x = float(cx_val) if is_act else float(home[0])
+                tip_y = float(cy_val) if is_act else float(home[1])
+
+                p_pt = vp.to_pt(float(pivot[0]), float(pivot[1]))
+                t_pt = vp.to_pt(tip_x, tip_y)
+                cv2.line(
+                    frame,
+                    p_pt,
+                    t_pt,
+                    _ARM_ACT_BGR if is_act else _ARM_IDLE_BGR,
+                    thickness=arm_thick,
+                    lineType=cv2.LINE_AA,
+                )
+                tip_r = max(3, int(round((7.5 if is_act else 6.0) * scale_ui)))
+                if is_act and is_spraying:
+                    tip_col = _TIP_SPRAY_BGR
+                elif is_act:
+                    tip_col = _TIP_ACT_BGR
+                else:
+                    tip_col = _TIP_IDLE_BGR
+                cv2.circle(frame, t_pt, tip_r, tip_col, thickness=-1, lineType=cv2.LINE_AA)
+
+            hud_lines = [
+                f"Time: {s['t']:.2f}s",
+                f"Process: {s['proc']}",
+                f"State: {s['state']}",
+                f"Step: {s['step'] or '-'}",
+                f"Process Time: {s['pt']:.2f}s / {s['pd']:.2f}s",
+                f"RPM: {round(s['rpm'])}",
+            ]
+            frame = _draw_hud_and_badge(
+                frame,
+                hud_lines,
+                "Live Recipe Simulation (Chamber Frame)",
+                scale_ui,
+            )
+            writer.write(frame)
+    finally:
+        writer.release()
+
+    return path
+
+
+def render_live_moving_pattern_png(
+    filepath: str | Path,
+    payload: LivePreviewBundle | dict[str, Any],
+    *,
+    image_size: tuple[int, int] = (840, 624),
+) -> Path:
+    """Export the final Moving Pattern (Wafer Frame) PNG matching the live Moving Pattern canvas."""
+    w, h = int(image_size[0]), int(image_size[1])
+    if w <= 0 or h <= 0:
+        raise ValueError(f"image_size dimensions must be > 0, got {image_size}")
+
+    payload_dict, _ = _unwrap_preview_payload(payload, include_film=False)
+
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    scale_ui = float(h) / 410.0
+    vp = _Viewport(w, h, -175.0, 175.0, -175.0, 175.0, 14.0 * scale_ui)
+    wafer = payload_dict.get("wafer") or {}
+    r_mm = float(wafer.get("radius_mm", 150.0))
+    notch_depth = float(wafer.get("notch_depth_mm", 15.0))
+    notch_half_w = float(wafer.get("notch_half_width_mm", 7.5))
+
+    img: NDArray[np.uint8] = np.full((h, w, 3), _BG_BGR, dtype=np.uint8)
+    ox, oy = vp.to_pt(0.0, 0.0)
+    r_px = max(2, int(round(r_mm * vp.scale)))
+    rim_thick = max(1, int(round(2.0 * scale_ui)))
+
+    # Wafer disc + rim
+    cv2.circle(img, (ox, oy), r_px, _WAFER_BGR, thickness=-1, lineType=cv2.LINE_AA)
+    cv2.circle(img, (ox, oy), r_px, _CYAN_BGR, thickness=rim_thick, lineType=cv2.LINE_AA)
+
+    # Faint dashed concentric rings at 50 mm and 100 mm
+    ring_thick = max(1, int(round(1.0 * scale_ui)))
+    for ring_r in (50.0, 100.0):
+        if ring_r < r_mm:
+            _draw_dashed_circle_bgr(
+                img,
+                ox,
+                oy,
+                ring_r * vp.scale,
+                _RING_BGR,
+                ring_thick,
+                4.0 * scale_ui,
+            )
+
+    # Center dot & fixed notch at wafer angle 0
+    center_dot_r = max(2, int(round(3.2 * scale_ui)))
+    cv2.circle(img, (ox, oy), center_dot_r, _CYAN_BGR, thickness=-1, lineType=cv2.LINE_AA)
+    _draw_notch_bgr(img, vp, r_mm, notch_depth, notch_half_w, 0.0)
+
+    # Complete wafer-frame trajectory
+    pat_x, pat_y, pat_break = _substep_wafer_trajectory(payload_dict)
+    traj_thick = max(1, int(round(1.9 * scale_ui)))
+    if pat_x:
+        seg_pts: list[list[int]] = []
+        for idx, (wx_p, wy_p, brk) in enumerate(zip(pat_x, pat_y, pat_break)):
+            pt = [int(round(vp.to_x(wx_p))), int(round(vp.to_y(wy_p)))]
+            if (brk == 1 or idx == 0) and seg_pts:
+                if len(seg_pts) >= 2:
+                    arr = np.array(seg_pts, dtype=np.int32).reshape((-1, 1, 2))
+                    cv2.polylines(img, [arr], isClosed=False, color=_CYAN_BGR, thickness=traj_thick, lineType=cv2.LINE_AA)
+                seg_pts = [pt]
+            else:
+                seg_pts.append(pt)
+        if len(seg_pts) >= 2:
+            arr = np.array(seg_pts, dtype=np.int32).reshape((-1, 1, 2))
+            cv2.polylines(img, [arr], isClosed=False, color=_CYAN_BGR, thickness=traj_thick, lineType=cv2.LINE_AA)
+
+    # Final state readout & nozzle marker
+    total_dur = max(0.0, float(payload_dict.get("total_duration_s", 0.0)))
+    s_end = _sample_payload_at_time(payload_dict, total_dur)
+    r_noz_text = "N/A"
+    if s_end["wx"] is not None and s_end["wy"] is not None:
+        wx_e = float(s_end["wx"])
+        wy_e = float(s_end["wy"])
+        r_noz_text = f"{math.hypot(wx_e, wy_e):.1f} mm"
+        n_pt = vp.to_pt(wx_e, wy_e)
+        noz_r = max(3, int(round(5.8 * scale_ui)))
+        noz_col = _TIP_SPRAY_BGR if int(s_end["spray"]) == 1 else _TIP_ACT_BGR
+        cv2.circle(img, n_pt, noz_r, noz_col, thickness=-1, lineType=cv2.LINE_AA)
+        cv2.circle(
+            img,
+            n_pt,
+            noz_r,
+            (255, 255, 255),
+            thickness=max(1, int(round(1.3 * scale_ui))),
+            lineType=cv2.LINE_AA,
+        )
+
+    hud_lines = [
+        "Moving Pattern (Wafer Frame)",
+        f"r = {r_noz_text}",
+        f"Nozzle Coverage: {float(s_end['cov']):.1f}%",
+    ]
+    img = _draw_hud_and_badge(img, hud_lines, "Live Moving Pattern (Wafer Frame)", scale_ui)
+
+    ok = cv2.imwrite(str(path), img)
+    if not ok:
+        raise RuntimeError(f"Failed to write Moving Pattern PNG to {path}")
+    return path

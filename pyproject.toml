@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eos-sim"
+version = "0.2.0"
+description = "Headless core engine and domain models for EOS_simulator v2"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "numba>=0.60",
+]
+
+[project.optional-dependencies]
+reporting = [
+    "matplotlib>=3.8",
+    "opencv-python-headless>=4.9",
+]
+calibration = [
+    "optuna>=3.6",
+]
+ui = [
+    "streamlit>=1.51",
+    "plotly>=5.20",
+    "pandas>=2.0",
+]
+dev = [
+    "pytest>=8.0",
+    "mypy>=1.10",
+]
+
+[project.scripts]
+eos-sim = "eos_sim.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["eos_sim*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.mypy]
+python_version = "3.11"
+warn_return_any = true
+disallow_untyped_defs = true
+ignore_missing_imports = true
