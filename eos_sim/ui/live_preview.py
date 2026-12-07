@@ -139,9 +139,29 @@ input[type="range"] {
   width: 100%;
   align-items: stretch;
 }
-.film-analysis-panels .panel {
+.film-analysis-col {
   flex: 1 1 0;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.film-analysis-col .panel {
+  flex: 1 1 auto;
+}
+.footer-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #c5ced8;
+  cursor: pointer;
+  user-select: none;
+}
+.footer-check input[type="checkbox"] {
+  accent-color: #4ce8ff;
+  cursor: pointer;
+  margin: 0;
 }
 .section-card {
   flex: 1 1 0;
@@ -176,9 +196,17 @@ input[type="range"] {
 }
 .card-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+.card-footer-inline {
+  justify-content: flex-start;
+  gap: 12px;
+}
+#lblRadialCurrentTime {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 canvas {
   display: block;
@@ -208,7 +236,7 @@ _PREVIEW_HTML = """
         <canvas id="chamberCanvas"></canvas>
       </div>
       <div class="card-footer">
-        <button id="btnGenVideo" class="btn" type="button">Generate video (.mp4)</button>
+        <button id="btnGenVideo" class="btn" type="button">Generate Process Video (.mp4)</button>
       </div>
     </div>
     <div class="section-card">
@@ -223,17 +251,28 @@ _PREVIEW_HTML = """
   </div>
   <div class="section-card film-analysis-card">
     <div class="film-analysis-panels">
-      <div class="panel">
-        <div class="panel-title">Liquid Film</div>
-        <canvas id="film2dCanvas"></canvas>
+      <div class="film-analysis-col">
+        <div class="panel">
+          <div class="panel-title">Liquid Film</div>
+          <canvas id="film2dCanvas"></canvas>
+        </div>
+        <div class="card-footer">
+          <button id="btnGenLiquidVideo" class="btn" type="button">Generate Liquid Video (.mp4)</button>
+        </div>
       </div>
-      <div class="panel">
-        <div class="panel-title">Radial Liquid Distribution</div>
-        <canvas id="radial1dCanvas"></canvas>
+      <div class="film-analysis-col">
+        <div class="panel">
+          <div class="panel-title">Radial Liquid Distribution</div>
+          <canvas id="radial1dCanvas"></canvas>
+        </div>
+        <div class="card-footer card-footer-inline">
+          <button id="btnExportRadialCsv" class="btn" type="button">Export Radial CSV (.csv)</button>
+          <label class="footer-check" title="Unchecked: export full-process average radial distribution. Checked: export radial distribution at the current timestamp.">
+            <input id="chkRadialCurrentTime" type="checkbox" />
+            <span id="lblRadialCurrentTime">t = 0.00s</span>
+          </label>
+        </div>
       </div>
-    </div>
-    <div class="card-footer">
-      <button id="btnExportRadialCsv" class="btn" type="button">Export Radial CSV (.csv)</button>
     </div>
   </div>
 </div>
@@ -280,8 +319,14 @@ function initLivePreview(rootEl, DATA, opts) {
   const btnSlower = rootEl.querySelector("#btnSlower");
   const btnFaster = rootEl.querySelector("#btnFaster");
   const btnGenVideo = rootEl.querySelector("#btnGenVideo");
+  const btnGenLiquidVideo = rootEl.querySelector("#btnGenLiquidVideo");
   const btnGenPatternPng = rootEl.querySelector("#btnGenPatternPng");
   const btnExportRadialCsv = rootEl.querySelector("#btnExportRadialCsv");
+  const chkRadialCurrentTime = rootEl.querySelector("#chkRadialCurrentTime");
+  const lblRadialCurrentTime = rootEl.querySelector("#lblRadialCurrentTime");
+  if (chkRadialCurrentTime) {
+    chkRadialCurrentTime.checked = Boolean(opts.initialRadialCurrentTime);
+  }
   const speedLbl = rootEl.querySelector("#speedLbl");
   const scrubber = rootEl.querySelector("#scrubber");
   const timeReadout = rootEl.querySelector("#timeReadout");
@@ -308,7 +353,8 @@ function initLivePreview(rootEl, DATA, opts) {
   const filmTimes = (FILM && Array.isArray(FILM.times)) ? FILM.times : [];
   const filmAngs = (FILM && Array.isArray(FILM.angs)) ? FILM.angs : [];
   const filmVmaxUm = FILM ? Math.max(1.0, Number(FILM.vmax_um || 10.0)) : 10.0;
-  const filmHCritUm = FILM ? Number(FILM.h_crit_um || 3.0) : 3.0;
+  const filmHCritUm = (FILM && FILM.h_crit_um !== undefined && FILM.h_crit_um !== null) ? Number(FILM.h_crit_um) : 3.0;
+  const finalCov = (F.cov && F.cov.length > 0) ? Number(F.cov[F.cov.length - 1] || 0) : 0.0;
   const filmWetArr = (FILM && Array.isArray(FILM.wet_coverage_pct)) ? FILM.wet_coverage_pct : [];
   const filmMinArr = (FILM && Array.isArray(FILM.min_thickness_um)) ? FILM.min_thickness_um : [];
   const filmMaxArr = (FILM && Array.isArray(FILM.max_thickness_um)) ? FILM.max_thickness_um : [];
@@ -338,6 +384,9 @@ function initLivePreview(rootEl, DATA, opts) {
   const radialStdArr = (FILM && FILM.radial_std_b64) ? decodeFloat32B64(FILM.radial_std_b64) : null;
   if (btnExportRadialCsv) {
     btnExportRadialCsv.disabled = !(FILM && radialBins > 0 && radialMeanArr);
+  }
+  if (chkRadialCurrentTime) {
+    chkRadialCurrentTime.disabled = !(FILM && radialBins > 0 && radialMeanArr);
   }
   const filmCanvas = document.createElement("canvas");
   filmCanvas.width = filmGn;
@@ -884,9 +933,9 @@ function initLivePreview(rootEl, DATA, opts) {
     const fontSize = Math.round(12 * dpr);
     ctxP.font = `${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
     ctxP.fillStyle = "#eef4fa";
-    ctxP.fillText("Moving Pattern (Wafer Frame)", 12 * dpr, 20 * dpr);
+    ctxP.fillText(`Process Time: ${s.pt.toFixed(2)}s / ${s.pd.toFixed(2)}s`, 12 * dpr, 20 * dpr);
     ctxP.fillText(`r = ${rNozText}`, 12 * dpr, 36 * dpr);
-    ctxP.fillText(`Nozzle Coverage: ${Number(s.cov || 0).toFixed(1)}%`, 12 * dpr, 52 * dpr);
+    ctxP.fillText(`Nozzle Coverage: ${Number(s.cov || 0).toFixed(1)}% / ${finalCov.toFixed(1)}%`, 12 * dpr, 52 * dpr);
   }
 
   let film2dHover = null;
@@ -1168,6 +1217,10 @@ function initLivePreview(rootEl, DATA, opts) {
     const s = sampleAtTime(tOverride !== undefined ? tOverride : Number(times[idx] || 0));
     const filmIdx = (filmIdxOverride !== undefined && filmIdxOverride >= 0) ? filmIdxOverride : filmTimeIndex(s.t);
     const hasRadial = (filmIdx >= 0 && radialMeanArr !== null && radialStdArr !== null && radialBins > 0);
+    if (lblRadialCurrentTime) {
+      const tDisp = (hasRadial && filmIdx < filmTimes.length) ? Number(filmTimes[filmIdx]) : s.t;
+      lblRadialCurrentTime.textContent = `t = ${tDisp.toFixed(2)}s`;
+    }
 
     if (!hasRadial) {
       ctxR.font = `${Math.round(13 * dpr)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
@@ -1203,7 +1256,7 @@ function initLivePreview(rootEl, DATA, opts) {
       }
     }
 
-    const yMax = niceAxisMax(Math.max(1.0, frameMaxY * 1.12, radialYMaxUm * 0.08));
+    const yMax = niceAxisMax(Math.max(1.0, frameMaxY * 1.12, radialYMaxUm * 0.08, filmHCritUm * 1.15));
     const xMax = Math.max(10.0, rMm);
     const toPxX = function(rVal) { return padL + (rVal / xMax) * plotW; };
     const toPxY = function(yVal) { return padT + plotH - (Math.max(0, Math.min(yMax, yVal)) / yMax) * plotH; };
@@ -1295,6 +1348,35 @@ function initLivePreview(rootEl, DATA, opts) {
       }
     }
 
+    // Critical Dewetting Thickness dashed reference line
+    if (Number.isFinite(filmHCritUm) && filmHCritUm >= 0) {
+      const yCritPx = toPxY(filmHCritUm);
+      ctxR.save();
+      ctxR.strokeStyle = "#ff6b6b";
+      ctxR.lineWidth = 1.5 * dpr;
+      ctxR.setLineDash([6 * dpr, 4 * dpr]);
+      ctxR.beginPath();
+      ctxR.moveTo(padL, yCritPx);
+      ctxR.lineTo(padL + plotW, yCritPx);
+      ctxR.stroke();
+      ctxR.setLineDash([]);
+
+      const critLbl = `Critical Dewetting: ${filmHCritUm.toFixed(2)} um`;
+      ctxR.font = `${Math.round(10 * dpr)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      const tw = ctxR.measureText(critLbl).width;
+      const lblPadX = 4 * dpr;
+      const lblH = 14 * dpr;
+      const lblX = padL + plotW - tw - 2 * lblPadX - 6 * dpr;
+      const placeBelow = (yCritPx - padT) < 18 * dpr;
+      const lblY = placeBelow ? (yCritPx + 3 * dpr) : (yCritPx - lblH - 3 * dpr);
+      ctxR.fillStyle = "rgba(5, 6, 8, 0.82)";
+      ctxR.fillRect(lblX, lblY, tw + 2 * lblPadX, lblH);
+      ctxR.fillStyle = "#ff8585";
+      ctxR.textAlign = "left";
+      ctxR.fillText(critLbl, lblX + lblPadX, lblY + 10.5 * dpr);
+      ctxR.restore();
+    }
+
     // Top-left legend & live timestamp
     ctxR.font = `${Math.round(11 * dpr)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
     const tFilm = (filmIdx < filmTimes.length) ? Number(filmTimes[filmIdx]) : s.t;
@@ -1313,6 +1395,19 @@ function initLivePreview(rootEl, DATA, opts) {
     ctxR.lineTo(padL + 22 * dpr, padT + 46 * dpr);
     ctxR.stroke();
     ctxR.fillText("Radial Mean", padL + 27 * dpr, padT + 50 * dpr);
+
+    ctxR.save();
+    ctxR.strokeStyle = "#ff6b6b";
+    ctxR.lineWidth = 1.5 * dpr;
+    ctxR.setLineDash([4 * dpr, 3 * dpr]);
+    ctxR.beginPath();
+    ctxR.moveTo(padL + 8 * dpr, padT + 63 * dpr);
+    ctxR.lineTo(padL + 22 * dpr, padT + 63 * dpr);
+    ctxR.stroke();
+    ctxR.setLineDash([]);
+    ctxR.fillStyle = "#ff8585";
+    ctxR.fillText(`Critical Dewetting (${filmHCritUm.toFixed(2)} um)`, padL + 27 * dpr, padT + 67 * dpr);
+    ctxR.restore();
 
     // Interactive hover crosshair
     if (
@@ -1370,6 +1465,9 @@ function initLivePreview(rootEl, DATA, opts) {
     scrubber.value = String(curIdx);
     const tVal = (tOverride !== undefined) ? tOverride : Number(times[curIdx] || 0);
     timeReadout.textContent = `${tVal.toFixed(2)}s / ${totalDur.toFixed(2)}s`;
+    if (lblRadialCurrentTime) {
+      lblRadialCurrentTime.textContent = `t = ${tVal.toFixed(2)}s`;
+    }
     drawChamberFrame(curIdx, tVal);
     drawPatternFrame(curIdx, tVal);
     const filmIdx = drawFilm2D(curIdx, tVal);
@@ -1468,6 +1566,19 @@ function initLivePreview(rootEl, DATA, opts) {
     btnGenVideo.addEventListener("click", onGenVideoClick);
   }
 
+  function onGenLiquidVideoClick() {
+    if (typeof opts.onAction === "function") {
+      opts.onAction({
+        type: "generate_liquid_video",
+        show_film: showFilm,
+        speed: SPEEDS[speedIdx]
+      });
+    }
+  }
+  if (btnGenLiquidVideo) {
+    btnGenLiquidVideo.addEventListener("click", onGenLiquidVideoClick);
+  }
+
   function onGenPatternPngClick() {
     if (typeof opts.onAction === "function") {
       opts.onAction({
@@ -1485,10 +1596,12 @@ function initLivePreview(rootEl, DATA, opts) {
     if (typeof opts.onAction === "function" && FILM && radialMeanArr) {
       const fIdx = Math.max(0, filmTimeIndex(curTime));
       const tFilm = (fIdx < filmTimes.length) ? Number(filmTimes[fIdx]) : curTime;
+      const radialMode = (chkRadialCurrentTime && chkRadialCurrentTime.checked) ? "current" : "process_avg";
       opts.onAction({
         type: "export_radial_csv",
         film_frame_idx: fIdx,
         time_s: tFilm,
+        radial_mode: radialMode,
         show_film: showFilm,
         speed: SPEEDS[speedIdx]
       });
@@ -1581,6 +1694,9 @@ function initLivePreview(rootEl, DATA, opts) {
     if (btnGenVideo) {
       btnGenVideo.removeEventListener("click", onGenVideoClick);
     }
+    if (btnGenLiquidVideo) {
+      btnGenLiquidVideo.removeEventListener("click", onGenLiquidVideoClick);
+    }
     if (btnGenPatternPng) {
       btnGenPatternPng.removeEventListener("click", onGenPatternPngClick);
     }
@@ -1643,6 +1759,7 @@ export default function(component) {
   const cleanup = initLivePreview(root, data.payload, {
     initialShowFilm: data.initial_show_film,
     initialSpeed: data.initial_speed,
+    initialRadialCurrentTime: data.initial_radial_current_time,
     canvasHeightPx: data.canvas_height_px,
     onAction: emitAction
   });
@@ -1679,6 +1796,7 @@ def render_live_preview_component(
     *,
     initial_show_film: bool = True,
     initial_speed: float = 1.0,
+    initial_radial_current_time: bool = False,
     canvas_height_px: int = 410,
     pending_download: dict[str, str] | None = None,
     key: str = "live_preview_widget",
@@ -1691,6 +1809,7 @@ def render_live_preview_component(
             "payload": payload_dict,
             "initial_show_film": bool(initial_show_film),
             "initial_speed": float(initial_speed),
+            "initial_radial_current_time": bool(initial_radial_current_time),
             "canvas_height_px": max(240, int(canvas_height_px)),
             "pending_download": pending_download,
         },

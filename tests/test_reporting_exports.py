@@ -29,6 +29,7 @@ from eos_sim.reporting.export import (
     render_film_summary_png,
 )
 from eos_sim.reporting.live_export import (
+    render_live_liquid_film_video_mp4,
     render_live_moving_pattern_png,
     render_live_preview_video_mp4,
 )
@@ -338,10 +339,89 @@ class TestLivePreviewExports:
             output_fps=10.0,
             frame_size=(320, 240),
         )
+        liquid_mp4_out = render_live_liquid_film_video_mp4(
+            tmp_path / "typed_liquid.mp4",
+            bundle,
+            output_fps=10.0,
+            frame_size=(320, 240),
+        )
         png_out = render_live_moving_pattern_png(
             tmp_path / "typed_pattern.png",
             bundle,
             image_size=(320, 240),
         )
         assert mp4_out.exists() and mp4_out.stat().st_size > 0
+        assert liquid_mp4_out.exists() and liquid_mp4_out.stat().st_size > 0
         assert png_out.exists() and png_out.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+    def test_render_live_liquid_film_video_mp4_respects_speed_and_renders_film(
+        self, tmp_path: Path
+    ) -> None:
+        cfg = SimConfig(grid_resolution=48, output_fps=15.0)
+        bundle = build_live_preview_bundle(
+            _sample_recipe(),
+            MachineConfig.eos(),
+            cfg,
+            include_film=True,
+            preview_grid_resolution=32,
+        )
+        mp4_1x = render_live_liquid_film_video_mp4(
+            tmp_path / "liquid_1x.mp4",
+            bundle,
+            playback_speed=1.0,
+            output_fps=15.0,
+            frame_size=(640, 480),
+        )
+        mp4_2x = render_live_liquid_film_video_mp4(
+            tmp_path / "liquid_2x.mp4",
+            bundle,
+            playback_speed=2.0,
+            output_fps=15.0,
+            frame_size=(640, 480),
+        )
+        assert mp4_1x.exists() and mp4_1x.stat().st_size > 0
+        assert mp4_2x.exists() and mp4_2x.stat().st_size > 0
+
+        def _count_and_mid(p: Path) -> tuple[int, int, int, np.ndarray]:
+            cap = cv2.VideoCapture(str(p))
+            try:
+                assert cap.isOpened()
+                n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                frames = []
+                while True:
+                    ok, fr = cap.read()
+                    if not ok:
+                        break
+                    frames.append(fr)
+                assert len(frames) >= 2
+                return n_frames, w, h, frames[len(frames) // 2]
+            finally:
+                cap.release()
+
+        n1, w1, h1, mid = _count_and_mid(mp4_1x)
+        n2, _, _, _ = _count_and_mid(mp4_2x)
+        assert (w1, h1) == (640, 480)
+        assert n2 < n1
+        # Mid-frame should contain non-background wafer/film colors
+        assert int(np.count_nonzero(np.any(mid != np.array([8, 6, 5], dtype=np.uint8), axis=2))) > 5000
+
+    def test_preview_film_radial_time_average(self) -> None:
+        cfg = SimConfig(grid_resolution=48, report_interval_mm=5.0, edge_exclusion_mm=3.0)
+        bundle = build_live_preview_bundle(
+            _sample_recipe(),
+            MachineConfig.eos(),
+            cfg,
+            include_film=True,
+            preview_grid_resolution=32,
+        )
+        assert bundle.film is not None
+        avg_rf = bundle.film.radial_time_average()
+        assert avg_rf.time_s == pytest.approx(bundle.film.times[-1])
+        assert len(avg_rf.r_centers_mm) == len(bundle.film.radial_r_mm)
+        assert len(avg_rf.mean_um) == len(bundle.film.radial_r_mm)
+        assert len(avg_rf.std_um) == len(bundle.film.radial_r_mm)
+        assert len(avg_rf.counts) == len(bundle.film.radial_r_mm)
+        assert any(np.isfinite(m) and m > 0.0 for m in avg_rf.mean_um)
+        assert all((not np.isfinite(s)) or s >= 0.0 for s in avg_rf.std_um)

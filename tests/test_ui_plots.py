@@ -659,8 +659,14 @@ class TestPlotlyFigures:
         assert "width: 92px;" in html
         assert ".section-card" in html
         assert "Nozzle Coverage:" in html
-        assert "Generate video (.mp4)" in html
+        assert "Generate Process Video (.mp4)" in html
+        assert "Generate Liquid Video (.mp4)" in html
         assert "Generate moving pattern (.png)" in html
+        assert "Critical Dewetting" in html
+        draw_pattern_section = html.split("function drawPatternFrame", 1)[1].split("function drawFilm2D", 1)[0]
+        assert "Moving Pattern (Wafer Frame)" not in draw_pattern_section
+        assert "Process Time:" in draw_pattern_section
+        assert "finalCov" in draw_pattern_section
         assert ">Recipe Simulation</div>" in html
         assert ">Moving Pattern</div>" in html
         assert ">Liquid Film</div>" in html
@@ -1085,8 +1091,11 @@ function createDOM() {
     "#btnSlower": makeElement("btnSlower"),
     "#btnFaster": makeElement("btnFaster"),
     "#btnGenVideo": makeElement("btnGenVideo"),
+    "#btnGenLiquidVideo": makeElement("btnGenLiquidVideo"),
     "#btnGenPatternPng": makeElement("btnGenPatternPng"),
     "#btnExportRadialCsv": makeElement("btnExportRadialCsv"),
+    "#chkRadialCurrentTime": Object.assign(makeElement("chkRadialCurrentTime"), { checked: false }),
+    "#lblRadialCurrentTime": makeElement("lblRadialCurrentTime"),
     "#speedLbl": makeElement("speedLbl"),
     "#scrubber": makeElement("scrubber"),
     "#timeReadout": makeElement("timeReadout"),
@@ -1274,7 +1283,58 @@ function stepRaf(ts) {
 
   els["#btnGenVideo"].click();
   assert.equal(triggerCalls, 1);
+
+  els["#btnGenLiquidVideo"].click();
+  assert.equal(triggerCalls, 2);
   if (typeof cleanup2 === "function") cleanup2();
+}
+
+// Scenario 4: Export Radial CSV defaults to process_avg and honors chkRadialCurrentTime + dynamic t label
+{
+  const { parentElement, els } = createDOM();
+  const actions = [];
+  const setTriggerValue = (_k, v) => { actions.push(v); };
+  const payload = makePayload(1.0, 11);
+  payload.film = {
+    gn: 2,
+    times: [0.0, 1.0],
+    angs: [0.0, 1.0],
+    h_crit_um: 3.0,
+    vmax_um: 10.0,
+    frames_b64: Buffer.from([10, 10, 10, 10, 20, 20, 20, 20]).toString("base64"),
+    compute_ms: 1.0,
+    substeps: 2,
+    radial_r_mm: [10.0, 20.0],
+    radial_counts: [4, 4],
+    radial_mean_b64: Buffer.from(new Float32Array([5.0, 6.0, 8.0, 9.0]).buffer).toString("base64"),
+    radial_std_b64: Buffer.from(new Float32Array([0.1, 0.2, 0.3, 0.4]).buffer).toString("base64"),
+    radial_y_max_um: 10.0,
+    wet_coverage_pct: [100.0, 100.0],
+    min_thickness_um: [5.0, 8.0],
+    max_thickness_um: [6.0, 9.0],
+    mean_thickness_um: [5.5, 8.5],
+  };
+  const cleanup = mountComponent({
+    data: { payload, initial_show_film: true, initial_speed: 1.0, initial_radial_current_time: false, canvas_height_px: 410 },
+    setTriggerValue,
+    parentElement,
+  });
+  assert.equal(els["#chkRadialCurrentTime"].checked, false);
+  assert.equal(els["#lblRadialCurrentTime"].textContent, "t = 0.00s");
+  els["#btnExportRadialCsv"].click();
+
+  els["#scrubber"].value = "10";
+  els["#scrubber"].dispatchEvent("input", {});
+  assert.equal(els["#lblRadialCurrentTime"].textContent, "t = 1.00s");
+
+  els["#chkRadialCurrentTime"].checked = true;
+  els["#btnExportRadialCsv"].click();
+  assert.equal(actions.length, 2);
+  assert.equal(actions[0].type, "export_radial_csv");
+  assert.equal(actions[0].radial_mode, "process_avg");
+  assert.equal(actions[1].type, "export_radial_csv");
+  assert.equal(actions[1].radial_mode, "current");
+  if (typeof cleanup === "function") cleanup();
 }
 """
         proc = subprocess.run(
@@ -1350,7 +1410,10 @@ function stepRaf(ts) {
         assert "film-analysis-card" in html
         assert 'id="film2dCanvas"' in html
         assert 'id="radial1dCanvas"' in html
+        assert 'id="btnGenLiquidVideo"' in html
         assert 'id="btnExportRadialCsv"' in html
+        assert 'id="chkRadialCurrentTime"' in html
+        assert 'id="lblRadialCurrentTime"' in html
         assert "Wet Coverage:" in html
         assert "Min Thickness:" in html
         assert "Max Thickness:" in html

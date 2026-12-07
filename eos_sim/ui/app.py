@@ -77,6 +77,7 @@ from eos_sim.reporting.export import (
 )
 from eos_sim.reporting.jobs import BackgroundJobManager, JobStatus
 from eos_sim.reporting.live_export import (
+    render_live_liquid_film_video_mp4,
     render_live_moving_pattern_png,
     render_live_preview_video_mp4,
 )
@@ -259,6 +260,8 @@ def _init_session_state() -> None:
         st.session_state.live_preview_show_film = True
     if "live_preview_speed" not in st.session_state:
         st.session_state.live_preview_speed = 1.0
+    if "live_preview_radial_current_time" not in st.session_state:
+        st.session_state.live_preview_radial_current_time = False
     if "live_preview_pending_download" not in st.session_state:
         st.session_state.live_preview_pending_download = None
     if "selected_process_idx" not in st.session_state:
@@ -549,6 +552,7 @@ def _render_live_preview_section(
         bundle,
         initial_show_film=bool(st.session_state.live_preview_show_film),
         initial_speed=float(st.session_state.live_preview_speed),
+        initial_radial_current_time=bool(st.session_state.live_preview_radial_current_time),
         pending_download=pending_dl,
         key="live_preview_widget",
     )
@@ -564,24 +568,41 @@ def _render_live_preview_section(
         safe_name = sanitize_output_name(recipe.name)
         act_type = preview_action.get("type")
 
-        if act_type in ("generate_video", "generate_pattern_png", "export_radial_csv"):
+        if act_type in (
+            "generate_video",
+            "generate_liquid_video",
+            "generate_pattern_png",
+            "export_radial_csv",
+        ):
+            radial_mode = str(preview_action.get("radial_mode", "process_avg"))
             if act_type == "export_radial_csv":
                 if cached_film is None or not cached_film.radial_r_mm:
                     st.warning("No computed film data available to export Radial CSV.")
                     return
-                n_film = max(1, len(cached_film.times))
-                f_idx = max(0, min(n_film - 1, int(preview_action.get("film_frame_idx", 0))))
-                t_val = float(cached_film.times[f_idx]) if cached_film.times else 0.0
-                t_tag = f"{t_val:.2f}s".replace(".", "p")
-                default_name = f"{safe_name}_radial_t{t_tag}.csv"
-                dialog_prompt = "Save Radial Profile CSV (.csv)"
+                st.session_state.live_preview_radial_current_time = radial_mode == "current"
+                if radial_mode == "process_avg":
+                    default_name = f"{safe_name}_radial_process_avg.csv"
+                    dialog_prompt = "Save Process-Average Radial Profile CSV (.csv)"
+                else:
+                    n_film = max(1, len(cached_film.times))
+                    f_idx = max(0, min(n_film - 1, int(preview_action.get("film_frame_idx", 0))))
+                    t_val = float(cached_film.times[f_idx]) if cached_film.times else 0.0
+                    t_tag = f"{t_val:.2f}s".replace(".", "p")
+                    default_name = f"{safe_name}_radial_t{t_tag}.csv"
+                    dialog_prompt = "Save Radial Profile CSV (.csv)"
                 default_ext = ".csv"
                 mime = "text/csv"
             elif act_type == "generate_video":
                 speed_tag = f"{speed:g}".replace(".", "p")
                 film_tag = "film" if show_film else "nofilm"
-                default_name = f"{safe_name}_live_preview_{film_tag}_{speed_tag}x.mp4"
-                dialog_prompt = "Save Live Preview Video (.mp4)"
+                default_name = f"{safe_name}_process_video_{film_tag}_{speed_tag}x.mp4"
+                dialog_prompt = "Save Process Video (.mp4)"
+                default_ext = ".mp4"
+                mime = "video/mp4"
+            elif act_type == "generate_liquid_video":
+                speed_tag = f"{speed:g}".replace(".", "p")
+                default_name = f"{safe_name}_liquid_video_{speed_tag}x.mp4"
+                dialog_prompt = "Save Liquid Film Video (.mp4)"
                 default_ext = ".mp4"
                 mime = "video/mp4"
             else:
@@ -605,8 +626,11 @@ def _render_live_preview_section(
                 )
                 if act_type == "export_radial_csv":
                     assert cached_film is not None
-                    f_idx = int(preview_action.get("film_frame_idx", 0))
-                    rf = cached_film.radial_frame(f_idx)
+                    if radial_mode == "process_avg":
+                        rf = cached_film.radial_time_average()
+                    else:
+                        f_idx = int(preview_action.get("film_frame_idx", 0))
+                        rf = cached_film.radial_frame(f_idx)
                     export_preview_radial_csv(
                         render_target,
                         r_centers_mm=list(rf.r_centers_mm),
@@ -618,14 +642,36 @@ def _render_live_preview_section(
                 elif act_type == "generate_video":
                     export_bundle = bundle
                     if show_film and export_bundle.film is None:
-                        with st.spinner("Computing liquid film & rendering video (.mp4)..."):
-                            film_data = compute_live_preview_film_data(recipe, machine, cfg)
+                        with st.spinner("Computing liquid film & rendering process video (.mp4)..."):
+                            film_data = compute_live_preview_film_data(
+                                recipe,
+                                machine,
+                                cfg,
+                                preview_grid_resolution=fast_res,
+                            )
                         export_bundle = bundle.with_film(film_data)
-                    with st.spinner("Generating live preview video (.mp4)..."):
+                    with st.spinner("Generating process video (.mp4)..."):
                         render_live_preview_video_mp4(
                             render_target,
                             export_bundle,
                             show_film=show_film,
+                            playback_speed=speed,
+                        )
+                elif act_type == "generate_liquid_video":
+                    export_bundle = bundle
+                    if export_bundle.film is None:
+                        with st.spinner("Computing liquid film & rendering liquid video (.mp4)..."):
+                            film_data = compute_live_preview_film_data(
+                                recipe,
+                                machine,
+                                cfg,
+                                preview_grid_resolution=fast_res,
+                            )
+                        export_bundle = bundle.with_film(film_data)
+                    with st.spinner("Generating liquid film video (.mp4)..."):
+                        render_live_liquid_film_video_mp4(
+                            render_target,
+                            export_bundle,
                             playback_speed=speed,
                         )
                 else:

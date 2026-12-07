@@ -626,6 +626,309 @@ def render_live_preview_video_mp4(
     return path
 
 
+def _format_tick_val(val: float) -> str:
+    if abs(val) < 1e-9:
+        return "0"
+    if val >= 100.0:
+        return f"{val:.0f}"
+    if val >= 10.0:
+        return f"{val:.1f}"
+    return f"{val:.2f}"
+
+
+def render_live_liquid_film_video_mp4(
+    filepath: str | Path,
+    payload: LivePreviewBundle | dict[str, Any],
+    *,
+    playback_speed: float = 1.0,
+    output_fps: float = 30.0,
+    frame_size: tuple[int, int] = (840, 624),
+) -> Path:
+    """Export the 2D Liquid Film (Wafer Frame) canvas to an MP4 matching the live UI panel."""
+    speed = float(playback_speed)
+    fps = float(output_fps)
+    if speed <= 0.0:
+        raise ValueError(f"playback_speed must be > 0, got {playback_speed}")
+    if fps <= 0.0:
+        raise ValueError(f"output_fps must be > 0, got {output_fps}")
+    w, h = int(frame_size[0]), int(frame_size[1])
+    if w <= 0 or h <= 0:
+        raise ValueError(f"frame_size dimensions must be > 0, got {frame_size}")
+
+    payload_dict, film_obj = _unwrap_preview_payload(payload, include_film=True)
+
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    scale_ui = float(h) / 410.0
+    cb_margin_r = 72.0 * scale_ui
+    plot_w = max(120.0 * scale_ui, float(w) - cb_margin_r)
+    wafer = payload_dict.get("wafer") or {}
+    r_mm = float(wafer.get("radius_mm", 150.0))
+    vp = _Viewport(
+        int(round(plot_w)),
+        h,
+        -r_mm * 1.12,
+        r_mm * 1.12,
+        -r_mm * 1.12,
+        r_mm * 1.12,
+        16.0 * scale_ui,
+    )
+
+    # Pre-render static wafer-frame grid, colorbar, and labels once
+    bg_bgr = np.full((h, w, 3), _BG_BGR, dtype=np.uint8)
+    y_bot_grid = int(round(vp.to_y(-r_mm * 1.05)))
+    y_top_grid = int(round(vp.to_y(r_mm * 1.05)))
+    x_left_grid = int(round(vp.to_x(-r_mm * 1.05)))
+    x_right_grid = int(round(vp.to_x(r_mm * 1.05)))
+    ticks = (-100, -50, 0, 50, 100)
+    for g in ticks:
+        if abs(g) <= r_mm:
+            px = int(round(vp.to_x(float(g))))
+            cv2.line(bg_bgr, (px, y_top_grid), (px, y_bot_grid), _GRID_BGR, thickness=1)
+            py = int(round(vp.to_y(float(g))))
+            cv2.line(bg_bgr, (x_left_grid, py), (x_right_grid, py), _GRID_BGR, thickness=1)
+
+    cb_x = int(round(plot_w + 10.0 * scale_ui))
+    cb_w = max(6, int(round(14.0 * scale_ui)))
+    cb_top = int(round(44.0 * scale_ui))
+    cb_bot = int(round(float(h) - 24.0 * scale_ui))
+    cb_h = max(int(round(40.0 * scale_ui)), cb_bot - cb_top)
+    cb_bot = cb_top + cb_h
+    steps = 64
+    for si in range(steps):
+        frac = 1.0 - (si / float(steps - 1))
+        lut_idx = min(255, max(0, int(round(frac * 255.0))))
+        col_bgr = tuple(int(c) for c in _VIRIDIS_BGR_LUT[lut_idx])
+        y0_s = int(round(cb_top + (si / float(steps)) * cb_h))
+        y1_s = max(y0_s + 1, int(round(cb_top + ((si + 1) / float(steps)) * cb_h)))
+        cv2.rectangle(bg_bgr, (cb_x, y0_s), (cb_x + cb_w, y1_s), col_bgr, thickness=-1)
+    cv2.rectangle(bg_bgr, (cb_x, cb_top), (cb_x + cb_w, cb_bot), (80, 66, 58), thickness=max(1, int(round(scale_ui))))
+
+    tick_font, has_ttf_tick = _load_mono_font(round(10 * scale_ui))
+    bg_pil = Image.fromarray(cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2RGB)).convert("RGBA")
+    tick_overlay = Image.new("RGBA", bg_pil.size, (0, 0, 0, 0))
+    tdraw = ImageDraw.Draw(tick_overlay)
+    tick_fill = (160, 175, 195, 115)
+    for g in ticks:
+        if abs(g) <= r_mm:
+            tx = vp.to_x(float(g)) - 10.0 * scale_ui
+            ty = vp.to_y(-r_mm * 1.06) + 9.0 * scale_ui
+            if has_ttf_tick:
+                tdraw.text((tx, ty), str(g), font=tick_font, fill=tick_fill, anchor="ls")
+            else:
+                tdraw.text((tx, ty - 8.0 * scale_ui), str(g), font=tick_font, fill=tick_fill)
+            tx_y = vp.to_x(-r_mm * 1.09)
+            ty_y = vp.to_y(float(g)) + 3.0 * scale_ui
+            if has_ttf_tick:
+                tdraw.text((tx_y, ty_y), str(g), font=tick_font, fill=tick_fill, anchor="ls")
+            else:
+                tdraw.text((tx_y, ty_y - 8.0 * scale_ui), str(g), font=tick_font, fill=tick_fill)
+
+    cb_label_fill = (197, 206, 216, 255)
+    vmax_um = film_obj.vmax_um if film_obj is not None else 10.0
+    if has_ttf_tick:
+        tdraw.text((cb_x, cb_top - 6.0 * scale_ui), "um", font=tick_font, fill=cb_label_fill, anchor="ls")
+    else:
+        tdraw.text((cb_x, cb_top - 16.0 * scale_ui), "um", font=tick_font, fill=cb_label_fill)
+    n_ticks = 4
+    for ti in range(n_ticks + 1):
+        frac = ti / float(n_ticks)
+        val = vmax_um * (1.0 - frac)
+        ty = cb_top + frac * cb_h + 3.0 * scale_ui
+        tx = cb_x + cb_w + 5.0 * scale_ui
+        lbl = _format_tick_val(val)
+        if has_ttf_tick:
+            tdraw.text((tx, ty), lbl, font=tick_font, fill=cb_label_fill, anchor="ls")
+        else:
+            tdraw.text((tx, ty - 8.0 * scale_ui), lbl, font=tick_font, fill=cb_label_fill)
+
+    bg_composed = Image.alpha_composite(bg_pil, tick_overlay).convert("RGB")
+    static_bg_bgr: NDArray[np.uint8] = np.asarray(
+        cv2.cvtColor(np.asarray(bg_composed, dtype=np.uint8), cv2.COLOR_RGB2BGR),
+        dtype=np.uint8,
+    )
+
+    ox, oy = vp.to_pt(0.0, 0.0)
+    r_px = max(2, int(round(r_mm * vp.scale)))
+    rim_thick = max(1, int(round(1.8 * scale_ui)))
+
+    film_gn = 0
+    film_times: list[float] = []
+    film_wet_arr: tuple[float, ...] = ()
+    film_min_arr: tuple[float, ...] = ()
+    film_max_arr: tuple[float, ...] = ()
+    film_mean_arr: tuple[float, ...] = ()
+    film_arr: NDArray[np.uint8] | None = None
+    flipped_wafer_mask: NDArray[np.bool_] | None = None
+    if film_obj is not None:
+        decoded = film_obj.decode_film_frames()
+        if decoded is not None:
+            film_gn = film_obj.gn
+            film_times = list(film_obj.times)
+            film_wet_arr = film_obj.wet_coverage_pct
+            film_min_arr = film_obj.min_thickness_um
+            film_max_arr = film_obj.max_thickness_um
+            film_mean_arr = film_obj.mean_thickness_um
+            film_arr = decoded
+            cell_world = (2.0 * r_mm) / float(film_gn)
+            wx_centers = -r_mm + (np.arange(film_gn, dtype=np.float64) + 0.5) * cell_world
+            wy_centers = r_mm - (np.arange(film_gn, dtype=np.float64) + 0.5) * cell_world
+            wx_g, wy_g = np.meshgrid(wx_centers, wy_centers, indexing="xy")
+            flipped_wafer_mask = (wx_g * wx_g + wy_g * wy_g) <= (r_mm * r_mm)
+
+    x0_roi = max(0, ox - r_px)
+    y0_roi = max(0, oy - r_px)
+    x1_roi = min(w, ox + r_px)
+    y1_roi = min(h, oy + r_px)
+    roi_w = max(0, x1_roi - x0_roi)
+    roi_h = max(0, y1_roi - y0_roi)
+    disc_mask_roi: NDArray[np.bool_] | None = None
+    if roi_w > 0 and roi_h > 0:
+        yy_roi, xx_roi = np.ogrid[y0_roi:y1_roi, x0_roi:x1_roi]
+        disc_mask_roi = ((xx_roi - ox) ** 2 + (yy_roi - oy) ** 2) <= (r_px * r_px)
+
+    film_alpha = 232.0 / 255.0
+    cached_film_idx = -1
+    cached_film_bgr_full: NDArray[np.uint8] | None = None
+    cached_film_wet_full: NDArray[np.bool_] | None = None
+    cached_front_segs: list[tuple[tuple[int, int], tuple[int, int]]] = []
+
+    total_dur = max(0.0, float(payload_dict.get("total_duration_s", 0.0)))
+    if total_dur <= 0.0:
+        sim_times = [0.0]
+    else:
+        real_dur = total_dur / speed
+        n_frames = max(2, int(round(real_dur * fps)) + 1)
+        sim_times = [min(total_dur, (k * speed) / fps) for k in range(n_frames)]
+        if sim_times[-1] < total_dur - 1e-6:
+            sim_times.append(total_dur)
+
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")  # type: ignore[attr-defined]
+    writer = cv2.VideoWriter(str(path), fourcc, fps, (w, h))
+    if not writer.isOpened():
+        raise RuntimeError(f"Failed to open cv2.VideoWriter for {path}")
+
+    try:
+        for t_sim in sim_times:
+            frame = static_bg_bgr.copy()
+            s = _sample_payload_at_time(payload_dict, t_sim)
+
+            cv2.circle(frame, (ox, oy), r_px, _WAFER_BGR, thickness=-1, lineType=cv2.LINE_AA)
+
+            f_idx = -1
+            has_film = False
+            if film_arr is not None and film_times and disc_mask_roi is not None:
+                if len(film_times) == 1 or s["t"] <= film_times[0]:
+                    f_idx = 0
+                elif s["t"] >= film_times[-1]:
+                    f_idx = len(film_times) - 1
+                else:
+                    f_idx = max(0, min(len(film_times) - 1, bisect_right(film_times, s["t"]) - 1))
+                has_film = True
+
+                if f_idx != cached_film_idx or cached_film_bgr_full is None or cached_film_wet_full is None:
+                    q_slice = film_arr[f_idx]
+                    wet_small = (q_slice > 0).astype(np.uint8)
+                    lut_idx = np.where(
+                        q_slice > 0,
+                        np.clip(
+                            np.rint(((q_slice.astype(np.float32) - 1.0) / 254.0) * 255.0),
+                            0,
+                            255,
+                        ).astype(np.uint8),
+                        0,
+                    )
+                    bgr_small = _VIRIDIS_BGR_LUT[lut_idx]
+                    diam = max(2, 2 * r_px)
+                    bgr_resized = cv2.resize(bgr_small, (diam, diam), interpolation=cv2.INTER_LINEAR)
+                    alpha_resized = cv2.resize(
+                        wet_small.astype(np.float32), (diam, diam), interpolation=cv2.INTER_LINEAR
+                    )
+                    cached_film_bgr_full = np.asarray(bgr_resized, dtype=np.uint8)
+                    cached_film_wet_full = alpha_resized > 0.25
+
+                    cached_front_segs = []
+                    wet_pct_chk = float(film_wet_arr[f_idx]) if f_idx < len(film_wet_arr) else 0.0
+                    if 0.0 < wet_pct_chk < 100.0 and flipped_wafer_mask is not None and film_gn > 1:
+                        wet_grid = (q_slice > 0) & flipped_wafer_mask
+                        dry_grid = (q_slice == 0) & flipped_wafer_mask
+                        cell_px = (2.0 * float(r_px)) / float(film_gn)
+                        x0_disc = float(ox - r_px)
+                        y0_disc = float(oy - r_px)
+                        v_edges = (wet_grid[:, :-1] & dry_grid[:, 1:]) | (dry_grid[:, :-1] & wet_grid[:, 1:])
+                        v_rows, v_cols = np.nonzero(v_edges)
+                        for r_i, c_i in zip(v_rows.tolist(), v_cols.tolist()):
+                            ex = int(round(x0_disc + (c_i + 1) * cell_px))
+                            ey0 = int(round(y0_disc + r_i * cell_px))
+                            ey1 = int(round(y0_disc + (r_i + 1) * cell_px))
+                            cached_front_segs.append(((ex, ey0), (ex, ey1)))
+                        h_edges = (wet_grid[:-1, :] & dry_grid[1:, :]) | (dry_grid[:-1, :] & wet_grid[1:, :])
+                        h_rows, h_cols = np.nonzero(h_edges)
+                        for r_i, c_i in zip(h_rows.tolist(), h_cols.tolist()):
+                            ey = int(round(y0_disc + (r_i + 1) * cell_px))
+                            ex0 = int(round(x0_disc + c_i * cell_px))
+                            ex1 = int(round(x0_disc + (c_i + 1) * cell_px))
+                            cached_front_segs.append(((ex0, ey), (ex1, ey)))
+
+                    cached_film_idx = f_idx
+
+                sx0 = x0_roi - (ox - r_px)
+                sy0 = y0_roi - (oy - r_px)
+                sx1 = sx0 + roi_w
+                sy1 = sy0 + roi_h
+                if cached_film_bgr_full is not None and cached_film_wet_full is not None:
+                    film_crop = cached_film_bgr_full[sy0:sy1, sx0:sx1]
+                    blend_mask = disc_mask_roi & cached_film_wet_full[sy0:sy1, sx0:sx1]
+                    if np.any(blend_mask):
+                        roi = frame[y0_roi:y1_roi, x0_roi:x1_roi]
+                        blended = (
+                            roi[blend_mask].astype(np.float32) * (1.0 - film_alpha)
+                            + film_crop[blend_mask].astype(np.float32) * film_alpha
+                        ).astype(np.uint8)
+                        roi[blend_mask] = blended
+
+                if cached_front_segs:
+                    front_thick = max(1, int(round(max(1.5, 2.0 * scale_ui))))
+                    for p0, p1 in cached_front_segs:
+                        cv2.line(frame, p0, p1, (48, 59, 255), thickness=front_thick, lineType=cv2.LINE_AA)
+
+            # Wafer edge rim
+            cv2.circle(frame, (ox, oy), r_px, (188, 180, 174), thickness=rim_thick, lineType=cv2.LINE_AA)
+
+            # Active Nozzle marker in wafer frame (no trajectory)
+            if s["wx"] is not None and s["wy"] is not None and int(s["spray"]) == 1:
+                n_pt = vp.to_pt(float(s["wx"]), float(s["wy"]))
+                noz_r = max(3, int(round(5.8 * scale_ui)))
+                cv2.circle(frame, n_pt, noz_r, (0, 149, 255), thickness=-1, lineType=cv2.LINE_AA)
+                cv2.circle(
+                    frame,
+                    n_pt,
+                    noz_r,
+                    (255, 255, 255),
+                    thickness=max(1, int(round(1.6 * scale_ui))),
+                    lineType=cv2.LINE_AA,
+                )
+
+            wet_pct = float(film_wet_arr[f_idx]) if (has_film and f_idx < len(film_wet_arr)) else 0.0
+            min_um = float(film_min_arr[f_idx]) if (has_film and f_idx < len(film_min_arr)) else 0.0
+            max_um = float(film_max_arr[f_idx]) if (has_film and f_idx < len(film_max_arr)) else 0.0
+            mean_um = float(film_mean_arr[f_idx]) if (has_film and f_idx < len(film_mean_arr)) else 0.0
+            hud_lines = [
+                f"Time: {s['t']:.2f}s | {round(s['rpm'])} RPM",
+                f"Wet Coverage: {wet_pct:.1f}%",
+                f"Min Thickness: {min_um:.2f} um",
+                f"Max Thickness: {max_um:.2f} um",
+                f"Mean Thickness: {mean_um:.2f} um",
+            ]
+            frame = _draw_hud_and_badge(frame, hud_lines, "Liquid Film", scale_ui)
+            writer.write(frame)
+    finally:
+        writer.release()
+
+    return path
+
+
 def render_live_moving_pattern_png(
     filepath: str | Path,
     payload: LivePreviewBundle | dict[str, Any],
@@ -716,10 +1019,12 @@ def render_live_moving_pattern_png(
             lineType=cv2.LINE_AA,
         )
 
+    f_cov = (payload_dict.get("frames") or {}).get("cov") or []
+    final_cov = float(f_cov[-1]) if f_cov else float(s_end["cov"])
     hud_lines = [
-        "Moving Pattern (Wafer Frame)",
+        f"Process Time: {float(s_end['pt']):.2f}s / {float(s_end['pd']):.2f}s",
         f"r = {r_noz_text}",
-        f"Nozzle Coverage: {float(s_end['cov']):.1f}%",
+        f"Nozzle Coverage: {float(s_end['cov']):.1f}% / {final_cov:.1f}%",
     ]
     img = _draw_hud_and_badge(img, hud_lines, "Live Moving Pattern (Wafer Frame)", scale_ui)
 

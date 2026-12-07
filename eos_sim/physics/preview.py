@@ -105,6 +105,75 @@ class PreviewFilmData:
             counts=self.radial_counts,
         )
 
+    def radial_time_average(self) -> PreviewRadialFrame:
+        """Compute trapezoidal time-averaged radial thickness profile over the full process."""
+        n_bins = len(self.radial_r_mm)
+        n_frames = len(self.times)
+        t_end = float(self.times[-1]) if self.times else 0.0
+        if n_bins == 0 or n_frames == 0 or not self.radial_mean_b64:
+            return PreviewRadialFrame(
+                time_s=t_end,
+                r_centers_mm=(),
+                mean_um=(),
+                std_um=(),
+                counts=(),
+            )
+
+        mean_all = np.frombuffer(
+            base64.b64decode(self.radial_mean_b64), dtype="<f4"
+        ).reshape(n_frames, n_bins).astype(np.float64)
+        if self.radial_std_b64:
+            std_all = np.frombuffer(
+                base64.b64decode(self.radial_std_b64), dtype="<f4"
+            ).reshape(n_frames, n_bins).astype(np.float64)
+        else:
+            std_all = np.zeros_like(mean_all)
+
+        if n_frames <= 1:
+            weights = np.ones(n_frames, dtype=np.float64)
+        else:
+            t_arr = np.asarray(self.times, dtype=np.float64)
+            weights = np.zeros(n_frames, dtype=np.float64)
+            weights[0] = 0.5 * max(0.0, t_arr[1] - t_arr[0])
+            weights[-1] = 0.5 * max(0.0, t_arr[-1] - t_arr[-2])
+            if n_frames > 2:
+                weights[1:-1] = 0.5 * np.maximum(0.0, t_arr[2:] - t_arr[:-2])
+            w_sum = float(np.sum(weights))
+            if w_sum > 0.0:
+                weights /= w_sum
+            else:
+                weights = np.full(n_frames, 1.0 / float(n_frames), dtype=np.float64)
+
+        avg_means: list[float] = []
+        avg_stds: list[float] = []
+        for b in range(n_bins):
+            col_m = mean_all[:, b]
+            finite_mask = np.isfinite(col_m)
+            if not np.any(finite_mask):
+                avg_means.append(float("nan"))
+                avg_stds.append(float("nan"))
+                continue
+            w_valid = weights[finite_mask]
+            w_valid_sum = float(np.sum(w_valid))
+            if w_valid_sum <= 0.0:
+                w_valid = np.full(int(np.count_nonzero(finite_mask)), 1.0 / float(np.count_nonzero(finite_mask)))
+                w_valid_sum = 1.0
+            m_valid = col_m[finite_mask]
+            col_s = std_all[:, b][finite_mask]
+            s_valid = np.where(np.isfinite(col_s), col_s, 0.0)
+            mu = float(np.sum(w_valid * m_valid) / w_valid_sum)
+            var = float(np.sum(w_valid * (s_valid * s_valid + (m_valid - mu) ** 2)) / w_valid_sum)
+            avg_means.append(mu)
+            avg_stds.append(math.sqrt(max(0.0, var)))
+
+        return PreviewRadialFrame(
+            time_s=t_end,
+            r_centers_mm=self.radial_r_mm,
+            mean_um=tuple(avg_means),
+            std_um=tuple(avg_stds),
+            counts=self.radial_counts,
+        )
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PreviewFilmData:
         """Reconstruct a typed PreviewFilmData instance from its serialized JS dict."""
