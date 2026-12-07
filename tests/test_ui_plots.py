@@ -1328,12 +1328,20 @@ function stepRaf(ts) {
   assert.equal(els["#lblRadialCurrentTime"].textContent, "t = 1.00s");
 
   els["#chkRadialCurrentTime"].checked = true;
+  els["#btnGenLiquidVideo"].click();
+  els["#btnGenVideo"].click();
   els["#btnExportRadialCsv"].click();
-  assert.equal(actions.length, 2);
+  assert.equal(actions.length, 4);
   assert.equal(actions[0].type, "export_radial_csv");
   assert.equal(actions[0].radial_mode, "process_avg");
-  assert.equal(actions[1].type, "export_radial_csv");
-  assert.equal(actions[1].radial_mode, "current");
+  assert.equal(actions[0].radial_current_time, false);
+  assert.equal(actions[1].type, "generate_liquid_video");
+  assert.equal(actions[1].radial_current_time, true);
+  assert.equal(actions[2].type, "generate_video");
+  assert.equal(actions[2].radial_current_time, true);
+  assert.equal(actions[3].type, "export_radial_csv");
+  assert.equal(actions[3].radial_mode, "current");
+  assert.equal(actions[3].radial_current_time, true);
   if (typeof cleanup === "function") cleanup();
 }
 """
@@ -1431,7 +1439,6 @@ function stepRaf(ts) {
             r_centers_mm=[1.0, 3.0, 5.0],
             mean_um=[12.5, 13.0, 14.25],
             std_um=[0.2, 0.4, 0.6],
-            counts=[10, 24, 38],
             time_s=1.25,
         )
         assert out.exists()
@@ -1442,11 +1449,28 @@ function stepRaf(ts) {
             "radius_mm",
             "film_thickness_mean_um",
             "film_thickness_std_um",
-            "cell_count",
         ]
         assert len(rows) == 4
         assert rows[1][0] == "1.2500"
         assert rows[1][1] == "1.0000"
-        assert rows[2][4] == "24"
+        assert rows[2][2] == "13"
+
+        out_avg = export_preview_radial_csv(
+            tmp_path / "preview_rad_avg.csv",
+            r_centers_mm=[1.0, 3.0],
+            mean_um=[10.5, 11.0],
+            std_um=[0.1, 0.2],
+            time_label="avg(0.00-12.23s)",
+        )
+        with out_avg.open("r", encoding="utf-8-sig") as f:
+            avg_rows = list(csv.reader(f))
+        assert avg_rows[0] == [
+            "time_s",
+            "radius_mm",
+            "film_thickness_mean_um",
+            "film_thickness_std_um",
+        ]
+        assert avg_rows[1][0] == "avg(0.00-12.23s)"
+        assert avg_rows[2][0] == "avg(0.00-12.23s)"
 
 

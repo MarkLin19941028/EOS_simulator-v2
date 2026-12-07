@@ -384,6 +384,114 @@ def _unwrap_preview_payload(
     return payload, film_obj
 
 
+def _validate_video_params(
+    playback_speed: float,
+    output_fps: float,
+    frame_size: tuple[int, int],
+) -> tuple[float, float, int, int]:
+    speed = float(playback_speed)
+    fps = float(output_fps)
+    if speed <= 0.0:
+        raise ValueError(f"playback_speed must be > 0, got {playback_speed}")
+    if fps <= 0.0:
+        raise ValueError(f"output_fps must be > 0, got {output_fps}")
+    w, h = int(frame_size[0]), int(frame_size[1])
+    if w <= 0 or h <= 0:
+        raise ValueError(f"frame_size dimensions must be > 0, got {frame_size}")
+    return speed, fps, w, h
+
+
+def _build_sim_times(total_dur: float, speed: float, fps: float) -> list[float]:
+    if total_dur <= 0.0:
+        return [0.0]
+    real_dur = total_dur / speed
+    n_frames = max(2, int(round(real_dur * fps)) + 1)
+    sim_times = [min(total_dur, (k * speed) / fps) for k in range(n_frames)]
+    if sim_times[-1] < total_dur - 1e-6:
+        sim_times.append(total_dur)
+    return sim_times
+
+
+def _lookup_film_frame_idx(film_times: list[float], t_val: float) -> int:
+    if len(film_times) == 1 or t_val <= film_times[0]:
+        return 0
+    if t_val >= film_times[-1]:
+        return len(film_times) - 1
+    return max(0, min(len(film_times) - 1, bisect_right(film_times, t_val) - 1))
+
+
+def _compute_disc_roi(
+    ox: int,
+    oy: int,
+    r_px: int,
+    w: int,
+    h: int,
+) -> tuple[int, int, int, int, NDArray[np.bool_] | None]:
+    x0_roi = max(0, ox - r_px)
+    y0_roi = max(0, oy - r_px)
+    x1_roi = min(w, ox + r_px)
+    y1_roi = min(h, oy + r_px)
+    roi_w = max(0, x1_roi - x0_roi)
+    roi_h = max(0, y1_roi - y0_roi)
+    disc_mask_roi: NDArray[np.bool_] | None = None
+    if roi_w > 0 and roi_h > 0:
+        yy_roi, xx_roi = np.ogrid[y0_roi:y1_roi, x0_roi:x1_roi]
+        disc_mask_roi = ((xx_roi - ox) ** 2 + (yy_roi - oy) ** 2) <= (r_px * r_px)
+    return x0_roi, y0_roi, x1_roi, y1_roi, disc_mask_roi
+
+
+def _quantized_slice_to_bgr_and_alpha(
+    q_slice: NDArray[np.uint8],
+    diam: int,
+) -> tuple[NDArray[np.uint8], NDArray[np.float32]]:
+    wet_small = (q_slice > 0).astype(np.float32)
+    lut_idx = np.where(
+        q_slice > 0,
+        np.clip(np.rint(((q_slice.astype(np.float32) - 1.0) / 254.0) * 255.0), 0, 255).astype(
+            np.uint8
+        ),
+        0,
+    )
+    bgr_small = _VIRIDIS_BGR_LUT[lut_idx]
+    bgr_resized = np.asarray(
+        cv2.resize(bgr_small, (diam, diam), interpolation=cv2.INTER_LINEAR),
+        dtype=np.uint8,
+    )
+    alpha_resized = np.asarray(
+        cv2.resize(wet_small, (diam, diam), interpolation=cv2.INTER_LINEAR),
+        dtype=np.float32,
+    )
+    return bgr_resized, alpha_resized
+
+
+def _blend_film_onto_frame(
+    frame: NDArray[np.uint8],
+    film_bgr: NDArray[np.uint8],
+    film_wet: NDArray[np.bool_],
+    ox: int,
+    oy: int,
+    r_px: int,
+    x0_roi: int,
+    y0_roi: int,
+    x1_roi: int,
+    y1_roi: int,
+    disc_mask_roi: NDArray[np.bool_],
+    alpha: float = 232.0 / 255.0,
+) -> None:
+    sx0 = x0_roi - (ox - r_px)
+    sy0 = y0_roi - (oy - r_px)
+    sx1 = sx0 + (x1_roi - x0_roi)
+    sy1 = sy0 + (y1_roi - y0_roi)
+    film_crop = film_bgr[sy0:sy1, sx0:sx1]
+    blend_mask = disc_mask_roi & film_wet[sy0:sy1, sx0:sx1]
+    if np.any(blend_mask):
+        roi = frame[y0_roi:y1_roi, x0_roi:x1_roi]
+        roi[blend_mask] = (
+            roi[blend_mask].astype(np.float32) * (1.0 - alpha)
+            + film_crop[blend_mask].astype(np.float32) * alpha
+        ).astype(np.uint8)
+
+
 def render_live_preview_video_mp4(
     filepath: str | Path,
     payload: LivePreviewBundle | dict[str, Any],
@@ -394,15 +502,7 @@ def render_live_preview_video_mp4(
     frame_size: tuple[int, int] = (840, 624),
 ) -> Path:
     """Export the left Live Recipe Simulation (Chamber Frame) canvas to an MP4 matching live UI settings."""
-    speed = float(playback_speed)
-    fps = float(output_fps)
-    if speed <= 0.0:
-        raise ValueError(f"playback_speed must be > 0, got {playback_speed}")
-    if fps <= 0.0:
-        raise ValueError(f"output_fps must be > 0, got {output_fps}")
-    w, h = int(frame_size[0]), int(frame_size[1])
-    if w <= 0 or h <= 0:
-        raise ValueError(f"frame_size dimensions must be > 0, got {frame_size}")
+    speed, fps, w, h = _validate_video_params(playback_speed, output_fps, frame_size)
 
     payload_dict, film_obj = _unwrap_preview_payload(payload, include_film=show_film)
 
@@ -476,31 +576,14 @@ def render_live_preview_video_mp4(
             film_arr = decoded
 
     # Precompute wafer disc ROI bounds and circular clip mask for film blending
-    x0_roi = max(0, ox - r_px)
-    y0_roi = max(0, oy - r_px)
-    x1_roi = min(w, ox + r_px)
-    y1_roi = min(h, oy + r_px)
-    roi_w = max(0, x1_roi - x0_roi)
-    roi_h = max(0, y1_roi - y0_roi)
-    disc_mask_roi: NDArray[np.bool_] | None = None
-    if roi_w > 0 and roi_h > 0:
-        yy_roi, xx_roi = np.ogrid[y0_roi:y1_roi, x0_roi:x1_roi]
-        disc_mask_roi = ((xx_roi - ox) ** 2 + (yy_roi - oy) ** 2) <= (r_px * r_px)
+    x0_roi, y0_roi, x1_roi, y1_roi, disc_mask_roi = _compute_disc_roi(ox, oy, r_px, w, h)
 
-    film_alpha = 232.0 / 255.0
     cached_film_idx = -1
     cached_film_bgr_full: NDArray[np.uint8] | None = None
     cached_film_wet_full: NDArray[np.bool_] | None = None
 
     total_dur = max(0.0, float(payload_dict.get("total_duration_s", 0.0)))
-    if total_dur <= 0.0:
-        sim_times = [0.0]
-    else:
-        real_dur = total_dur / speed
-        n_frames = max(2, int(round(real_dur * fps)) + 1)
-        sim_times = [min(total_dur, (k * speed) / fps) for k in range(n_frames)]
-        if sim_times[-1] < total_dur - 1e-6:
-            sim_times.append(total_dur)
+    sim_times = _build_sim_times(total_dur, speed, fps)
 
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")  # type: ignore[attr-defined]
     writer = cv2.VideoWriter(str(path), fourcc, fps, (w, h))
@@ -518,28 +601,12 @@ def render_live_preview_video_mp4(
 
             # Film overlay when show_film is True
             if show_film and film_arr is not None and film_times and disc_mask_roi is not None:
-                if len(film_times) == 1 or s["t"] <= film_times[0]:
-                    f_idx = 0
-                elif s["t"] >= film_times[-1]:
-                    f_idx = len(film_times) - 1
-                else:
-                    f_idx = max(0, min(len(film_times) - 1, bisect_right(film_times, s["t"]) - 1))
+                f_idx = _lookup_film_frame_idx(film_times, float(s["t"]))
 
                 if f_idx != cached_film_idx or cached_film_bgr_full is None or cached_film_wet_full is None:
-                    q_slice = film_arr[f_idx]
-                    wet_small = (q_slice > 0).astype(np.uint8)
-                    lut_idx = np.where(
-                        q_slice > 0,
-                        np.clip(np.rint(((q_slice.astype(np.float32) - 1.0) / 254.0) * 255.0), 0, 255).astype(
-                            np.uint8
-                        ),
-                        0,
-                    )
-                    bgr_small = _VIRIDIS_BGR_LUT[lut_idx]
                     diam = max(2, 2 * r_px)
-                    bgr_resized = cv2.resize(bgr_small, (diam, diam), interpolation=cv2.INTER_LINEAR)
-                    alpha_resized = cv2.resize(
-                        wet_small.astype(np.float32), (diam, diam), interpolation=cv2.INTER_LINEAR
+                    bgr_resized, alpha_resized = _quantized_slice_to_bgr_and_alpha(
+                        film_arr[f_idx], diam
                     )
                     film_ang = film_angs[f_idx] if f_idx < len(film_angs) else ang
                     rot_mat = cv2.getRotationMatrix2D((diam * 0.5, diam * 0.5), math.degrees(film_ang), 1.0)
@@ -553,20 +620,20 @@ def render_live_preview_video_mp4(
                     cached_film_wet_full = alpha_rot > 0.25
                     cached_film_idx = f_idx
 
-                sx0 = x0_roi - (ox - r_px)
-                sy0 = y0_roi - (oy - r_px)
-                sx1 = sx0 + roi_w
-                sy1 = sy0 + roi_h
                 if cached_film_bgr_full is not None and cached_film_wet_full is not None:
-                    film_crop = cached_film_bgr_full[sy0:sy1, sx0:sx1]
-                    blend_mask = disc_mask_roi & cached_film_wet_full[sy0:sy1, sx0:sx1]
-                    if np.any(blend_mask):
-                        roi = frame[y0_roi:y1_roi, x0_roi:x1_roi]
-                        blended = (
-                            roi[blend_mask].astype(np.float32) * (1.0 - film_alpha)
-                            + film_crop[blend_mask].astype(np.float32) * film_alpha
-                        ).astype(np.uint8)
-                        roi[blend_mask] = blended
+                    _blend_film_onto_frame(
+                        frame,
+                        cached_film_bgr_full,
+                        cached_film_wet_full,
+                        ox,
+                        oy,
+                        r_px,
+                        x0_roi,
+                        y0_roi,
+                        x1_roi,
+                        y1_roi,
+                        disc_mask_roi,
+                    )
 
             # Wafer rim, center dot, rotating notch
             cv2.circle(frame, (ox, oy), r_px, _CYAN_BGR, thickness=rim_thick, lineType=cv2.LINE_AA)
@@ -645,15 +712,7 @@ def render_live_liquid_film_video_mp4(
     frame_size: tuple[int, int] = (840, 624),
 ) -> Path:
     """Export the 2D Liquid Film (Wafer Frame) canvas to an MP4 matching the live UI panel."""
-    speed = float(playback_speed)
-    fps = float(output_fps)
-    if speed <= 0.0:
-        raise ValueError(f"playback_speed must be > 0, got {playback_speed}")
-    if fps <= 0.0:
-        raise ValueError(f"output_fps must be > 0, got {output_fps}")
-    w, h = int(frame_size[0]), int(frame_size[1])
-    if w <= 0 or h <= 0:
-        raise ValueError(f"frame_size dimensions must be > 0, got {frame_size}")
+    speed, fps, w, h = _validate_video_params(playback_speed, output_fps, frame_size)
 
     payload_dict, film_obj = _unwrap_preview_payload(payload, include_film=True)
 
@@ -777,32 +836,15 @@ def render_live_liquid_film_video_mp4(
             wx_g, wy_g = np.meshgrid(wx_centers, wy_centers, indexing="xy")
             flipped_wafer_mask = (wx_g * wx_g + wy_g * wy_g) <= (r_mm * r_mm)
 
-    x0_roi = max(0, ox - r_px)
-    y0_roi = max(0, oy - r_px)
-    x1_roi = min(w, ox + r_px)
-    y1_roi = min(h, oy + r_px)
-    roi_w = max(0, x1_roi - x0_roi)
-    roi_h = max(0, y1_roi - y0_roi)
-    disc_mask_roi: NDArray[np.bool_] | None = None
-    if roi_w > 0 and roi_h > 0:
-        yy_roi, xx_roi = np.ogrid[y0_roi:y1_roi, x0_roi:x1_roi]
-        disc_mask_roi = ((xx_roi - ox) ** 2 + (yy_roi - oy) ** 2) <= (r_px * r_px)
+    x0_roi, y0_roi, x1_roi, y1_roi, disc_mask_roi = _compute_disc_roi(ox, oy, r_px, w, h)
 
-    film_alpha = 232.0 / 255.0
     cached_film_idx = -1
     cached_film_bgr_full: NDArray[np.uint8] | None = None
     cached_film_wet_full: NDArray[np.bool_] | None = None
     cached_front_segs: list[tuple[tuple[int, int], tuple[int, int]]] = []
 
     total_dur = max(0.0, float(payload_dict.get("total_duration_s", 0.0)))
-    if total_dur <= 0.0:
-        sim_times = [0.0]
-    else:
-        real_dur = total_dur / speed
-        n_frames = max(2, int(round(real_dur * fps)) + 1)
-        sim_times = [min(total_dur, (k * speed) / fps) for k in range(n_frames)]
-        if sim_times[-1] < total_dur - 1e-6:
-            sim_times.append(total_dur)
+    sim_times = _build_sim_times(total_dur, speed, fps)
 
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")  # type: ignore[attr-defined]
     writer = cv2.VideoWriter(str(path), fourcc, fps, (w, h))
@@ -819,33 +861,14 @@ def render_live_liquid_film_video_mp4(
             f_idx = -1
             has_film = False
             if film_arr is not None and film_times and disc_mask_roi is not None:
-                if len(film_times) == 1 or s["t"] <= film_times[0]:
-                    f_idx = 0
-                elif s["t"] >= film_times[-1]:
-                    f_idx = len(film_times) - 1
-                else:
-                    f_idx = max(0, min(len(film_times) - 1, bisect_right(film_times, s["t"]) - 1))
+                f_idx = _lookup_film_frame_idx(film_times, float(s["t"]))
                 has_film = True
 
                 if f_idx != cached_film_idx or cached_film_bgr_full is None or cached_film_wet_full is None:
                     q_slice = film_arr[f_idx]
-                    wet_small = (q_slice > 0).astype(np.uint8)
-                    lut_idx = np.where(
-                        q_slice > 0,
-                        np.clip(
-                            np.rint(((q_slice.astype(np.float32) - 1.0) / 254.0) * 255.0),
-                            0,
-                            255,
-                        ).astype(np.uint8),
-                        0,
-                    )
-                    bgr_small = _VIRIDIS_BGR_LUT[lut_idx]
                     diam = max(2, 2 * r_px)
-                    bgr_resized = cv2.resize(bgr_small, (diam, diam), interpolation=cv2.INTER_LINEAR)
-                    alpha_resized = cv2.resize(
-                        wet_small.astype(np.float32), (diam, diam), interpolation=cv2.INTER_LINEAR
-                    )
-                    cached_film_bgr_full = np.asarray(bgr_resized, dtype=np.uint8)
+                    bgr_resized, alpha_resized = _quantized_slice_to_bgr_and_alpha(q_slice, diam)
+                    cached_film_bgr_full = bgr_resized
                     cached_film_wet_full = alpha_resized > 0.25
 
                     cached_front_segs = []
@@ -873,20 +896,20 @@ def render_live_liquid_film_video_mp4(
 
                     cached_film_idx = f_idx
 
-                sx0 = x0_roi - (ox - r_px)
-                sy0 = y0_roi - (oy - r_px)
-                sx1 = sx0 + roi_w
-                sy1 = sy0 + roi_h
                 if cached_film_bgr_full is not None and cached_film_wet_full is not None:
-                    film_crop = cached_film_bgr_full[sy0:sy1, sx0:sx1]
-                    blend_mask = disc_mask_roi & cached_film_wet_full[sy0:sy1, sx0:sx1]
-                    if np.any(blend_mask):
-                        roi = frame[y0_roi:y1_roi, x0_roi:x1_roi]
-                        blended = (
-                            roi[blend_mask].astype(np.float32) * (1.0 - film_alpha)
-                            + film_crop[blend_mask].astype(np.float32) * film_alpha
-                        ).astype(np.uint8)
-                        roi[blend_mask] = blended
+                    _blend_film_onto_frame(
+                        frame,
+                        cached_film_bgr_full,
+                        cached_film_wet_full,
+                        ox,
+                        oy,
+                        r_px,
+                        x0_roi,
+                        y0_roi,
+                        x1_roi,
+                        y1_roi,
+                        disc_mask_roi,
+                    )
 
                 if cached_front_segs:
                     front_thick = max(1, int(round(max(1.5, 2.0 * scale_ui))))
@@ -1024,7 +1047,7 @@ def render_live_moving_pattern_png(
     hud_lines = [
         f"Process Time: {float(s_end['pt']):.2f}s / {float(s_end['pd']):.2f}s",
         f"r = {r_noz_text}",
-        f"Nozzle Coverage: {float(s_end['cov']):.1f}% / {final_cov:.1f}%",
+        f"Nozzle Coverage: {final_cov:.1f}%",
     ]
     img = _draw_hud_and_badge(img, hud_lines, "Live Moving Pattern (Wafer Frame)", scale_ui)
 

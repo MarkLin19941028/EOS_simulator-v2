@@ -77,13 +77,36 @@ class PreviewFilmData:
             (n_frames, self.gn, self.gn)
         )
 
+    def _decode_radial_arrays(
+        self,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
+        """Decode base64 radial mean and std arrays as (n_frames, n_bins) float64."""
+        n_bins = len(self.radial_r_mm)
+        n_frames = len(self.times)
+        if n_bins == 0 or n_frames == 0 or not self.radial_mean_b64:
+            return None
+        mean_all = (
+            np.frombuffer(base64.b64decode(self.radial_mean_b64), dtype="<f4")
+            .reshape(n_frames, n_bins)
+            .astype(np.float64)
+        )
+        if self.radial_std_b64:
+            std_all = (
+                np.frombuffer(base64.b64decode(self.radial_std_b64), dtype="<f4")
+                .reshape(n_frames, n_bins)
+                .astype(np.float64)
+            )
+        else:
+            std_all = np.zeros_like(mean_all)
+        return mean_all, std_all
+
     def radial_frame(self, frame_idx: int) -> PreviewRadialFrame:
         """Decode and return the radial thickness statistics at the clamped keyframe index."""
-        n_bins = len(self.radial_r_mm)
         n_frames = max(1, len(self.times))
         f_idx = max(0, min(n_frames - 1, int(frame_idx)))
         t_val = float(self.times[f_idx]) if self.times else 0.0
-        if n_bins == 0:
+        decoded = self._decode_radial_arrays()
+        if decoded is None:
             return PreviewRadialFrame(
                 time_s=t_val,
                 r_centers_mm=(),
@@ -91,12 +114,7 @@ class PreviewFilmData:
                 std_um=(),
                 counts=(),
             )
-        mean_all = np.frombuffer(
-            base64.b64decode(self.radial_mean_b64), dtype="<f4"
-        ).reshape(n_frames, n_bins)
-        std_all = np.frombuffer(
-            base64.b64decode(self.radial_std_b64), dtype="<f4"
-        ).reshape(n_frames, n_bins)
+        mean_all, std_all = decoded
         return PreviewRadialFrame(
             time_s=t_val,
             r_centers_mm=self.radial_r_mm,
@@ -110,7 +128,8 @@ class PreviewFilmData:
         n_bins = len(self.radial_r_mm)
         n_frames = len(self.times)
         t_end = float(self.times[-1]) if self.times else 0.0
-        if n_bins == 0 or n_frames == 0 or not self.radial_mean_b64:
+        decoded = self._decode_radial_arrays()
+        if decoded is None:
             return PreviewRadialFrame(
                 time_s=t_end,
                 r_centers_mm=(),
@@ -118,16 +137,7 @@ class PreviewFilmData:
                 std_um=(),
                 counts=(),
             )
-
-        mean_all = np.frombuffer(
-            base64.b64decode(self.radial_mean_b64), dtype="<f4"
-        ).reshape(n_frames, n_bins).astype(np.float64)
-        if self.radial_std_b64:
-            std_all = np.frombuffer(
-                base64.b64decode(self.radial_std_b64), dtype="<f4"
-            ).reshape(n_frames, n_bins).astype(np.float64)
-        else:
-            std_all = np.zeros_like(mean_all)
+        mean_all, std_all = decoded
 
         if n_frames <= 1:
             weights = np.ones(n_frames, dtype=np.float64)

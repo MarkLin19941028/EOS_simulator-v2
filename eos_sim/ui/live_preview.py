@@ -1553,12 +1553,17 @@ function initLivePreview(rootEl, DATA, opts) {
   }
   btnFaster.addEventListener("click", onFasterClick);
 
+  function isRadialCurrentChecked() {
+    return Boolean(chkRadialCurrentTime && chkRadialCurrentTime.checked);
+  }
+
   function onGenVideoClick() {
     if (typeof opts.onAction === "function") {
       opts.onAction({
         type: "generate_video",
         show_film: showFilm,
-        speed: SPEEDS[speedIdx]
+        speed: SPEEDS[speedIdx],
+        radial_current_time: isRadialCurrentChecked()
       });
     }
   }
@@ -1571,7 +1576,8 @@ function initLivePreview(rootEl, DATA, opts) {
       opts.onAction({
         type: "generate_liquid_video",
         show_film: showFilm,
-        speed: SPEEDS[speedIdx]
+        speed: SPEEDS[speedIdx],
+        radial_current_time: isRadialCurrentChecked()
       });
     }
   }
@@ -1584,7 +1590,8 @@ function initLivePreview(rootEl, DATA, opts) {
       opts.onAction({
         type: "generate_pattern_png",
         show_film: showFilm,
-        speed: SPEEDS[speedIdx]
+        speed: SPEEDS[speedIdx],
+        radial_current_time: isRadialCurrentChecked()
       });
     }
   }
@@ -1596,12 +1603,13 @@ function initLivePreview(rootEl, DATA, opts) {
     if (typeof opts.onAction === "function" && FILM && radialMeanArr) {
       const fIdx = Math.max(0, filmTimeIndex(curTime));
       const tFilm = (fIdx < filmTimes.length) ? Number(filmTimes[fIdx]) : curTime;
-      const radialMode = (chkRadialCurrentTime && chkRadialCurrentTime.checked) ? "current" : "process_avg";
+      const radialChecked = isRadialCurrentChecked();
       opts.onAction({
         type: "export_radial_csv",
         film_frame_idx: fIdx,
         time_s: tFilm,
-        radial_mode: radialMode,
+        radial_mode: radialChecked ? "current" : "process_avg",
+        radial_current_time: radialChecked,
         show_film: showFilm,
         speed: SPEEDS[speedIdx]
       });

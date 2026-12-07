@@ -10,7 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 import uuid
 import zipfile
 
@@ -564,53 +564,137 @@ def _render_live_preview_section(
         speed = float(preview_action.get("speed", 1.0))
         st.session_state.live_preview_show_film = show_film
         st.session_state.live_preview_speed = speed
+        if "radial_current_time" in preview_action:
+            st.session_state.live_preview_radial_current_time = bool(
+                preview_action["radial_current_time"]
+            )
         out_dir: Path = st.session_state.export_dir
         safe_name = sanitize_output_name(recipe.name)
         act_type = preview_action.get("type")
 
-        if act_type in (
-            "generate_video",
-            "generate_liquid_video",
-            "generate_pattern_png",
-            "export_radial_csv",
-        ):
-            radial_mode = str(preview_action.get("radial_mode", "process_avg"))
-            if act_type == "export_radial_csv":
-                if cached_film is None or not cached_film.radial_r_mm:
-                    st.warning("No computed film data available to export Radial CSV.")
-                    return
-                st.session_state.live_preview_radial_current_time = radial_mode == "current"
-                if radial_mode == "process_avg":
-                    default_name = f"{safe_name}_radial_process_avg.csv"
-                    dialog_prompt = "Save Process-Average Radial Profile CSV (.csv)"
-                else:
-                    n_film = max(1, len(cached_film.times))
-                    f_idx = max(0, min(n_film - 1, int(preview_action.get("film_frame_idx", 0))))
-                    t_val = float(cached_film.times[f_idx]) if cached_film.times else 0.0
-                    t_tag = f"{t_val:.2f}s".replace(".", "p")
-                    default_name = f"{safe_name}_radial_t{t_tag}.csv"
-                    dialog_prompt = "Save Radial Profile CSV (.csv)"
-                default_ext = ".csv"
-                mime = "text/csv"
-            elif act_type == "generate_video":
-                speed_tag = f"{speed:g}".replace(".", "p")
-                film_tag = "film" if show_film else "nofilm"
-                default_name = f"{safe_name}_process_video_{film_tag}_{speed_tag}x.mp4"
-                dialog_prompt = "Save Process Video (.mp4)"
-                default_ext = ".mp4"
-                mime = "video/mp4"
-            elif act_type == "generate_liquid_video":
-                speed_tag = f"{speed:g}".replace(".", "p")
-                default_name = f"{safe_name}_liquid_video_{speed_tag}x.mp4"
-                dialog_prompt = "Save Liquid Film Video (.mp4)"
-                default_ext = ".mp4"
-                mime = "video/mp4"
-            else:
-                default_name = f"{safe_name}_moving_pattern.png"
-                dialog_prompt = "Save Moving Pattern (.png)"
-                default_ext = ".png"
-                mime = "image/png"
+        def _ensure_preview_film(spinner_text: str) -> Any:
+            if bundle.film is not None:
+                return bundle
+            with st.spinner(spinner_text):
+                film_data = compute_live_preview_film_data(
+                    recipe,
+                    machine,
+                    cfg,
+                    preview_grid_resolution=fast_res,
+                )
+            return bundle.with_film(film_data)
 
+        export_spec: tuple[str, str, str, str, Callable[[Path], None]] | None = None
+        speed_tag = f"{speed:g}".replace(".", "p")
+
+        if act_type == "export_radial_csv":
+            if cached_film is None or not cached_film.radial_r_mm:
+                st.warning("No computed film data available to export Radial CSV.")
+                return
+            radial_mode: Literal["process_avg", "current"] = (
+                "current"
+                if preview_action.get("radial_mode") == "current"
+                else "process_avg"
+            )
+            st.session_state.live_preview_radial_current_time = radial_mode == "current"
+            if radial_mode == "process_avg":
+                default_name = f"{safe_name}_radial_process_avg.csv"
+                dialog_prompt = "Save Process-Average Radial Profile CSV (.csv)"
+
+                def _export_csv(target: Path) -> None:
+                    assert cached_film is not None
+                    rf = cached_film.radial_time_average()
+                    t_start = float(cached_film.times[0]) if cached_film.times else 0.0
+                    export_preview_radial_csv(
+                        target,
+                        r_centers_mm=list(rf.r_centers_mm),
+                        mean_um=list(rf.mean_um),
+                        std_um=list(rf.std_um),
+                        time_label=f"avg({t_start:.2f}-{rf.time_s:.2f}s)",
+                    )
+            else:
+                n_film = max(1, len(cached_film.times))
+                f_idx = max(0, min(n_film - 1, int(preview_action.get("film_frame_idx", 0))))
+                t_val = float(cached_film.times[f_idx]) if cached_film.times else 0.0
+                t_tag = f"{t_val:.2f}s".replace(".", "p")
+                default_name = f"{safe_name}_radial_t{t_tag}.csv"
+                dialog_prompt = "Save Radial Profile CSV (.csv)"
+
+                def _export_csv(target: Path, _f_idx: int = f_idx) -> None:
+                    assert cached_film is not None
+                    rf = cached_film.radial_frame(_f_idx)
+                    export_preview_radial_csv(
+                        target,
+                        r_centers_mm=list(rf.r_centers_mm),
+                        mean_um=list(rf.mean_um),
+                        std_um=list(rf.std_um),
+                        time_s=rf.time_s,
+                    )
+
+            export_spec = (default_name, dialog_prompt, ".csv", "text/csv", _export_csv)
+        elif act_type == "generate_video":
+            film_tag = "film" if show_film else "nofilm"
+            default_name = f"{safe_name}_process_video_{film_tag}_{speed_tag}x.mp4"
+
+            def _export_process_video(target: Path) -> None:
+                export_bundle = (
+                    _ensure_preview_film("Computing liquid film & rendering process video (.mp4)...")
+                    if show_film
+                    else bundle
+                )
+                with st.spinner("Generating process video (.mp4)..."):
+                    render_live_preview_video_mp4(
+                        target,
+                        export_bundle,
+                        show_film=show_film,
+                        playback_speed=speed,
+                    )
+
+            export_spec = (
+                default_name,
+                "Save Process Video (.mp4)",
+                ".mp4",
+                "video/mp4",
+                _export_process_video,
+            )
+        elif act_type == "generate_liquid_video":
+            default_name = f"{safe_name}_liquid_video_{speed_tag}x.mp4"
+
+            def _export_liquid_video(target: Path) -> None:
+                export_bundle = _ensure_preview_film(
+                    "Computing liquid film & rendering liquid video (.mp4)..."
+                )
+                with st.spinner("Generating liquid film video (.mp4)..."):
+                    render_live_liquid_film_video_mp4(
+                        target,
+                        export_bundle,
+                        playback_speed=speed,
+                    )
+
+            export_spec = (
+                default_name,
+                "Save Liquid Film Video (.mp4)",
+                ".mp4",
+                "video/mp4",
+                _export_liquid_video,
+            )
+        elif act_type == "generate_pattern_png":
+            default_name = f"{safe_name}_moving_pattern.png"
+
+            def _export_pattern_png(target: Path) -> None:
+                with st.spinner("Generating moving pattern (.png)..."):
+                    render_live_moving_pattern_png(target, bundle)
+
+            export_spec = (
+                default_name,
+                "Save Moving Pattern (.png)",
+                ".png",
+                "image/png",
+                _export_pattern_png,
+            )
+
+        if export_spec is not None:
+            default_name, dialog_prompt, default_ext, mime, render_fn = export_spec
             save_status, target_path = _prompt_save_file_path(
                 default_name,
                 prompt=dialog_prompt,
@@ -624,59 +708,7 @@ def _render_live_preview_section(
                     if (save_status == "selected" and target_path is not None)
                     else (out_dir / default_name)
                 )
-                if act_type == "export_radial_csv":
-                    assert cached_film is not None
-                    if radial_mode == "process_avg":
-                        rf = cached_film.radial_time_average()
-                    else:
-                        f_idx = int(preview_action.get("film_frame_idx", 0))
-                        rf = cached_film.radial_frame(f_idx)
-                    export_preview_radial_csv(
-                        render_target,
-                        r_centers_mm=list(rf.r_centers_mm),
-                        mean_um=list(rf.mean_um),
-                        std_um=list(rf.std_um),
-                        counts=list(rf.counts),
-                        time_s=rf.time_s,
-                    )
-                elif act_type == "generate_video":
-                    export_bundle = bundle
-                    if show_film and export_bundle.film is None:
-                        with st.spinner("Computing liquid film & rendering process video (.mp4)..."):
-                            film_data = compute_live_preview_film_data(
-                                recipe,
-                                machine,
-                                cfg,
-                                preview_grid_resolution=fast_res,
-                            )
-                        export_bundle = bundle.with_film(film_data)
-                    with st.spinner("Generating process video (.mp4)..."):
-                        render_live_preview_video_mp4(
-                            render_target,
-                            export_bundle,
-                            show_film=show_film,
-                            playback_speed=speed,
-                        )
-                elif act_type == "generate_liquid_video":
-                    export_bundle = bundle
-                    if export_bundle.film is None:
-                        with st.spinner("Computing liquid film & rendering liquid video (.mp4)..."):
-                            film_data = compute_live_preview_film_data(
-                                recipe,
-                                machine,
-                                cfg,
-                                preview_grid_resolution=fast_res,
-                            )
-                        export_bundle = bundle.with_film(film_data)
-                    with st.spinner("Generating liquid film video (.mp4)..."):
-                        render_live_liquid_film_video_mp4(
-                            render_target,
-                            export_bundle,
-                            playback_speed=speed,
-                        )
-                else:
-                    with st.spinner("Generating moving pattern (.png)..."):
-                        render_live_moving_pattern_png(render_target, bundle)
+                render_fn(render_target)
 
                 if not (save_status == "selected" and target_path is not None):
                     st.session_state.live_preview_pending_download = {

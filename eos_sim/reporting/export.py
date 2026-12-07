@@ -26,10 +26,12 @@ def export_preview_radial_csv(
     r_centers_mm: Sequence[float],
     mean_um: Sequence[float],
     std_um: Sequence[float],
-    counts: Sequence[int],
-    time_s: float,
+    time_s: float = 0.0,
+    time_label: str | None = None,
+    counts: Sequence[int] | None = None,
 ) -> Path:
-    """Write a single-timestamp 1D radial film profile snapshot from live preview to CSV."""
+    """Write a 1D radial film profile (snapshot or process average) from live preview to CSV."""
+    del counts  # Kept for signature compatibility; cell_count is omitted from output.
     path = Path(filepath)
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -41,11 +43,10 @@ def export_preview_radial_csv(
                 "radius_mm",
                 "film_thickness_mean_um",
                 "film_thickness_std_um",
-                "cell_count",
             ]
         )
-        t_str = f"{float(time_s):.4f}"
-        n = min(len(r_centers_mm), len(mean_um), len(std_um), len(counts))
+        t_str = time_label if time_label is not None else f"{float(time_s):.4f}"
+        n = min(len(r_centers_mm), len(mean_um), len(std_um))
         for idx in range(n):
             writer.writerow(
                 [
@@ -53,7 +54,6 @@ def export_preview_radial_csv(
                     f"{float(r_centers_mm[idx]):.4f}",
                     f"{float(mean_um[idx]):.6g}",
                     f"{float(std_um[idx]):.6g}",
-                    int(counts[idx]),
                 ]
             )
     return path
