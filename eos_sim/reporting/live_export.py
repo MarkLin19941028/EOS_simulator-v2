@@ -77,6 +77,8 @@ def _load_mono_font(size_px: int) -> tuple[ImageFont.ImageFont | ImageFont.FreeT
             Path("/System/Library/Fonts/Menlo.ttc"),
             Path("/System/Library/Fonts/Supplemental/Courier New.ttf"),
             Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+            Path("C:/Windows/Fonts/consola.ttf"),
+            Path("C:/Windows/Fonts/cour.ttf"),
         ]
     )
     for cand in candidates:
@@ -101,6 +103,8 @@ def _load_sans_font(size_px: int) -> tuple[ImageFont.ImageFont | ImageFont.FreeT
         [
             Path("/System/Library/Fonts/Helvetica.ttc"),
             Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+            Path("C:/Windows/Fonts/arialbd.ttf"),
+            Path("C:/Windows/Fonts/segoeui.ttf"),
         ]
     )
     for cand in candidates:

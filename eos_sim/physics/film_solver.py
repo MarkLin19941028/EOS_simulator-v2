@@ -11,7 +11,10 @@ from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfigSI
 from eos_sim.core.models import FluidPropertiesSI
+from eos_sim.core.runtime import numba_cache_enabled
 from eos_sim.physics.radial import WaferGrid
+
+_NUMBA_CACHE = numba_cache_enabled(__file__)
 
 _GRAVITY_M_S2 = 9.80665
 _CAPILLARY_LENGTH_M = 0.01
@@ -286,7 +289,7 @@ def _cell_h_flux_balance(
     return net_flux, spun
 
 
-@njit(parallel=True, cache=True)  # type: ignore[untyped-decorator]
+@njit(parallel=True, cache=_NUMBA_CACHE)  # type: ignore[untyped-decorator]
 def _advance_film_cfl_kernel(
     h: NDArray[np.float64],
     c: NDArray[np.float64],
@@ -525,7 +528,7 @@ def _advance_film_cfl_kernel(
     return injected_total, spun_off_total, evap_total, substeps
 
 
-@njit(cache=True, nogil=True)  # type: ignore[untyped-decorator]
+@njit(cache=_NUMBA_CACHE, nogil=True)  # type: ignore[untyped-decorator]
 def _advance_film_cfl_kernel_serial(
     h: NDArray[np.float64],
     c: NDArray[np.float64],
@@ -805,7 +808,7 @@ def _advance_film_cfl_kernel_serial(
     return injected_total, spun_off_total, evap_total, substeps
 
 
-@njit(cache=True, nogil=True)  # type: ignore[untyped-decorator]
+@njit(cache=_NUMBA_CACHE, nogil=True)  # type: ignore[untyped-decorator]
 def _advance_film_h_only_cfl_kernel_serial(
     h: NDArray[np.float64],
     h_buf: NDArray[np.float64],
@@ -1034,7 +1037,7 @@ def _advance_film_h_only_cfl_kernel_serial(
     return injected_total, spun_off_total, evap_total, substeps
 
 
-@njit(parallel=True, cache=True)  # type: ignore[untyped-decorator]
+@njit(parallel=True, cache=_NUMBA_CACHE)  # type: ignore[untyped-decorator]
 def _advance_film_h_only_cfl_kernel(
     h: NDArray[np.float64],
     h_buf: NDArray[np.float64],
@@ -1254,7 +1257,7 @@ def _advance_film_h_only_cfl_kernel(
     return injected_total, spun_off_total, evap_total, substeps
 
 
-@njit(parallel=True, cache=True)  # type: ignore[untyped-decorator]
+@njit(parallel=True, cache=_NUMBA_CACHE)  # type: ignore[untyped-decorator]
 def _compute_derived_fields_kernel(
     h: NDArray[np.float64],
     ux: NDArray[np.float64],

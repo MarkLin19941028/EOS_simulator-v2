@@ -12,12 +12,14 @@ from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfigSI
 from eos_sim.core.kinematics import KinematicsState
+from eos_sim.core.runtime import numba_cache_enabled
 from eos_sim.core.units import m_to_mm
 from eos_sim.physics.cadence import StepCadenceRecorder
 from eos_sim.physics.film_solver import FilmSolverState
 from eos_sim.physics.radial import RadialProfile, WaferGrid, compute_radial_profile
 
 _DRY_EPS_M = 1.0e-12
+_NUMBA_CACHE = numba_cache_enabled(__file__)
 
 
 @dataclass(frozen=True)
@@ -44,7 +46,7 @@ class EtchingResult:
     keyframes: tuple[EtchingKeyframe, ...]
 
 
-@njit(parallel=True, cache=True)  # type: ignore[untyped-decorator]
+@njit(parallel=True, cache=_NUMBA_CACHE)  # type: ignore[untyped-decorator]
 def _accumulate_etching_kernel(
     etch: NDArray[np.float64],
     h_m: NDArray[np.float64],

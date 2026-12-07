@@ -26,6 +26,7 @@
   - [2. AutoTuner v2 自動參數校正](#2-autotuner-v2-自動參數校正)
 - [六、常見問題與排錯指南](#六常見問題與排錯指南)
 - [七、專案目錄結構與進階文件](#七專案目錄結構與進階文件)
+- [八、Windows 打包與公司電腦部署指南 (PyInstaller)](#八windows-打包與公司電腦部署指南-pyinstaller)
 
 ---
 
@@ -381,3 +382,41 @@ EOS_simulator v2/
 - [領域詞彙表與單位規範 (`GLOSSARY.md`)](GLOSSARY.md)
 - [ADR-0001：連續體薄膜流體模型設計 (`0001-continuum-thin-film-fluid-model.md`)](docs/adr/0001-continuum-thin-film-fluid-model.md)
 - [ADR-0002：去耦合核心、Streamlit UI 與多核心架構 (`0002-streamlit-decoupled-multicore-architecture.md`)](docs/adr/0002-streamlit-decoupled-multicore-architecture.md)
+
+---
+
+## 八、Windows 打包與公司電腦部署指南 (PyInstaller)
+
+若需將 **EOS Simulator v2** 分發至未安裝 Python 的公司 Windows 電腦執行，專案提供專用的打包入口 [`main.py`](main.py)、[`eos_simulator.spec`](eos_simulator.spec) 與 Windows 一鍵打包腳本 [`build_windows.ps1`](build_windows.ps1)（或雙擊 [`build_windows.bat`](build_windows.bat)）。
+
+### 1. 在 Windows 環境打包
+
+PyInstaller 不支援跨作業系統編譯，請於 Windows 電腦啟用 `.venv` 後執行：
+
+```powershell
+# 安裝 PyInstaller（僅打包電腦需要）
+pip install pyinstaller
+
+# 預設以資料夾模式 (--onedir) 打包（推薦：啟動快、企業防毒相容性高）
+.\build_windows.ps1
+```
+
+- 預設輸出位置：`dist\EOS_Simulator\EOS_Simulator.exe`（將整個 `dist\EOS_Simulator\` 資料夾壓縮後即可分發給其他 Windows 電腦使用，無須安裝 Python）。
+- 若確實需要單一 `.exe` 檔案（`--onefile`），可執行：
+  ```powershell
+  .\build_windows.ps1 -OneFile
+  ```
+  （註：`--onefile` 每次啟動需先解壓科學運算套件至 `%TEMP%`，啟動較慢且較易受企業防毒深度掃描影響，日常建議使用預設 `--onedir`。）
+
+### 2. 外部 `POR.txt` 即時覆蓋（免重新打包）
+
+- 程式已內建預設 [`POR.txt`](POR.txt)，開箱即可執行。
+- 若使用者需替換預設基準配方，只需將自訂的 `POR.txt` 放在 **`EOS_Simulator.exe` 同層目錄**並重啟應用程式，系統會優先讀取外部 `POR.txt`。
+
+### 3. 公司 Windows 電腦常見防護與環境設定
+
+[`main.py`](main.py) 啟動時已自動處理以下企業環境常見問題：
+- **公司 Proxy 攔截本機連線**：自動於 `NO_PROXY` / `no_proxy` 補入 `localhost,127.0.0.1`，並綁定 `127.0.0.1` 與可用連接埠（預設 `8501`，被佔用時自動順延）。
+- **多核心運算 (`ProcessPoolExecutor`)**：入口最頂層呼叫 `multiprocessing.freeze_support()`，避免 Windows `spawn` 子程序重複啟動視窗。
+- **Numba JIT 與 Matplotlib 快取**：自動將 `NUMBA_CACHE_DIR` 與 `MPLCONFIGDIR` 導向可寫入的 `%LOCALAPPDATA%\EOS_Simulator\`，避免權限不足或唯讀錯誤。
+- **關閉程式**：直接關閉黑色主控台視窗（或按 `Ctrl+C`）即可乾淨停止背景 Streamlit 伺服器。

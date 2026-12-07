@@ -12,6 +12,7 @@ from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfigSI
 from eos_sim.core.kinematics import KinematicsState
+from eos_sim.core.runtime import numba_cache_enabled
 from eos_sim.core.units import m_to_mm, mm_to_m
 from eos_sim.physics.cadence import StepCadenceRecorder
 from eos_sim.physics.film_solver import FilmSolverState
@@ -19,6 +20,7 @@ from eos_sim.physics.radial import RadialProfile, WaferGrid, compute_radial_prof
 
 _DRY_EPS_M = 1.0e-12
 _REF_SURFACE_TENSION_MN_M = 72.8
+_NUMBA_CACHE = numba_cache_enabled(__file__)
 
 
 @dataclass(frozen=True)
@@ -70,7 +72,7 @@ def _coord_to_grid_idx(
     return idx
 
 
-@njit(parallel=True, cache=True)  # type: ignore[untyped-decorator]
+@njit(parallel=True, cache=_NUMBA_CACHE)  # type: ignore[untyped-decorator]
 def _accumulate_cleaning_dose_kernel(
     dose: NDArray[np.float64],
     instant_rate: NDArray[np.float64],
@@ -120,7 +122,7 @@ def _accumulate_cleaning_dose_kernel(
             dose[i, j] += r_total * dt_s
 
 
-@njit(parallel=True, cache=True)  # type: ignore[untyped-decorator]
+@njit(parallel=True, cache=_NUMBA_CACHE)  # type: ignore[untyped-decorator]
 def _update_defects_kernel(
     px_m: NDArray[np.float64],
     py_m: NDArray[np.float64],

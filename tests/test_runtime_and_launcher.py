@@ -1,0 +1,126 @@
+"""Unit tests for PyInstaller runtime path resolution, launcher configuration, and frozen hooks."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import socket
+import subprocess
+import sys
+
+import pytest
+
+import eos_sim.core.runtime as runtime
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+import main as launcher
+
+
+def test_resolve_por_path_dev_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("EOS_SIM_APP_DIR", raising=False)
+    monkeypatch.setattr(runtime, "is_frozen", lambda: False)
+    resolved = runtime.resolve_por_path()
+    assert resolved == Path(__file__).resolve().parents[1] / "POR.txt"
+
+
+def test_resolve_por_path_frozen_bundled_and_external_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle_dir = tmp_path / "_MEI_bundle"
+    ext_dir = tmp_path / "app_dir"
+    bundle_dir.mkdir()
+    ext_dir.mkdir()
+    bundled_por = bundle_dir / "POR.txt"
+    bundled_por.write_text("[GLOBAL]\n", encoding="utf-8")
+
+    monkeypatch.setenv("EOS_SIM_APP_DIR", str(ext_dir))
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(bundle_dir), raising=False)
+
+    # Falls back to bundled POR.txt when external POR.txt does not exist.
+    assert runtime.resolve_por_path() == bundled_por.resolve()
+
+    # External POR.txt beside the executable overrides the bundled default.
+    external_por = ext_dir / "POR.txt"
+    external_por.write_text("[GLOBAL]\n", encoding="utf-8")
+    assert runtime.resolve_por_path() == external_por.resolve()
+
+
+def test_numba_cache_enabled_respects_file_presence_and_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    existing_py = tmp_path / "kernel.py"
+    existing_py.write_text("pass\n", encoding="utf-8")
+    missing_py = tmp_path / "missing.py"
+
+    monkeypatch.delenv("EOS_SIM_DISABLE_NUMBA_CACHE", raising=False)
+    assert runtime.numba_cache_enabled(str(existing_py)) is True
+    assert runtime.numba_cache_enabled(str(missing_py)) is False
+
+    monkeypatch.setenv("EOS_SIM_DISABLE_NUMBA_CACHE", "1")
+    assert runtime.numba_cache_enabled(str(existing_py)) is False
+
+
+def test_configure_no_proxy_preserves_existing_corporate_entries() -> None:
+    env: dict[str, str] = {
+        "NO_PROXY": ".corp.internal, 10.0.0.0/8, localhost",
+        "no_proxy": "",
+    }
+    launcher.configure_no_proxy(env)
+    assert env["NO_PROXY"] == ".corp.internal,10.0.0.0/8,localhost,127.0.0.1"
+    assert env["no_proxy"] == "localhost,127.0.0.1"
+
+
+def test_find_available_port_skips_occupied_port() -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        busy_port = int(occupied.getsockname()[1])
+        chosen = launcher.find_available_port("127.0.0.1", preferred_port=busy_port, max_attempts=10)
+        assert chosen != busy_port
+        assert busy_port < chosen <= busy_port + 10
+
+
+def test_build_streamlit_args_contains_frozen_required_flags(tmp_path: Path) -> None:
+    app_script = tmp_path / "eos_sim" / "ui" / "app.py"
+    argv = launcher.build_streamlit_args(app_script, host="127.0.0.1", port=8507)
+    assert argv[0:3] == ["streamlit", "run", str(app_script)]
+    assert "--global.developmentMode=false" in argv
+    assert "--server.address=127.0.0.1" in argv
+    assert "--server.port=8507" in argv
+    assert "--server.headless=true" in argv
+    assert "--server.fileWatcherType=none" in argv
+    assert "--browser.gatherUsageStats=false" in argv
+
+
+def test_prompt_save_file_path_uses_internal_flag_when_frozen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import eos_sim.ui.app as ui_app
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        capture_output: bool = False,
+        text: bool = False,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        captured_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="/tmp/demo.csv\n", stderr="")
+
+    monkeypatch.setattr(ui_app.sys, "platform", "win32")
+    monkeypatch.setattr(ui_app, "is_frozen", lambda: True)
+    monkeypatch.setattr(ui_app.subprocess, "run", _fake_run)
+
+    status, chosen = ui_app._prompt_save_file_path("demo", prompt="Save CSV", default_ext=".csv")
+    assert status == "selected"
+    assert chosen == Path("/tmp/demo.csv")
+    assert len(captured_cmds) == 1
+    assert captured_cmds[0][0] == sys.executable
+    assert captured_cmds[0][1] == "--_eos-save-dialog"
+    assert "-c" not in captured_cmds[0]

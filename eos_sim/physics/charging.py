@@ -12,6 +12,7 @@ from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfigSI
 from eos_sim.core.kinematics import KinematicsState
+from eos_sim.core.runtime import numba_cache_enabled
 from eos_sim.core.units import m_to_mm, rpm_to_rad_per_s
 from eos_sim.physics.cadence import StepCadenceRecorder
 from eos_sim.physics.film_solver import FilmSolverState
@@ -23,6 +24,7 @@ _OMEGA_REF_RAD_S = rpm_to_rad_per_s(1000.0)
 _DEFAULT_CONDUCTIVITY_S_M = 5.0e-12
 _DEFAULT_REL_PERMITTIVITY = 80.0
 _SURFACE_DIFFUSIVITY_SCALE_M2_S = 1.0e-6  # maps dimensionless SimConfig.surface_diffusion_coeff to m^2/s
+_NUMBA_CACHE = numba_cache_enabled(__file__)
 
 
 @njit(inline="always")  # type: ignore[untyped-decorator]
@@ -63,7 +65,7 @@ class ChargingResult:
     keyframes: tuple[ChargingKeyframe, ...]
 
 
-@njit(parallel=True, cache=True)  # type: ignore[untyped-decorator]
+@njit(parallel=True, cache=_NUMBA_CACHE)  # type: ignore[untyped-decorator]
 def _evolve_charging_kernel(
     sigma_s: NDArray[np.float64],
     sigma_l: NDArray[np.float64],
@@ -147,7 +149,7 @@ def _evolve_charging_kernel(
             sigma_l[i, j] = ql
 
 
-@njit(parallel=True, cache=True)  # type: ignore[untyped-decorator]
+@njit(parallel=True, cache=_NUMBA_CACHE)  # type: ignore[untyped-decorator]
 def _diffuse_surface_charge_kernel(
     sigma_s: NDArray[np.float64],
     sigma_s_buf: NDArray[np.float64],
@@ -195,7 +197,7 @@ def _diffuse_surface_charge_kernel(
                 sigma_s[i, j] = sigma_s_buf[i, j]
 
 
-@njit(parallel=True, cache=True)  # type: ignore[untyped-decorator]
+@njit(parallel=True, cache=_NUMBA_CACHE)  # type: ignore[untyped-decorator]
 def _compute_potential_kernel(
     sigma_s: NDArray[np.float64],
     sigma_l: NDArray[np.float64],

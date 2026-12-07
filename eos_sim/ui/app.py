@@ -48,6 +48,7 @@ from eos_sim.core.recipe_io import (
     parse_recipe_bytes,
     serialize_recipe_json,
 )
+from eos_sim.core.runtime import is_frozen, resolve_por_path
 from eos_sim.physics.pre import PREResult
 from eos_sim.physics.preview import (
     LivePreviewFilmManager,
@@ -99,9 +100,6 @@ from eos_sim.ui.plots import (
     build_sensitivity_bar_figure,
 )
 
-_REPO_POR_PATH = Path(__file__).resolve().parents[2] / "POR.txt"
-
-
 @st.cache_resource
 def get_job_manager() -> BackgroundJobManager:
     """Persistent process-pool manager surviving Streamlit reruns."""
@@ -136,8 +134,9 @@ def _consume_component_nonce(session_key: str, payload: dict[str, Any]) -> bool:
 
 
 def _default_bundle() -> tuple[Recipe, MachineConfig, SimConfig]:
-    if _REPO_POR_PATH.exists():
-        bundle = load_legacy_recipe(_REPO_POR_PATH)
+    por_path = resolve_por_path()
+    if por_path.exists():
+        bundle = load_legacy_recipe(por_path)
         return bundle.recipe, bundle.machine_config, bundle.sim_config
     default_recipe = Recipe(
         name="Default_Rinse",
@@ -339,23 +338,27 @@ def _prompt_save_file_path(
             return "canceled", None
         return "unavailable", None
 
-    tk_code = (
-        "import sys, tkinter as tk\n"
-        "from tkinter import filedialog\n"
-        "root = tk.Tk()\n"
-        "root.withdraw()\n"
-        "root.attributes('-topmost', True)\n"
-        "p = filedialog.asksaveasfilename(\n"
-        "    title=sys.argv[1],\n"
-        "    initialfile=sys.argv[2],\n"
-        "    defaultextension=sys.argv[3],\n"
-        ")\n"
-        "root.destroy()\n"
-        "print(p or '')\n"
-    )
+    if is_frozen():
+        cmd = [sys.executable, "--_eos-save-dialog", prompt, default_name, ext]
+    else:
+        tk_code = (
+            "import sys, tkinter as tk\n"
+            "from tkinter import filedialog\n"
+            "root = tk.Tk()\n"
+            "root.withdraw()\n"
+            "root.attributes('-topmost', True)\n"
+            "p = filedialog.asksaveasfilename(\n"
+            "    title=sys.argv[1],\n"
+            "    initialfile=sys.argv[2],\n"
+            "    defaultextension=sys.argv[3],\n"
+            ")\n"
+            "root.destroy()\n"
+            "print(p or '')\n"
+        )
+        cmd = [sys.executable, "-c", tk_code, prompt, default_name, ext]
     try:
         proc = subprocess.run(
-            [sys.executable, "-c", tk_code, prompt, default_name, ext],
+            cmd,
             capture_output=True,
             text=True,
             check=False,
@@ -828,8 +831,9 @@ def _render_recipe_editor_page() -> None:
                     st.success(f"Imported {uploaded.name}")
                     st.rerun()
             with b_por:
-                if _REPO_POR_PATH.exists() and st.button("Reset to POR.txt"):
-                    bundle = load_legacy_recipe(_REPO_POR_PATH)
+                por_path = resolve_por_path()
+                if por_path.exists() and st.button("Reset to POR.txt"):
+                    bundle = load_legacy_recipe(por_path)
                     _set_active_bundle(bundle.recipe, bundle.machine_config, bundle.sim_config)
                     st.success("Loaded POR.txt")
                     st.rerun()
@@ -1842,8 +1846,9 @@ def _render_batch_export_page() -> None:
             )
             st.rerun()
     with q3:
-        if _REPO_POR_PATH.exists() and st.button("Add POR.txt"):
-            queue.append(BatchRecipeInput(name="POR", recipe_path=_REPO_POR_PATH))
+        por_path = resolve_por_path()
+        if por_path.exists() and st.button("Add POR.txt"):
+            queue.append(BatchRecipeInput(name="POR", recipe_path=por_path))
             st.rerun()
     with q4:
         if st.button("Clear Queue", disabled=not queue):
