@@ -59,6 +59,91 @@ def export_preview_radial_csv(
     return path
 
 
+def export_explorer_radial_csv(
+    filepath: str | Path,
+    *,
+    r_centers_mm: Sequence[float],
+    mean_vals: Sequence[float],
+    std_vals: Sequence[float],
+    value_col_prefix: str,
+    time_s: float = 0.0,
+    time_label: str | None = None,
+) -> Path:
+    """Write a 1D radial distribution snapshot or final profile from an explorer to CSV."""
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            [
+                "time_s",
+                "radius_mm",
+                f"{value_col_prefix}_mean",
+                f"{value_col_prefix}_std",
+            ]
+        )
+        t_str = time_label if time_label is not None else f"{float(time_s):.4f}"
+        n = min(len(r_centers_mm), len(mean_vals), len(std_vals))
+        for idx in range(n):
+            writer.writerow(
+                [
+                    t_str,
+                    f"{float(r_centers_mm[idx]):.4f}",
+                    f"{float(mean_vals[idx]):.6g}",
+                    f"{float(std_vals[idx]):.6g}",
+                ]
+            )
+    return path
+
+
+def export_explorer_cumulative_csv(
+    filepath: str | Path,
+    *,
+    times_s: Sequence[float],
+    primary_vals: Sequence[float],
+    primary_col: str,
+    secondary_vals: Sequence[float] | None = None,
+    secondary_col: str | None = None,
+    extra_columns: Sequence[tuple[str, Sequence[float]]] | None = None,
+    max_time_s: float | None = None,
+) -> Path:
+    """Write cumulative / time-evolution series to CSV, optionally truncated at max_time_s."""
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    has_sec = secondary_vals is not None and secondary_col is not None
+    extras = [(name, seq) for name, seq in (extra_columns or ()) if seq is not None]
+    n = min(len(times_s), len(primary_vals))
+    if has_sec and secondary_vals is not None:
+        n = min(n, len(secondary_vals))
+    for _, seq in extras:
+        n = min(n, len(seq))
+
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        header = ["time_s", primary_col]
+        if has_sec and secondary_col is not None:
+            header.append(secondary_col)
+        for col_name, _ in extras:
+            header.append(col_name)
+        writer.writerow(header)
+
+        wrote_any = False
+        for idx in range(n):
+            t_val = float(times_s[idx])
+            if max_time_s is not None and wrote_any and t_val > float(max_time_s) + 1.0e-9:
+                break
+            row = [f"{t_val:.4f}", f"{float(primary_vals[idx]):.6g}"]
+            if has_sec and secondary_vals is not None:
+                row.append(f"{float(secondary_vals[idx]):.6g}")
+            for _, seq in extras:
+                row.append(f"{float(seq[idx]):.6g}")
+            writer.writerow(row)
+            wrote_any = True
+    return path
+
+
 def export_radial_profile_csv(filepath: str | Path, result: SimulationResult) -> Path:
     """Write radially binned film, shear, and freshness statistics to CSV."""
     path = Path(filepath)

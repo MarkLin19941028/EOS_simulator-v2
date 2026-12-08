@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal
+import uuid
 
 import numpy as np
 import plotly.graph_objects as go
@@ -14,6 +16,13 @@ from eos_sim.core.config import PARAMETER_REGISTRY, SimConfig
 from eos_sim.core.models import MachineConfig, Recipe
 from eos_sim.physics.charging import ChargingResult
 from eos_sim.physics.etching import EtchingResult
+from eos_sim.physics.explorer_bundle import (
+    ExplorerJobState,
+    ExplorerPlaybackBundle,
+    UnifiedSimulationManager,
+    build_explorer_playback_bundle,
+    compute_explorer_cache_key,
+)
 from eos_sim.physics.pre import PREResult
 from eos_sim.physics.runner import SimulationResult
 from eos_sim.reporting.batch import sanitize_output_name
@@ -22,12 +31,16 @@ from eos_sim.reporting.export import (
     export_charging_radial_csv,
     export_defect_map_csv,
     export_etching_radial_csv,
+    export_explorer_cumulative_csv,
+    export_explorer_radial_csv,
     export_pre_radial_csv,
     render_charging_summary_png,
     render_etching_summary_png,
     render_pre_summary_png,
 )
-from eos_sim.reporting.jobs import BackgroundJobManager, JobStatus
+from eos_sim.reporting.jobs import BackgroundJobManager
+from eos_sim.reporting.live_export import render_explorer_video_mp4
+from eos_sim.ui.explorer_canvas import render_explorer_canvas_component
 from eos_sim.ui.plots import (
     build_charging_evolution_figure,
     build_charging_heatmap_figure,
@@ -89,6 +102,18 @@ class PhysicsExplorerSpec:
     figure_1d_builder: Callable[[Any], go.Figure]
     figure_evolution_builder: Callable[[Any], go.Figure]
     artifacts: tuple[ExportArtifactSpec, ...]
+    preview_button_label: str = "Refresh Preview"
+    video_button_label: str = "Generate Video (.mp4)"
+    radial_csv_button_label: str = "Export CSV (.csv)"
+    cumulative_csv_button_label: str = "Export CSV (.csv)"
+    canvas_2d_title: str = "2D Wafer Map"
+    canvas_1d_title: str = "Radial Distribution"
+    canvas_cum_title: str = "Cumulative Evolution"
+    y_label_1d: str = "Value"
+    radial_col_prefix: str = "value"
+    cumulative_primary_col: str = "value"
+    cumulative_secondary_col: str | None = None
+    kpi_help_builder: Callable[[SimConfig], tuple[str | None, ...]] | None = None
 
 
 def resolve_param_input_kwargs(cfg: SimConfig, field_spec: ParamFieldSpec) -> dict[str, Any]:
@@ -130,6 +155,12 @@ def render_param_input(cfg: SimConfig, field_spec: ParamFieldSpec) -> None:
 # --- Etching spec builders ---
 
 
+def _format_u_pct(three_sigma_pct: float) -> str:
+    if np.isnan(three_sigma_pct):
+        return "N/A"
+    return f"{100.0 - float(three_sigma_pct):.2f}%"
+
+
 def _etching_kpis(
     etch_res: EtchingResult, result: SimulationResult, cfg: SimConfig
 ) -> tuple[tuple[str, str], ...]:
@@ -139,10 +170,21 @@ def _etching_kpis(
         edge_exclusion_mm=cfg.edge_exclusion_mm,
     )
     return (
-        ("Mean Etching (Valid)", f"{stats.mean:.4g} a.u."),
-        ("Max Etching (Valid)", f"{stats.max_val:.4g} a.u."),
-        ("Non-Uniformity (NU%)", "N/A" if np.isnan(stats.nu_pct) else f"{stats.nu_pct:.2f}%"),
+        ("Mean Etching", f"{stats.mean:.4g} a.u."),
+        ("Max Etching", f"{stats.max_val:.4g} a.u."),
+        ("Uniformity (U%)", _format_u_pct(stats.three_sigma_pct)),
         ("3-Sigma (%)", "N/A" if np.isnan(stats.three_sigma_pct) else f"{stats.three_sigma_pct:.2f}%"),
+    )
+
+
+def _etching_kpi_helps(cfg: SimConfig) -> tuple[str | None, ...]:
+    ee = float(cfg.edge_exclusion_mm)
+    valid_note = f"Valid wafer region (excluding outer {ee:.1f} mm Edge Exclusion)."
+    return (
+        valid_note,
+        valid_note,
+        f"Uniformity (%) = (1 - 3σ / μ) × 100%, computed over the {valid_note}",
+        f"3σ / μ × 100%, computed over the {valid_note}",
     )
 
 
@@ -195,8 +237,19 @@ def _pre_kpis(
     return (
         ("Overall PRE (%)", f"{pre_res.overall_pre_pct:.2f}%"),
         ("Remaining Defects", f"{pre_res.remaining_defect_count} / {pre_res.initial_defect_count}"),
-        ("Seed", f"{pre_res.seed}"),
-        ("Cleaning Dose NU%", "N/A" if np.isnan(dose_stats.nu_pct) else f"{dose_stats.nu_pct:.2f}%"),
+        ("Mean Cleaning Dose", f"{dose_stats.mean:.4g} a.u."),
+        ("1-sigma (a.u.)", f"{dose_stats.std:.4g} a.u."),
+    )
+
+
+def _pre_kpi_helps(cfg: SimConfig) -> tuple[str | None, ...]:
+    ee = float(cfg.edge_exclusion_mm)
+    valid_note = f"Valid wafer region (excluding outer {ee:.1f} mm Edge Exclusion)."
+    return (
+        "Percentage of initial surface defects removed (spun off the wafer).",
+        "Remaining / Initial defect particle count on the wafer.",
+        f"Mean cumulative cleaning dose over the {valid_note}",
+        f"1-sigma standard deviation (σ) of cleaning dose over the {valid_note}",
     )
 
 
@@ -253,10 +306,21 @@ def _charging_kpis(
         edge_exclusion_mm=cfg.edge_exclusion_mm,
     )
     return (
-        ("Mean Potential (Valid)", f"{stats.mean:+.3g} V"),
-        ("Min Potential (Valid)", f"{stats.min_val:+.3g} V"),
-        ("Max Potential (Valid)", f"{stats.max_val:+.3g} V"),
-        ("Max |Potential|", f"{chg_res.max_abs_potential_v:.3g} V"),
+        ("Mean Potential", f"{stats.mean:+.3g} V"),
+        ("Min Potential", f"{stats.min_val:+.3g} V"),
+        ("Max Potential", f"{stats.max_val:+.3g} V"),
+        ("Range (Max − Min)", f"{stats.range_val:.3g} V"),
+    )
+
+
+def _charging_kpi_helps(cfg: SimConfig) -> tuple[str | None, ...]:
+    ee = float(cfg.edge_exclusion_mm)
+    valid_note = f"Valid wafer region (excluding outer {ee:.1f} mm Edge Exclusion)."
+    return (
+        f"Signed mean KPFM surface potential over the {valid_note}",
+        f"Minimum (most negative) KPFM potential over the {valid_note}",
+        f"Maximum (most positive) KPFM potential over the {valid_note}",
+        f"Peak-to-peak voltage range (Max − Min) over the {valid_note}; directly reflects lateral ESD arcing risk.",
     )
 
 
@@ -345,6 +409,17 @@ EXPLORER_SPECS: dict[str, PhysicsExplorerSpec] = {
                 exporter=render_etching_summary_png,
             ),
         ),
+        video_button_label="Generate Etching Video (.mp4)",
+        radial_csv_button_label="Export CSV (.csv)",
+        cumulative_csv_button_label="Export CSV (.csv)",
+        canvas_2d_title="2D Etching Amount",
+        canvas_1d_title="Radial Etching Distribution",
+        canvas_cum_title="Cumulative Etching & Uniformity (U%)",
+        y_label_1d="Etching Amount (a.u.)",
+        radial_col_prefix="etch_amount_au",
+        cumulative_primary_col="mean_etch_amount_au",
+        cumulative_secondary_col="uniformity_u_pct",
+        kpi_help_builder=_etching_kpi_helps,
     ),
     "pre": PhysicsExplorerSpec(
         module_name="pre",
@@ -416,6 +491,17 @@ EXPLORER_SPECS: dict[str, PhysicsExplorerSpec] = {
                 exporter=render_pre_summary_png,
             ),
         ),
+        video_button_label="Generate PRE Video (.mp4)",
+        radial_csv_button_label="Export CSV (.csv)",
+        cumulative_csv_button_label="Export CSV (.csv)",
+        canvas_2d_title="2D Cleaning Dose & Defect Map",
+        canvas_1d_title="Radial Cleaning Dose Distribution",
+        canvas_cum_title="Mean Cleaning Dose & Cumulative PRE (%)",
+        y_label_1d="Cleaning Dose (a.u.)",
+        radial_col_prefix="cleaning_dose_au",
+        cumulative_primary_col="mean_cleaning_dose_au",
+        cumulative_secondary_col="pre_pct",
+        kpi_help_builder=_pre_kpi_helps,
     ),
     "charging": PhysicsExplorerSpec(
         module_name="charging",
@@ -487,67 +573,49 @@ EXPLORER_SPECS: dict[str, PhysicsExplorerSpec] = {
                 exporter=render_charging_summary_png,
             ),
         ),
+        video_button_label="Generate Charging Video (.mp4)",
+        radial_csv_button_label="Export CSV (.csv)",
+        cumulative_csv_button_label="Export CSV (.csv)",
+        canvas_2d_title="2D Surface Potential (KPFM)",
+        canvas_1d_title="Radial Surface Potential Distribution",
+        canvas_cum_title="Cumulative Charging Potential Evolution",
+        y_label_1d="Surface Potential (V)",
+        radial_col_prefix="surface_potential_v",
+        cumulative_primary_col="mean_potential_v",
+        cumulative_secondary_col=None,
+        kpi_help_builder=_charging_kpi_helps,
     ),
 }
 
 
-def _ensure_cached_exports(
-    spec: PhysicsExplorerSpec, result: SimulationResult, out_dir: Path
-) -> dict[str, Path]:
-    mod = spec.module_name
-    key_name = f"{mod}_exported_key"
-    files_name = f"{mod}_exported_files"
-    res_key = id(result)
-    cached_files = st.session_state.get(files_name)
-    if st.session_state.get(key_name) == res_key and cached_files:
-        return dict(cached_files)
-    files = {
-        art.key: art.exporter(out_dir / art.cache_filename, result)
-        for art in spec.artifacts
-    }
-    st.session_state[key_name] = res_key
-    st.session_state[files_name] = files
-    return files
-
-
-def _submit_explorer_job(
-    spec: PhysicsExplorerSpec,
-    mgr: BackgroundJobManager,
-    recipe: Recipe,
-    machine: MachineConfig,
-    cfg: SimConfig,
-    mp4_target: Path | None,
-) -> None:
-    mod = spec.module_name
-    st.session_state[f"{mod}_job_error"] = None
-    kwargs: dict[str, Any] = {
-        "initial_film_thickness_um": float(st.session_state.initial_film_um),
-        f"enable_{mod}": True,
-        f"output_{mod}_video_path": mp4_target,
-    }
-    job_id = mgr.submit_simulation(recipe, machine, cfg, **kwargs)
-    st.session_state[f"{mod}_job_id"] = job_id
-    st.rerun()
+def _consume_explorer_nonce(session_key: str, payload: dict[str, Any]) -> bool:
+    nonce = payload.get("nonce")
+    if nonce is not None and nonce == st.session_state.get(session_key):
+        return False
+    st.session_state[session_key] = nonce
+    return True
 
 
 def render_physics_explorer(
     spec: PhysicsExplorerSpec,
     *,
-    mgr: BackgroundJobManager,
+    unified_mgr: UnifiedSimulationManager | None = None,
+    mgr: BackgroundJobManager | None = None,
     register_library_result: Callable[[SimulationResult], str],
+    prompt_save_fn: Callable[..., tuple[str, Path | None]] | None = None,
 ) -> None:
-    """Render a coupled-physics explorer workspace from its declarative PhysicsExplorerSpec."""
-    mod = spec.module_name
-    job_id_key = f"{mod}_job_id"
-    job_err_key = f"{mod}_job_error"
-    res_key = f"latest_{mod}_result"
-    vid_key = f"latest_{mod}_video_path"
-    exp_key = f"{mod}_exported_key"
+    """Render a unified Preview + Simulation physics explorer with 60 FPS HTML5 Canvas."""
+    del mgr  # Legacy parameter kept optional for signature compatibility
+    if unified_mgr is None:
+        unified_mgr = UnifiedSimulationManager()
 
+    mod = spec.module_name
     st.header(spec.header)
     recipe: Recipe = st.session_state.recipe
     machine: MachineConfig = st.session_state.machine_config
     cfg: SimConfig = st.session_state.sim_config
+    init_film_um = float(st.session_state.get("initial_film_um", 0.0))
+    session_id = str(st.session_state.get("live_preview_session_id", "default"))
 
     with st.expander(spec.params_expander_title, expanded=True):
         cols = st.columns(spec.n_param_columns)
@@ -556,119 +624,403 @@ def render_physics_explorer(
                 render_param_input(cfg, field_spec)
         st.session_state.sim_config = cfg
 
-    active_id: str | None = st.session_state[job_id_key]
-    active_snap = mgr.get_status(active_id) if active_id is not None else None
-    is_running = active_snap is not None and active_snap.status in (
-        JobStatus.PENDING,
-        JobStatus.RUNNING,
+    fast_res = max(24, min(56, cfg.grid_resolution))
+    sim_res = cfg.grid_resolution
+    fast_key = compute_explorer_cache_key(
+        mod,
+        "preview",
+        recipe,
+        machine,
+        cfg,
+        grid_resolution=fast_res,
+        initial_film_thickness_um=init_film_um,
+    )
+    sim_key = compute_explorer_cache_key(
+        mod,
+        "simulation",
+        recipe,
+        machine,
+        cfg,
+        grid_resolution=sim_res,
+        initial_film_thickness_um=init_film_um,
     )
 
-    c_stream, c_run, c_stat = st.columns([1.2, 1.4, 2.4])
-    with c_stream:
-        stream_mp4 = st.checkbox(spec.stream_checkbox_label, value=True, key=spec.stream_checkbox_key)
-    with c_run:
-        if st.button(spec.run_button_label, type="primary", disabled=is_running):
-            out_dir: Path = st.session_state.export_dir
-            safe_name = sanitize_output_name(recipe.name)
-            mp4_target = out_dir / f"{safe_name}_{mod}.mp4" if stream_mp4 else None
-            _submit_explorer_job(spec, mgr, recipe, machine, cfg, mp4_target)
+    btn_prev_key = f"btn_{mod}_refresh_preview"
+    btn_sim_key = f"btn_{mod}_run_simulation"
+    header_row_key = f"{mod}_sim_header_row"
+    st.markdown(
+        f"""
+        <style>
+        .st-key-{btn_prev_key} button {{
+            background-color: #175d73 !important;
+            border-color: #4ce8ff !important;
+            color: #ffffff !important;
+            white-space: nowrap !important;
+        }}
+        .st-key-{btn_prev_key} button:hover {{
+            background-color: #1e7894 !important;
+            border-color: #4ce8ff !important;
+            color: #ffffff !important;
+        }}
+        .st-key-{btn_sim_key} button {{
+            background-color: #1e3a5f !important;
+            border-color: #60a5fa !important;
+            color: #ffffff !important;
+            white-space: nowrap !important;
+        }}
+        .st-key-{btn_sim_key} button:hover {{
+            background-color: #274c7d !important;
+            border-color: #93c5fd !important;
+            color: #ffffff !important;
+        }}
+        .st-key-{header_row_key} h3 {{
+            margin: 0 !important;
+            padding: 0 !important;
+            line-height: 1.2 !important;
+        }}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
-    @st.fragment(run_every="1s")
-    def _poll_job() -> None:
-        jid: str | None = st.session_state[job_id_key]
-        if jid is None:
-            return
-        snap = mgr.get_status(jid)
-        if snap.status in (JobStatus.PENDING, JobStatus.RUNNING):
-            st.progress(
-                snap.progress,
-                text=f"{spec.job_label} Job `{jid}` ({snap.recipe_name}): {snap.status.value}",
+    with st.container(key=header_row_key):
+        h_title, h_prev, h_run, h_status = st.columns(
+            [1.0, 1.05, 1.4, 2.55], vertical_alignment="center"
+        )
+        with h_title:
+            st.subheader("Simulator")
+        with h_prev:
+            refresh_clicked = st.button(
+                spec.preview_button_label, key=btn_prev_key, type="primary"
             )
-        elif snap.status == JobStatus.COMPLETED:
-            res = mgr.get_result(jid)
-            if res is not None and st.session_state[res_key] is not res:
-                st.session_state[res_key] = res
-                st.session_state[vid_key] = getattr(snap, f"{mod}_video_path")
-                st.session_state[exp_key] = None
-                st.session_state[job_id_key] = None
-                register_library_result(res)
-                st.rerun()
-        elif snap.status in (JobStatus.FAILED, JobStatus.CANCELLED):
-            st.session_state[job_err_key] = f"{spec.job_label} job `{jid}` failed: {snap.error}"
-            st.session_state[job_id_key] = None
+        with h_run:
+            run_sim_clicked = st.button(
+                spec.run_button_label,
+                key=btn_sim_key,
+                help=f"Run full {sim_res}×{sim_res} {spec.job_label} simulation.",
+            )
+
+    if run_sim_clicked:
+        unified_mgr.submit_explorer(
+            sim_key,
+            module_name=mod,
+            mode="simulation",
+            recipe=recipe,
+            machine_config=machine,
+            sim_config=cfg,
+            grid_resolution=sim_res,
+            initial_film_thickness_um=init_film_um,
+            session_id=session_id,
+            force=True,
+        )
+    elif refresh_clicked:
+        unified_mgr.submit_explorer(
+            fast_key,
+            module_name=mod,
+            mode="preview",
+            recipe=recipe,
+            machine_config=machine,
+            sim_config=cfg,
+            grid_resolution=fast_res,
+            initial_film_thickness_um=init_film_um,
+            session_id=session_id,
+            force=True,
+        )
+
+    cached_sim = unified_mgr.get_cached_explorer(sim_key)
+    cached_fast = unified_mgr.get_cached_explorer(fast_key)
+    active_pair = cached_sim if cached_sim is not None else cached_fast
+
+    bundle_key = f"latest_{mod}_bundle"
+    bundle_res_id_key = f"{mod}_bundle_res_id"
+    res_key = f"latest_{mod}_result"
+    reg_key = f"{mod}_registered_sim_key"
+    if active_pair is not None:
+        st.session_state[bundle_key] = active_pair[0]
+        st.session_state[res_key] = active_pair[1]
+        st.session_state[bundle_res_id_key] = id(active_pair[1])
+    if cached_sim is not None and st.session_state.get(reg_key) != sim_key:
+        register_library_result(cached_sim[1])
+        st.session_state[reg_key] = sim_key
+
+    @st.fragment(run_every="0.5s")
+    def _poll_explorer() -> None:
+        sim_st = unified_mgr.status_explorer(sim_key)
+        fast_st = unified_mgr.status_explorer(fast_key)
+        if sim_st.state == ExplorerJobState.RUNNING:
+            st.progress(
+                max(0.0, min(1.0, sim_st.progress)),
+                text=f"{sim_st.stage_label} ({int(sim_st.progress * 100)}%)...",
+            )
+        elif sim_st.state == ExplorerJobState.READY and cached_sim is None:
             st.rerun()
+        elif fast_st.state == ExplorerJobState.RUNNING:
+            st.progress(
+                max(0.0, min(1.0, fast_st.progress)),
+                text=f"{fast_st.stage_label} ({int(fast_st.progress * 100)}%)...",
+            )
+        elif fast_st.state == ExplorerJobState.READY and active_pair is None:
+            st.rerun()
+        elif sim_st.state == ExplorerJobState.ERROR:
+            st.warning(f"{spec.job_label} simulation error: {sim_st.error}")
+        elif fast_st.state == ExplorerJobState.ERROR:
+            st.warning(f"{spec.job_label} preview error: {fast_st.error}")
+        else:
+            st.caption(
+                f'Click "{spec.preview_button_label}" or "{spec.run_button_label}"'
+            )
 
-    with c_stat:
-        _poll_job()
+    with h_status:
+        sim_st_now = unified_mgr.status_explorer(sim_key)
+        fast_st_now = unified_mgr.status_explorer(fast_key)
+        if sim_st_now.state == ExplorerJobState.RUNNING:
+            _poll_explorer()
+        elif active_pair is not None and fast_st_now.state != ExplorerJobState.RUNNING:
+            b_now = active_pair[0]
+            mode_lbl = "Simulation" if b_now.mode == "simulation" else "Preview"
+            st.caption(f"{mode_lbl}({b_now.gn}x{b_now.gn}) — {b_now.compute_ms / 1000.0:.2f}s")
+        elif refresh_clicked or run_sim_clicked or fast_st_now.state == ExplorerJobState.RUNNING:
+            _poll_explorer()
+        elif sim_st_now.state == ExplorerJobState.ERROR:
+            st.warning(f"{spec.job_label} simulation error: {sim_st_now.error}")
+        elif fast_st_now.state == ExplorerJobState.ERROR:
+            st.warning(f"{spec.job_label} preview error: {fast_st_now.error}")
+        else:
+            has_sim_liq = unified_mgr.has_liquid_cache(
+                recipe,
+                machine,
+                cfg,
+                grid_resolution=sim_res,
+                initial_film_thickness_um=init_film_um,
+            )
+            has_fast_liq = unified_mgr.has_liquid_cache(
+                recipe,
+                machine,
+                cfg,
+                grid_resolution=fast_res,
+                initial_film_thickness_um=init_film_um,
+            )
+            if has_sim_liq or has_fast_liq:
+                st.caption(
+                    f'Liquid cache ready — click "{spec.preview_button_label}" or "{spec.run_button_label}" for fast replay'
+                )
+            else:
+                st.caption(
+                    f'Click "{spec.preview_button_label}" or "{spec.run_button_label}"'
+                )
 
-    if st.session_state[job_err_key]:
-        st.error(st.session_state[job_err_key])
-
-    result: SimulationResult | None = st.session_state[res_key]
+    bundle: ExplorerPlaybackBundle | None = (
+        active_pair[0] if active_pair is not None else st.session_state.get(bundle_key)
+    )
+    result: SimulationResult | None = (
+        active_pair[1] if active_pair is not None else st.session_state.get(res_key)
+    )
     mod_res = result.module_outputs.get(mod) if result is not None else None
-    if result is None or not isinstance(mod_res, spec.result_type):
-        st.info(spec.empty_info_markdown)
+    if (
+        result is not None
+        and isinstance(mod_res, spec.result_type)
+        and (bundle is None or st.session_state.get(bundle_res_id_key) != id(result))
+    ):
+        bundle = build_explorer_playback_bundle(mod, result, cfg, mode="simulation")
+        st.session_state[bundle_key] = bundle
+        st.session_state[bundle_res_id_key] = id(result)
+    if bundle is None or result is None or not isinstance(mod_res, spec.result_type):
+        st.info(
+            f'Configure your recipe & {spec.job_label} parameters and click **{spec.preview_button_label}** or **{spec.run_button_label}**.'
+        )
         return
 
     kpis = spec.kpi_builder(mod_res, result, cfg)
+    kpi_helps = (
+        spec.kpi_help_builder(cfg)
+        if spec.kpi_help_builder is not None
+        else (None,) * len(kpis)
+    )
     kpi_cols = st.columns(len(kpis))
-    for col, (k_label, k_val) in zip(kpi_cols, kpis):
-        col.metric(k_label, k_val)
+    for col, (k_label, k_val), k_help in zip(kpi_cols, kpis, kpi_helps):
+        col.metric(k_label, k_val, help=k_help)
 
-    st.subheader(spec.scrubber_subheader)
-    keyframes = getattr(mod_res, "keyframes", ())
-    if keyframes:
-        max_idx = len(keyframes) - 1
-        kf_idx: int | None = (
-            st.slider(
-                spec.scrubber_slider_label,
-                min_value=0,
-                max_value=max_idx,
-                value=max_idx,
-                key=spec.scrubber_slider_key,
+    speed_key = f"{mod}_canvas_speed"
+    rad_chk_key = f"{mod}_canvas_radial_current"
+    cum_chk_key = f"{mod}_canvas_cum_current"
+    dl_key = f"{mod}_canvas_pending_download"
+    nonce_key = f"{mod}_canvas_last_nonce"
+
+    pending_dl = st.session_state.get(dl_key)
+    if pending_dl is not None:
+        st.session_state[dl_key] = None
+
+    action = render_explorer_canvas_component(
+        bundle,
+        title_2d=spec.canvas_2d_title,
+        title_1d=spec.canvas_1d_title,
+        title_cum=spec.canvas_cum_title,
+        y_label_1d=spec.y_label_1d,
+        video_button_label=spec.video_button_label,
+        radial_csv_button_label=spec.radial_csv_button_label,
+        cumulative_csv_button_label=spec.cumulative_csv_button_label,
+        initial_speed=float(st.session_state.get(speed_key, 1.0)),
+        initial_radial_current_time=bool(st.session_state.get(rad_chk_key, False)),
+        initial_cumulative_current_time=bool(st.session_state.get(cum_chk_key, False)),
+        pending_download=pending_dl,
+        key=f"{mod}_explorer_canvas_widget",
+    )
+
+    if isinstance(action, dict) and _consume_explorer_nonce(nonce_key, action):
+        speed = float(action.get("speed", 1.0))
+        st.session_state[speed_key] = speed
+        if "radial_current_time" in action:
+            st.session_state[rad_chk_key] = bool(action["radial_current_time"])
+        if "cumulative_current_time" in action:
+            st.session_state[cum_chk_key] = bool(action["cumulative_current_time"])
+
+        out_dir: Path = st.session_state.export_dir
+        safe_name = sanitize_output_name(bundle.recipe_name)
+        act_type = action.get("type")
+        speed_tag = f"{speed:g}".replace(".", "p")
+        export_spec: tuple[str, str, str, str, Callable[[Path], None]] | None = None
+
+        if act_type == "generate_video":
+            default_name = f"{safe_name}_{mod}_video_{speed_tag}x.mp4"
+
+            def _render_vid(target: Path) -> None:
+                with st.spinner(f"Generating {spec.job_label} video (.mp4)..."):
+                    render_explorer_video_mp4(target, bundle, playback_speed=speed)
+
+            export_spec = (
+                default_name,
+                f"Save {spec.job_label} Video (.mp4)",
+                ".mp4",
+                "video/mp4",
+                _render_vid,
             )
-            if max_idx > 0
-            else 0
-        )
-    else:
-        kf_idx = None
-    fig_2d = spec.figure_2d_builder(mod_res, result, cfg, kf_idx)
-    st.plotly_chart(fig_2d, use_container_width=True)
+        elif act_type == "export_radial_csv":
+            rad_cur = bool(action.get("radial_current_time", False))
+            if rad_cur:
+                f_idx = int(action.get("frame_idx", 0))
+                t_val, r_mm, means, stds = bundle.radial_frame(f_idx)
+                t_tag = f"{t_val:.2f}s".replace(".", "p")
+                default_name = f"{safe_name}_{mod}_radial_t{t_tag}.csv"
 
-    p1, p2 = st.columns(2)
-    with p1:
-        st.plotly_chart(spec.figure_1d_builder(mod_res), use_container_width=True)
-    with p2:
-        st.plotly_chart(spec.figure_evolution_builder(mod_res), use_container_width=True)
+                def _export_rad(target: Path) -> None:
+                    export_explorer_radial_csv(
+                        target,
+                        r_centers_mm=r_mm,
+                        mean_vals=means,
+                        std_vals=stds,
+                        value_col_prefix=spec.radial_col_prefix,
+                        time_s=t_val,
+                    )
+            else:
+                t_end, r_mm, means, stds = bundle.final_radial()
+                default_name = f"{safe_name}_{mod}_radial_final.csv"
 
-    st.divider()
-    st.subheader(spec.exports_subheader)
-    out_dir = st.session_state.export_dir
-    files = _ensure_cached_exports(spec, result, out_dir)
-    safe_res_name = sanitize_output_name(result.recipe_name)
+                def _export_rad(target: Path) -> None:
+                    export_explorer_radial_csv(
+                        target,
+                        r_centers_mm=r_mm,
+                        mean_vals=means,
+                        std_vals=stds,
+                        value_col_prefix=spec.radial_col_prefix,
+                        time_label=f"final({t_end:.2f}s)",
+                    )
 
-    exp_cols = st.columns(len(spec.artifacts) + 1)
-    for col, art in zip(exp_cols[:-1], spec.artifacts):
-        with col:
-            st.download_button(
-                art.button_label,
-                data=files[art.key].read_bytes(),
-                file_name=f"{safe_res_name}_{art.file_suffix}",
-                mime=art.mime,
+            export_spec = (
+                default_name,
+                f"Save {spec.job_label} Radial CSV (.csv)",
+                ".csv",
+                "text/csv",
+                _export_rad,
             )
-    with exp_cols[-1]:
-        vid_path: Path | None = st.session_state[vid_key]
-        if vid_path is not None and vid_path.exists():
-            st.download_button(
-                spec.download_mp4_label,
-                data=vid_path.read_bytes(),
-                file_name=vid_path.name,
-                mime="video/mp4",
-            )
-        elif st.button(spec.stream_now_button_label, disabled=is_running):
-            mp4_target = out_dir / f"{safe_res_name}_{mod}.mp4"
-            _submit_explorer_job(spec, mgr, recipe, machine, cfg, mp4_target)
+        elif act_type == "export_cumulative_csv":
+            cum_cur = bool(action.get("cumulative_current_time", False))
+            t_cur = float(action.get("time_s", bundle.total_duration_s))
+            if cum_cur:
+                t_tag = f"{t_cur:.2f}s".replace(".", "p")
+                default_name = f"{safe_name}_{mod}_cumulative_to_{t_tag}.csv"
+            else:
+                default_name = f"{safe_name}_{mod}_cumulative_full.csv"
 
-    saved_vid = st.session_state[vid_key]
-    if saved_vid is not None and Path(saved_vid).exists():
-        st.video(str(saved_vid))
+            def _export_cum(target: Path) -> None:
+                extra_cols: list[tuple[str, Sequence[float]]] = []
+                if bundle.cumulative_primary_std is not None and len(bundle.cumulative_primary_std) > 0:
+                    extra_cols.append((f"{spec.cumulative_primary_col}_std", bundle.cumulative_primary_std))
+                if bundle.cumulative_min is not None and len(bundle.cumulative_min) > 0:
+                    extra_cols.append(("min_potential_v", bundle.cumulative_min))
+                if bundle.cumulative_max is not None and len(bundle.cumulative_max) > 0:
+                    extra_cols.append(("max_potential_v", bundle.cumulative_max))
+                export_explorer_cumulative_csv(
+                    target,
+                    times_s=bundle.cumulative_times,
+                    primary_vals=bundle.cumulative_primary,
+                    primary_col=spec.cumulative_primary_col,
+                    secondary_vals=bundle.cumulative_secondary,
+                    secondary_col=spec.cumulative_secondary_col,
+                    extra_columns=extra_cols or None,
+                    max_time_s=t_cur if cum_cur else None,
+                )
+
+            export_spec = (
+                default_name,
+                f"Save {spec.job_label} Cumulative CSV (.csv)",
+                ".csv",
+                "text/csv",
+                _export_cum,
+            )
+        elif act_type == "export_charge_share_csv" and bundle.charge_share:
+            share_cur = bool(action.get("charge_share_current_time", False))
+            t_cur = float(action.get("time_s", bundle.total_duration_s))
+            if share_cur:
+                t_tag = f"{t_cur:.2f}s".replace(".", "p")
+                default_name = f"{safe_name}_charge_share_to_{t_tag}.csv"
+            else:
+                default_name = f"{safe_name}_charge_share_full.csv"
+
+            def _export_share(target: Path) -> None:
+                assert bundle.charge_share is not None
+                export_explorer_cumulative_csv(
+                    target,
+                    times_s=bundle.charge_share["times"],
+                    primary_vals=bundle.charge_share["surface_pct"],
+                    primary_col="surface_charge_share_pct",
+                    secondary_vals=bundle.charge_share["liquid_pct"],
+                    secondary_col="liquid_charge_share_pct",
+                    max_time_s=t_cur if share_cur else None,
+                )
+
+            export_spec = (
+                default_name,
+                "Save Surface vs Liquid Charge Share CSV (.csv)",
+                ".csv",
+                "text/csv",
+                _export_share,
+            )
+
+        if export_spec is not None:
+            default_name, dialog_prompt, default_ext, mime, render_fn = export_spec
+            if prompt_save_fn is not None:
+                save_status, target_path = prompt_save_fn(
+                    default_name,
+                    prompt=dialog_prompt,
+                    default_ext=default_ext,
+                )
+            else:
+                save_status, target_path = "unavailable", None
+
+            if save_status == "canceled":
+                st.rerun()
+            else:
+                render_target = (
+                    target_path
+                    if (save_status == "selected" and target_path is not None)
+                    else (out_dir / default_name)
+                )
+                render_fn(render_target)
+                if not (save_status == "selected" and target_path is not None):
+                    st.session_state[dl_key] = {
+                        "filename": default_name,
+                        "mime": mime,
+                        "data_b64": base64.b64encode(render_target.read_bytes()).decode("ascii"),
+                        "nonce": uuid.uuid4().hex,
+                    }
+                st.rerun()

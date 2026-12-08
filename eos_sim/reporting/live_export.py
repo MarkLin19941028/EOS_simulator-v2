@@ -33,23 +33,49 @@ _VIRIDIS_STOPS: tuple[tuple[int, int, int], ...] = (
 )
 
 
-def _build_viridis_rgb_lut() -> NDArray[np.uint8]:
+def _build_rgb_lut(stops: tuple[tuple[int, int, int], ...]) -> NDArray[np.uint8]:
     lut = np.zeros((256, 3), dtype=np.uint8)
-    n_stops = len(_VIRIDIS_STOPS)
+    n_stops = len(stops)
     for k in range(256):
         pos = (k / 255.0) * (n_stops - 1)
         lo = min(n_stops - 2, math.floor(pos))
         frac = pos - lo
-        c0 = _VIRIDIS_STOPS[lo]
-        c1 = _VIRIDIS_STOPS[lo + 1]
+        c0 = stops[lo]
+        c1 = stops[lo + 1]
         lut[k, 0] = round(c0[0] + (c1[0] - c0[0]) * frac)
         lut[k, 1] = round(c0[1] + (c1[1] - c0[1]) * frac)
         lut[k, 2] = round(c0[2] + (c1[2] - c0[2]) * frac)
     return lut
 
 
-_VIRIDIS_RGB_LUT = _build_viridis_rgb_lut()
+_PLASMA_STOPS: tuple[tuple[int, int, int], ...] = (
+    (13, 8, 135),
+    (75, 3, 161),
+    (125, 3, 168),
+    (168, 34, 150),
+    (203, 70, 121),
+    (229, 107, 93),
+    (248, 148, 65),
+    (253, 195, 40),
+    (240, 249, 33),
+)
+
+_RDBU_STOPS: tuple[tuple[int, int, int], ...] = (
+    (5, 48, 97),
+    (33, 102, 172),
+    (67, 147, 195),
+    (146, 197, 222),
+    (247, 247, 247),
+    (244, 165, 130),
+    (214, 96, 77),
+    (178, 24, 43),
+    (103, 0, 31),
+)
+
+_VIRIDIS_RGB_LUT = _build_rgb_lut(_VIRIDIS_STOPS)
 _VIRIDIS_BGR_LUT = _VIRIDIS_RGB_LUT[:, ::-1].copy()
+_PLASMA_BGR_LUT = _build_rgb_lut(_PLASMA_STOPS)[:, ::-1].copy()
+_RDBU_BGR_LUT = _build_rgb_lut(_RDBU_STOPS)[:, ::-1].copy()
 
 _BG_BGR = (8, 6, 5)  # #050608
 _WAFER_BGR = (42, 37, 35)  # #23252a
@@ -1054,4 +1080,263 @@ def render_live_moving_pattern_png(
     ok = cv2.imwrite(str(path), img)
     if not ok:
         raise RuntimeError(f"Failed to write Moving Pattern PNG to {path}")
+    return path
+
+
+def _lut_for_colormap(colormap: str) -> NDArray[np.uint8]:
+    if colormap == "plasma":
+        return _PLASMA_BGR_LUT
+    if colormap == "rdbu":
+        return _RDBU_BGR_LUT
+    return _VIRIDIS_BGR_LUT
+
+
+def render_explorer_video_mp4(
+    filepath: str | Path,
+    bundle: Any,
+    *,
+    playback_speed: float = 1.0,
+    output_fps: float = 30.0,
+    frame_size: tuple[int, int] = (840, 624),
+) -> Path:
+    """Export an ExplorerPlaybackBundle 2D wafer animation to MP4 matching the dark canvas."""
+    import base64
+
+    speed, fps, w, h = _validate_video_params(playback_speed, output_fps, frame_size)
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    scale_ui = float(h) / 410.0
+    cb_margin_r = 76.0 * scale_ui
+    plot_w = max(120.0 * scale_ui, float(w) - cb_margin_r)
+    r_mm = float(bundle.wafer_radius_mm)
+    vp = _Viewport(
+        round(plot_w),
+        h,
+        -r_mm * 1.12,
+        r_mm * 1.12,
+        -r_mm * 1.12,
+        r_mm * 1.12,
+        16.0 * scale_ui,
+    )
+
+    bgr_lut = _lut_for_colormap(str(bundle.colormap))
+    bg_bgr = np.full((h, w, 3), _BG_BGR, dtype=np.uint8)
+    y_bot_grid = round(vp.to_y(-r_mm * 1.05))
+    y_top_grid = round(vp.to_y(r_mm * 1.05))
+    x_left_grid = round(vp.to_x(-r_mm * 1.05))
+    x_right_grid = round(vp.to_x(r_mm * 1.05))
+    ticks = (-100, -50, 0, 50, 100)
+    for g in ticks:
+        if abs(g) <= r_mm:
+            px = round(vp.to_x(float(g)))
+            cv2.line(bg_bgr, (px, y_top_grid), (px, y_bot_grid), _GRID_BGR, thickness=1)
+            py = round(vp.to_y(float(g)))
+            cv2.line(bg_bgr, (x_left_grid, py), (x_right_grid, py), _GRID_BGR, thickness=1)
+
+    cb_x = round(plot_w + 10.0 * scale_ui)
+    cb_w = max(6, round(14.0 * scale_ui))
+    cb_top = round(44.0 * scale_ui)
+    cb_bot = round(float(h) - 24.0 * scale_ui)
+    cb_h = max(round(40.0 * scale_ui), cb_bot - cb_top)
+    cb_bot = cb_top + cb_h
+    steps = 64
+    for si in range(steps):
+        frac = 1.0 - (si / float(steps - 1))
+        lut_idx = min(255, max(0, round(frac * 255.0)))
+        col_bgr = tuple(int(c) for c in bgr_lut[lut_idx])
+        y0_s = round(cb_top + (si / float(steps)) * cb_h)
+        y1_s = max(y0_s + 1, round(cb_top + ((si + 1) / float(steps)) * cb_h))
+        cv2.rectangle(bg_bgr, (cb_x, y0_s), (cb_x + cb_w, y1_s), col_bgr, thickness=-1)
+    cv2.rectangle(bg_bgr, (cb_x, cb_top), (cb_x + cb_w, cb_bot), (80, 66, 58), thickness=max(1, round(scale_ui)))
+
+    tick_font, has_ttf_tick = _load_mono_font(round(10 * scale_ui))
+    bg_pil = Image.fromarray(cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2RGB)).convert("RGBA")
+    tick_overlay = Image.new("RGBA", bg_pil.size, (0, 0, 0, 0))
+    tdraw = ImageDraw.Draw(tick_overlay)
+    tick_fill = (160, 175, 195, 115)
+    for g in ticks:
+        if abs(g) <= r_mm:
+            tx = vp.to_x(float(g)) - 10.0 * scale_ui
+            ty = vp.to_y(-r_mm * 1.06) + 9.0 * scale_ui
+            if has_ttf_tick:
+                tdraw.text((tx, ty), str(g), font=tick_font, fill=tick_fill, anchor="ls")
+            else:
+                tdraw.text((tx, ty - 8.0 * scale_ui), str(g), font=tick_font, fill=tick_fill)
+            tx_y = vp.to_x(-r_mm * 1.09)
+            ty_y = vp.to_y(float(g)) + 3.0 * scale_ui
+            if has_ttf_tick:
+                tdraw.text((tx_y, ty_y), str(g), font=tick_font, fill=tick_fill, anchor="ls")
+            else:
+                tdraw.text((tx_y, ty_y - 8.0 * scale_ui), str(g), font=tick_font, fill=tick_fill)
+
+    cb_label_fill = (197, 206, 216, 255)
+    unit_lbl = str(bundle.unit)
+    if has_ttf_tick:
+        tdraw.text((cb_x, cb_top - 6.0 * scale_ui), unit_lbl, font=tick_font, fill=cb_label_fill, anchor="ls")
+    else:
+        tdraw.text((cb_x, cb_top - 16.0 * scale_ui), unit_lbl, font=tick_font, fill=cb_label_fill)
+
+    vmax = float(bundle.vmax)
+    vmin = -vmax if bundle.signed_scale else 0.0
+    n_ticks = 4
+    for ti in range(n_ticks + 1):
+        frac = ti / float(n_ticks)
+        val = vmax - frac * (vmax - vmin)
+        ty = cb_top + frac * cb_h + 3.0 * scale_ui
+        tx = cb_x + cb_w + 5.0 * scale_ui
+        lbl = f"{val:+.2g}" if bundle.signed_scale else _format_tick_val(val)
+        if has_ttf_tick:
+            tdraw.text((tx, ty), lbl, font=tick_font, fill=cb_label_fill, anchor="ls")
+        else:
+            tdraw.text((tx, ty - 8.0 * scale_ui), lbl, font=tick_font, fill=cb_label_fill)
+
+    bg_composed = Image.alpha_composite(bg_pil, tick_overlay).convert("RGB")
+    static_bg_bgr: NDArray[np.uint8] = np.asarray(
+        cv2.cvtColor(np.asarray(bg_composed, dtype=np.uint8), cv2.COLOR_RGB2BGR),
+        dtype=np.uint8,
+    )
+
+    ox, oy = vp.to_pt(0.0, 0.0)
+    r_px = max(2, round(r_mm * vp.scale))
+    rim_thick = max(1, round(1.8 * scale_ui))
+    x0_roi, y0_roi, x1_roi, y1_roi, disc_mask_roi = _compute_disc_roi(ox, oy, r_px, w, h)
+
+    frames_u8 = bundle.decode_frames_u8()
+    bundle_times = list(bundle.times)
+    total_dur = max(0.0, float(bundle.total_duration_s))
+    sim_times = _build_sim_times(total_dur, speed, fps)
+
+    def_x = def_y = def_s = None
+    if bundle.pre_defects:
+        n_f = len(bundle_times)
+        n_p = int(bundle.pre_defects["sample_count"])
+        def_x = np.frombuffer(base64.b64decode(bundle.pre_defects["x_b64"]), dtype="<f4").reshape(n_f, n_p)
+        def_y = np.frombuffer(base64.b64decode(bundle.pre_defects["y_b64"]), dtype="<f4").reshape(n_f, n_p)
+        def_s = np.frombuffer(base64.b64decode(bundle.pre_defects["state_b64"]), dtype=np.int8).reshape(n_f, n_p)
+
+    badge_title = {
+        "etching": "2D Etching Amount",
+        "pre": "2D Cleaning Dose & Defect Map",
+        "charging": "2D Surface Potential (KPFM)",
+    }.get(str(bundle.module_name), str(bundle.module_name).title())
+
+    cached_idx = -1
+    cached_bgr: NDArray[np.uint8] | None = None
+    cached_mask: NDArray[np.bool_] | None = None
+
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")  # type: ignore[attr-defined]
+    writer = cv2.VideoWriter(str(path), fourcc, fps, (w, h))
+    if not writer.isOpened():
+        raise RuntimeError(f"Failed to open cv2.VideoWriter for {path}")
+
+    try:
+        for t_sim in sim_times:
+            frame = static_bg_bgr.copy()
+            cv2.circle(frame, (ox, oy), r_px, _WAFER_BGR, thickness=-1, lineType=cv2.LINE_AA)
+
+            f_idx = _lookup_film_frame_idx(bundle_times, t_sim) if bundle_times else -1
+            if frames_u8 is not None and f_idx >= 0 and disc_mask_roi is not None:
+                if f_idx != cached_idx or cached_bgr is None or cached_mask is None:
+                    diam = max(2, 2 * r_px)
+                    bgr_small = bgr_lut[frames_u8[f_idx]]
+                    cached_bgr = np.asarray(
+                        cv2.resize(bgr_small, (diam, diam), interpolation=cv2.INTER_LINEAR),
+                        dtype=np.uint8,
+                    )
+                    cached_mask = np.ones((diam, diam), dtype=np.bool_)
+                    cached_idx = f_idx
+                _blend_film_onto_frame(
+                    frame,
+                    cached_bgr,
+                    cached_mask,
+                    ox,
+                    oy,
+                    r_px,
+                    x0_roi,
+                    y0_roi,
+                    x1_roi,
+                    y1_roi,
+                    disc_mask_roi,
+                    alpha=0.95,
+                )
+
+            if def_x is not None and def_y is not None and def_s is not None and f_idx >= 0:
+                xs_p = def_x[f_idx]
+                ys_p = def_y[f_idx]
+                ss_p = def_s[f_idx]
+                dot_r = max(1, round(1.8 * scale_ui))
+                for k in range(ss_p.shape[0]):
+                    st_val = int(ss_p[k])
+                    if st_val >= 2:
+                        continue
+                    px_d = round(vp.to_x(float(xs_p[k])))
+                    py_d = round(vp.to_y(float(ys_p[k])))
+                    col_d = (80, 80, 255) if st_val == 0 else (255, 232, 76)
+                    cv2.circle(frame, (px_d, py_d), dot_r, col_d, thickness=-1, lineType=cv2.LINE_AA)
+
+            if bundle.edge_exclusion_mm > 0 and bundle.edge_exclusion_mm < r_mm:
+                _draw_dashed_circle_bgr(
+                    frame,
+                    ox,
+                    oy,
+                    (r_mm - bundle.edge_exclusion_mm) * vp.scale,
+                    (180, 180, 180),
+                    max(1, round(1.0 * scale_ui)),
+                    5.0 * scale_ui,
+                )
+
+            for ring_r in (50.0, 100.0):
+                if ring_r < r_mm:
+                    _draw_dashed_circle_bgr(
+                        frame,
+                        ox,
+                        oy,
+                        ring_r * vp.scale,
+                        (140, 132, 124),
+                        max(1, round(1.0 * scale_ui)),
+                        4.0 * scale_ui,
+                    )
+
+            cv2.circle(frame, (ox, oy), r_px, (188, 180, 174), thickness=rim_thick, lineType=cv2.LINE_AA)
+
+            if f_idx >= 0:
+                nx = bundle.nozzle_x_mm[f_idx]
+                ny = bundle.nozzle_y_mm[f_idx]
+                if nx is not None and ny is not None:
+                    n_pt = vp.to_pt(float(nx), float(ny))
+                    noz_r = max(3, round(5.5 * scale_ui))
+                    cv2.circle(frame, n_pt, noz_r, (0, 149, 255), thickness=-1, lineType=cv2.LINE_AA)
+                    cv2.circle(frame, n_pt, noz_r, (255, 255, 255), thickness=max(1, round(1.5 * scale_ui)), lineType=cv2.LINE_AA)
+
+                t_cur = float(bundle_times[f_idx])
+                rpm_cur = float(bundle.rpm[f_idx])
+                m_val = float(bundle.frame_mean[f_idx])
+                ext_val = float(bundle.frame_metric_extra[f_idx])
+                if bundle.module_name == "etching":
+                    hud_lines = [
+                        f"Time: {t_cur:.2f}s | {round(rpm_cur)} RPM",
+                        f"Mean Etching: {m_val:.4g} {unit_lbl}",
+                        f"U%: {ext_val:.2f}%",
+                    ]
+                elif bundle.module_name == "pre":
+                    hud_lines = [
+                        f"Time: {t_cur:.2f}s | {round(rpm_cur)} RPM",
+                        f"PRE%: {ext_val:.2f}%",
+                        f"Mean Dose: {m_val:.4g} {unit_lbl}",
+                    ]
+                else:
+                    hud_lines = [
+                        f"Time: {t_cur:.2f}s | {round(rpm_cur)} RPM",
+                        f"Mean V: {m_val:+.3g} V",
+                        f"Max |V|: {ext_val:.3g} V",
+                    ]
+            else:
+                hud_lines = [f"Time: {t_sim:.2f}s"]
+
+            frame = _draw_hud_and_badge(frame, hud_lines, badge_title, scale_ui)
+            writer.write(frame)
+    finally:
+        writer.release()
+
     return path

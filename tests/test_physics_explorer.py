@@ -107,3 +107,17 @@ class TestPhysicsExplorerConfigBinding:
             at.sidebar.radio[0].set_value(page_label)
             at.run()
             assert not at.exception, f"Exception on page {page_label!r}: {at.exception}"
+            btn_labels = [b.label for b in at.button]
+            assert "Refresh Preview" in btn_labels
+
+        sidebar_opts = list(at.sidebar.radio[0].options)
+        for wip_label in (
+            "POR Comparison & 2D Diff（待完成）",
+            "AutoTuner v2 (DOE Calibration)（待完成）",
+            "Batch Export Console（待完成）",
+        ):
+            assert wip_label in sidebar_opts
+            at.sidebar.radio[0].set_value(wip_label)
+            at.run()
+            assert not at.exception, f"Exception on page {wip_label!r}: {at.exception}"
+            assert any("待完成" in h.value for h in at.header)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Callable
 
@@ -45,6 +45,8 @@ class ChargingKeyframe:
     surface_potential_v: NDArray[np.float32]
     mean_potential_v: float
     max_abs_potential_v: float
+    surface_charge_share_pct: float = 0.0
+    liquid_charge_share_pct: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,12 @@ class ChargingResult:
     mean_potential_history_v: NDArray[np.float64]
     max_abs_potential_history_v: NDArray[np.float64]
     keyframes: tuple[ChargingKeyframe, ...]
+    surface_charge_share_history_pct: NDArray[np.float64] = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64)
+    )
+    liquid_charge_share_history_pct: NDArray[np.float64] = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64)
+    )
 
 
 @njit(parallel=True, cache=_NUMBA_CACHE)  # type: ignore[untyped-decorator]
@@ -204,42 +212,63 @@ def _compute_potential_kernel(
     potential_v: NDArray[np.float64],
     wafer_mask: NDArray[np.bool_],
     inv_cap: float,
-) -> tuple[float, float]:
-    """Compute KPFM potential V = (sigma_s + sigma_l) / C_kpfm and return (mean_v, max_abs_v)."""
+) -> tuple[float, float, float, float]:
+    """Compute KPFM potential V = (sigma_s + sigma_l) / C_kpfm and charge-share percentages."""
     n = potential_v.shape[0]
     row_sums = np.zeros(n, dtype=np.float64)
     row_counts = np.zeros(n, dtype=np.int64)
     row_max_abs = np.zeros(n, dtype=np.float64)
+    row_abs_s = np.zeros(n, dtype=np.float64)
+    row_abs_l = np.zeros(n, dtype=np.float64)
 
     for i in prange(n):
         rsum = 0.0
         rcnt = 0
         rmax = 0.0
+        rabs_s = 0.0
+        rabs_l = 0.0
         for j in range(n):
             if not wafer_mask[i, j]:
                 potential_v[i, j] = 0.0
                 continue
-            v = (sigma_s[i, j] + sigma_l[i, j]) * inv_cap
+            qs = sigma_s[i, j]
+            ql = sigma_l[i, j]
+            v = (qs + ql) * inv_cap
             potential_v[i, j] = v
             rsum += v
             rcnt += 1
             av = abs(v)
             if av > rmax:
                 rmax = av
+            rabs_s += abs(qs)
+            rabs_l += abs(ql)
         row_sums[i] = rsum
         row_counts[i] = rcnt
         row_max_abs[i] = rmax
+        row_abs_s[i] = rabs_s
+        row_abs_l[i] = rabs_l
 
     total_sum = 0.0
     total_cnt = 0
     max_abs = 0.0
+    total_abs_s = 0.0
+    total_abs_l = 0.0
     for i in range(n):
         total_sum += row_sums[i]
         total_cnt += row_counts[i]
         if row_max_abs[i] > max_abs:
             max_abs = row_max_abs[i]
+        total_abs_s += row_abs_s[i]
+        total_abs_l += row_abs_l[i]
     mean_v = (total_sum / float(total_cnt)) if total_cnt > 0 else 0.0
-    return mean_v, max_abs
+    total_abs = total_abs_s + total_abs_l
+    if total_abs > 1.0e-30:
+        surf_pct = 100.0 * total_abs_s / total_abs
+        liq_pct = 100.0 * total_abs_l / total_abs
+    else:
+        surf_pct = 0.0
+        liq_pct = 0.0
+    return mean_v, max_abs, surf_pct, liq_pct
 
 
 class ChargingModule:
@@ -267,8 +296,12 @@ class ChargingModule:
 
         self._mean_v: float = 0.0
         self._max_abs_v: float = 0.0
+        self._surface_share_pct: float = 0.0
+        self._liquid_share_pct: float = 0.0
         self._mean_history_v: list[float] = []
         self._max_abs_history_v: list[float] = []
+        self._surface_share_history_pct: list[float] = []
+        self._liquid_share_history_pct: list[float] = []
 
     def _make_keyframe(
         self,
@@ -284,6 +317,8 @@ class ChargingModule:
             surface_potential_v=self._potential_v.astype(np.float32),
             mean_potential_v=self._mean_v,
             max_abs_potential_v=self._max_abs_v,
+            surface_charge_share_pct=self._surface_share_pct,
+            liquid_charge_share_pct=self._liquid_share_pct,
         )
 
     def _alloc_arrays(self, resolution: int) -> None:
@@ -303,6 +338,8 @@ class ChargingModule:
         self._alloc_arrays(grid.resolution)
         self._mean_history_v = [0.0]
         self._max_abs_history_v = [0.0]
+        self._surface_share_history_pct = [0.0]
+        self._liquid_share_history_pct = [0.0]
         self._cadence.start(kin_state, sim_config_si, self._make_keyframe)
 
     def on_step(
@@ -375,7 +412,7 @@ class ChargingModule:
         )
 
         inv_cap = 1.0 / max(1.0e-18, sim_config_si.kpfm_capacitance)
-        mean_v, max_abs_v = _compute_potential_kernel(
+        mean_v, max_abs_v, surf_pct, liq_pct = _compute_potential_kernel(
             self._sigma_s,
             self._sigma_l,
             self._potential_v,
@@ -384,10 +421,14 @@ class ChargingModule:
         )
         self._mean_v = float(mean_v)
         self._max_abs_v = float(max_abs_v)
+        self._surface_share_pct = float(surf_pct)
+        self._liquid_share_pct = float(liq_pct)
 
         if self._cadence.record_step(dt_s, kin_state, sim_config_si, self._make_keyframe):
             self._mean_history_v.append(self._mean_v)
             self._max_abs_history_v.append(self._max_abs_v)
+            self._surface_share_history_pct.append(self._surface_share_pct)
+            self._liquid_share_history_pct.append(self._liquid_share_pct)
 
     def finalize(self, grid: WaferGrid, sim_config_si: SimConfigSI) -> ChargingResult:
         """Compute final radial KPFM potential profile and scalar diagnostics."""
@@ -406,9 +447,17 @@ class ChargingModule:
         self._mean_v = mean_v
         self._max_abs_v = max_abs_v
 
+        abs_s_sum = float(np.sum(np.abs(self._sigma_s[grid.wafer_mask])))
+        abs_l_sum = float(np.sum(np.abs(self._sigma_l[grid.wafer_mask])))
+        tot_abs = abs_s_sum + abs_l_sum
+        self._surface_share_pct = (100.0 * abs_s_sum / tot_abs) if tot_abs > 1.0e-30 else 0.0
+        self._liquid_share_pct = (100.0 * abs_l_sum / tot_abs) if tot_abs > 1.0e-30 else 0.0
+
         if self._cadence.finalize(self._make_keyframe):
             self._mean_history_v.append(mean_v)
             self._max_abs_history_v.append(max_abs_v)
+            self._surface_share_history_pct.append(self._surface_share_pct)
+            self._liquid_share_history_pct.append(self._liquid_share_pct)
 
         radial_v = compute_radial_profile(
             self._potential_v,
@@ -429,4 +478,10 @@ class ChargingModule:
             mean_potential_history_v=np.asarray(self._mean_history_v, dtype=np.float64),
             max_abs_potential_history_v=np.asarray(self._max_abs_history_v, dtype=np.float64),
             keyframes=tuple(self._cadence.keyframes),
+            surface_charge_share_history_pct=np.asarray(
+                self._surface_share_history_pct, dtype=np.float64
+            ),
+            liquid_charge_share_history_pct=np.asarray(
+                self._liquid_share_history_pct, dtype=np.float64
+            ),
         )

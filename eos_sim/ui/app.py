@@ -48,6 +48,7 @@ from eos_sim.core.recipe_io import (
     serialize_recipe_json,
 )
 from eos_sim.core.runtime import is_frozen, resolve_por_path
+from eos_sim.physics.explorer_bundle import UnifiedSimulationManager
 from eos_sim.physics.pre import PREResult
 from eos_sim.physics.preview import (
     LivePreviewFilmManager,
@@ -73,6 +74,7 @@ from eos_sim.reporting.comparison import (
 from eos_sim.reporting.export import (
     export_comparison_radial_csv,
     export_comparison_summary_csv,
+    export_explorer_cumulative_csv,
     export_preview_radial_csv,
 )
 from eos_sim.reporting.jobs import BackgroundJobManager, JobStatus
@@ -119,9 +121,15 @@ def get_batch_manager() -> BatchJobManager:
 
 
 @st.cache_resource
+def get_unified_sim_manager() -> UnifiedSimulationManager:
+    """Persistent shared-cache manager coordinating Liquid, Etching, PRE, and Charging."""
+    return UnifiedSimulationManager(max_trajectory_entries=4, max_workers=2)
+
+
+@st.cache_resource
 def get_live_preview_manager() -> LivePreviewFilmManager:
-    """Persistent daemon-thread background film preview manager."""
-    return LivePreviewFilmManager()
+    """Persistent daemon-thread background film preview manager sharing Liquid cache."""
+    return get_unified_sim_manager().liquid_manager
 
 
 def _consume_component_nonce(session_key: str, payload: dict[str, Any]) -> bool:
@@ -262,6 +270,8 @@ def _init_session_state() -> None:
         st.session_state.live_preview_speed = 1.0
     if "live_preview_radial_current_time" not in st.session_state:
         st.session_state.live_preview_radial_current_time = False
+    if "live_preview_cumulative_current_time" not in st.session_state:
+        st.session_state.live_preview_cumulative_current_time = False
     if "live_preview_pending_download" not in st.session_state:
         st.session_state.live_preview_pending_download = None
     if "selected_process_idx" not in st.session_state:
@@ -553,6 +563,7 @@ def _render_live_preview_section(
         initial_show_film=bool(st.session_state.live_preview_show_film),
         initial_speed=float(st.session_state.live_preview_speed),
         initial_radial_current_time=bool(st.session_state.live_preview_radial_current_time),
+        initial_cumulative_current_time=bool(st.session_state.live_preview_cumulative_current_time),
         pending_download=pending_dl,
         key="live_preview_widget",
     )
@@ -568,6 +579,10 @@ def _render_live_preview_section(
             st.session_state.live_preview_radial_current_time = bool(
                 preview_action["radial_current_time"]
             )
+        if "cumulative_current_time" in preview_action:
+            st.session_state.live_preview_cumulative_current_time = bool(
+                preview_action["cumulative_current_time"]
+            )
         out_dir: Path = st.session_state.export_dir
         safe_name = sanitize_output_name(recipe.name)
         act_type = preview_action.get("type")
@@ -581,6 +596,7 @@ def _render_live_preview_section(
                     machine,
                     cfg,
                     preview_grid_resolution=fast_res,
+                    trajectory_cache=get_unified_sim_manager().trajectory_cache,
                 )
             return bundle.with_film(film_data)
 
@@ -632,6 +648,43 @@ def _render_live_preview_section(
                     )
 
             export_spec = (default_name, dialog_prompt, ".csv", "text/csv", _export_csv)
+        elif act_type == "export_cumulative_csv":
+            if cached_film is None or not cached_film.times:
+                st.warning("No computed film data available to export Cumulative CSV.")
+                return
+            cum_cur = bool(preview_action.get("cumulative_current_time", False))
+            t_cur = float(preview_action.get("time_s", cached_film.times[-1]))
+            if cum_cur:
+                t_tag = f"{t_cur:.2f}s".replace(".", "p")
+                default_name = f"{safe_name}_liquid_cumulative_to_{t_tag}.csv"
+            else:
+                default_name = f"{safe_name}_liquid_cumulative_full.csv"
+
+            def _export_cum_csv(target: Path) -> None:
+                assert cached_film is not None
+                extra_cols = (
+                    [("std_film_thickness_um", cached_film.std_thickness_um)]
+                    if len(cached_film.std_thickness_um) > 0
+                    else None
+                )
+                export_explorer_cumulative_csv(
+                    target,
+                    times_s=cached_film.times,
+                    primary_vals=cached_film.mean_thickness_um,
+                    primary_col="mean_film_thickness_um",
+                    secondary_vals=cached_film.wet_coverage_pct,
+                    secondary_col="wet_coverage_pct",
+                    extra_columns=extra_cols,
+                    max_time_s=t_cur if cum_cur else None,
+                )
+
+            export_spec = (
+                default_name,
+                "Save Liquid Cumulative Evolution CSV (.csv)",
+                ".csv",
+                "text/csv",
+                _export_cum_csv,
+            )
         elif act_type == "generate_video":
             film_tag = "film" if show_film else "nofilm"
             default_name = f"{safe_name}_process_video_{film_tag}_{speed_tag}x.mp4"
@@ -1038,6 +1091,17 @@ def _render_recipe_editor_page() -> None:
                         key=f"h_crit_{rev}",
                     )
                 )
+                cfg.edge_exclusion_mm = float(
+                    st.number_input(
+                        "Edge Exclusion (mm)",
+                        min_value=0.0,
+                        max_value=50.0,
+                        value=float(cfg.edge_exclusion_mm),
+                        step=0.5,
+                        key=f"edge_excl_{rev}",
+                        help="Outer radial margin excluded from uniformity/metrology statistics and marked on radial plots.",
+                    )
+                )
                 st.session_state.sim_config = cfg
 
     st.subheader(f"Process Flow ({len(recipe.processes)})")
@@ -1053,10 +1117,10 @@ def _render_recipe_editor_page() -> None:
     if recipe.processes:
         proc = recipe.processes[selected_idx]
         arm_txt = "Dry Spin" if proc.arm_id == 0 else f"Arm {proc.arm_id}"
-        with st.container(border=True):
-            st.markdown(
-                f"**Process {selected_idx + 1} Details** — {arm_txt} · {proc.fluid.name} · {proc.total_duration_s:.1f}s"
-            )
+        with st.expander(
+            f"Process {selected_idx + 1} Details — {arm_txt} · {proc.fluid.name} · {proc.total_duration_s:.1f}s",
+            expanded=True,
+        ):
             prev_arm_id = proc.arm_id
             if proc.arm_id != 0:
                 left_col, right_col = st.columns([1.25, 1.0], gap="medium")
@@ -1115,24 +1179,27 @@ def _render_recipe_editor_page() -> None:
 def _render_etching_explorer_page() -> None:
     render_physics_explorer(
         EXPLORER_SPECS["etching"],
-        mgr=get_job_manager(),
+        unified_mgr=get_unified_sim_manager(),
         register_library_result=_register_library_result,
+        prompt_save_fn=_prompt_save_file_path,
     )
 
 
 def _render_pre_explorer_page() -> None:
     render_physics_explorer(
         EXPLORER_SPECS["pre"],
-        mgr=get_job_manager(),
+        unified_mgr=get_unified_sim_manager(),
         register_library_result=_register_library_result,
+        prompt_save_fn=_prompt_save_file_path,
     )
 
 
 def _render_charging_explorer_page() -> None:
     render_physics_explorer(
         EXPLORER_SPECS["charging"],
-        mgr=get_job_manager(),
+        unified_mgr=get_unified_sim_manager(),
         register_library_result=_register_library_result,
+        prompt_save_fn=_prompt_save_file_path,
     )
 
 
@@ -1143,7 +1210,7 @@ def _format_pct_delta(val: float) -> str:
 
 
 def _render_por_comparison_page() -> None:
-    st.header("POR Relative Comparison & 2D Diff Dashboard")
+    st.header("POR Relative Comparison & 2D Diff Dashboard :gray[（待完成）]")
     mgr = get_job_manager()
     recipe: Recipe = st.session_state.recipe
     machine: MachineConfig = st.session_state.machine_config
@@ -1441,7 +1508,7 @@ def _render_por_comparison_page() -> None:
 
 
 def _render_autotuner_page() -> None:
-    st.header("AutoTuner v2 — DOE & Normalized Shape Calibration")
+    st.header("AutoTuner v2 — DOE & Normalized Shape Calibration :gray[（待完成）]")
     st.caption(
         "Calibrate core physical parameters across multiple Train/Validation recipes using "
         "scale-invariant Normalized Shape Calibration, automatic log-scale search spaces, "
@@ -1886,7 +1953,7 @@ def _build_batch_zip_bytes(report: BatchExportReport) -> bytes:
 
 
 def _render_batch_export_page() -> None:
-    st.header("Multi-Core Batch Export Console")
+    st.header("Multi-Core Batch Export Console :gray[（待完成）]")
     st.caption(
         "Execute multiple recipes in parallel via ProcessPoolExecutor with per-recipe error "
         "isolation, mid-run cancellation, streaming MP4 output, and automatic POR comparison."
@@ -2132,6 +2199,17 @@ def main() -> None:
     st.set_page_config(page_title="EOS Simulator v2", layout="wide")
     _init_session_state()
 
+    st.sidebar.markdown(
+        """
+        <style>
+        [data-testid="stSidebar"] [data-testid="stRadio"] div[role="radiogroup"] > label:nth-child(n+5) p {
+            color: #8b949e !important;
+            opacity: 0.68 !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
     st.sidebar.title("EOS Simulator v2")
     page = st.sidebar.radio(
         "Workspace",
@@ -2140,9 +2218,9 @@ def main() -> None:
             "Etching Amount Explorer",
             "PRE & Defect Map Explorer",
             "Charging (KPFM) Explorer",
-            "POR Comparison & 2D Diff",
-            "AutoTuner v2 (DOE Calibration)",
-            "Batch Export Console",
+            "POR Comparison & 2D Diff（待完成）",
+            "AutoTuner v2 (DOE Calibration)（待完成）",
+            "Batch Export Console（待完成）",
         ],
         index=0,
     )
@@ -2155,9 +2233,9 @@ def main() -> None:
         _render_pre_explorer_page()
     elif page == "Charging (KPFM) Explorer":
         _render_charging_explorer_page()
-    elif page == "POR Comparison & 2D Diff":
+    elif page.startswith("POR Comparison"):
         _render_por_comparison_page()
-    elif page == "AutoTuner v2 (DOE Calibration)":
+    elif page.startswith("AutoTuner v2"):
         _render_autotuner_page()
     else:
         _render_batch_export_page()

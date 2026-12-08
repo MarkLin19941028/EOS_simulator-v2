@@ -134,7 +134,7 @@ class TestPlotlyFigures:
 
         # Verify another explorer page still renders cleanly
         at.session_state["latest_result"] = ui_sample_result
-        at.sidebar.radio[0].set_value("POR Comparison & 2D Diff").run()
+        at.sidebar.radio[0].set_value("POR Comparison & 2D Diff（待完成）").run()
         assert not at.exception
 
     def test_por_comparison_figures_and_streamlit_dashboard(
@@ -196,7 +196,7 @@ class TestPlotlyFigures:
             cand_result.recipe_name: cand_result,
         }
         at.session_state["por_recipe_name"] = ui_sample_result.recipe_name
-        at.sidebar.radio[0].set_value("POR Comparison & 2D Diff").run()
+        at.sidebar.radio[0].set_value("POR Comparison & 2D Diff（待完成）").run()
         assert not at.exception
         assert len(at.header) >= 1 and "POR Relative Comparison" in at.header[0].value
         assert len(at.metric) >= 6
@@ -260,14 +260,14 @@ class TestPlotlyFigures:
         assert not at.exception
         assert len(at.header) >= 1 and "Etching Amount Explorer" in at.header[0].value
         assert len(at.metric) >= 4
-        assert len(at.slider) >= 1
+        assert any(b.label == "Refresh Preview" for b in at.button)
 
         at.session_state["simulation_library"] = {
             por_res.recipe_name: por_res,
             cand_res.recipe_name: cand_res,
         }
         at.session_state["por_recipe_name"] = por_res.recipe_name
-        at.sidebar.radio[0].set_value("POR Comparison & 2D Diff").run()
+        at.sidebar.radio[0].set_value("POR Comparison & 2D Diff（待完成）").run()
         assert not at.exception
         metric_sb = next(sb for sb in at.selectbox if sb.label == "Comparison Metric")
         assert "Etching Amount (a.u.)" in metric_sb.options
@@ -345,14 +345,14 @@ class TestPlotlyFigures:
         assert not at.exception
         assert len(at.header) >= 1 and "PRE & Reproducible Defect Map" in at.header[0].value
         assert len(at.metric) >= 4
-        assert len(at.slider) >= 1
+        assert any(b.label == "Refresh Preview" for b in at.button)
 
         at.session_state["simulation_library"] = {
             por_res.recipe_name: por_res,
             cand_res.recipe_name: cand_res,
         }
         at.session_state["por_recipe_name"] = por_res.recipe_name
-        at.sidebar.radio[0].set_value("POR Comparison & 2D Diff").run()
+        at.sidebar.radio[0].set_value("POR Comparison & 2D Diff（待完成）").run()
         assert not at.exception
         metric_sb = next(sb for sb in at.selectbox if sb.label == "Comparison Metric")
         assert "Cleaning Dose (a.u.)" in metric_sb.options
@@ -417,14 +417,14 @@ class TestPlotlyFigures:
         assert not at.exception
         assert len(at.header) >= 1 and "Charging (KPFM" in at.header[0].value
         assert len(at.metric) >= 4
-        assert len(at.slider) >= 1
+        assert any(b.label == "Refresh Preview" for b in at.button)
 
         at.session_state["simulation_library"] = {
             por_res.recipe_name: por_res,
             cand_res.recipe_name: cand_res,
         }
         at.session_state["por_recipe_name"] = por_res.recipe_name
-        at.sidebar.radio[0].set_value("POR Comparison & 2D Diff").run()
+        at.sidebar.radio[0].set_value("POR Comparison & 2D Diff（待完成）").run()
         assert not at.exception
         metric_sb = next(sb for sb in at.selectbox if sb.label == "Comparison Metric")
         assert "Surface Potential (KPFM) (V)" in metric_sb.options
@@ -507,7 +507,7 @@ class TestPlotlyFigures:
         at.session_state["cal_dataset"] = [entry]
         at.session_state["cal_sensitivity_report"] = oat
         at.session_state["cal_result"] = cal_res
-        at.sidebar.radio[0].set_value("AutoTuner v2 (DOE Calibration)").run()
+        at.sidebar.radio[0].set_value("AutoTuner v2 (DOE Calibration)（待完成）").run()
         assert not at.exception
         assert len(at.header) >= 1 and "AutoTuner v2" in at.header[0].value
 
@@ -575,7 +575,7 @@ class TestPlotlyFigures:
             BatchRecipeInput(name="Batch_Cand", recipe=r2),
         ]
         at.session_state["batch_report"] = report
-        at.sidebar.radio[0].set_value("Batch Export Console").run()
+        at.sidebar.radio[0].set_value("Batch Export Console（待完成）").run()
         assert not at.exception
         assert len(at.header) >= 1 and "Batch Export Console" in at.header[0].value
         assert len(at.metric) >= 4

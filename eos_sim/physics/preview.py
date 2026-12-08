@@ -9,7 +9,7 @@ from enum import Enum
 import math
 import threading
 import time
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 import numpy as np
 from numpy.typing import NDArray
@@ -20,6 +20,9 @@ from eos_sim.core.models import MachineConfig, Recipe
 from eos_sim.physics.film_solver import ContinuumFilmSolver
 from eos_sim.physics.radial import RadialBinner, WaferGrid, build_wafer_grid
 from eos_sim.physics.runner import FluidSICache, step_film_interval
+
+if TYPE_CHECKING:
+    from eos_sim.physics.liquid_cache import LiquidTrajectory, LiquidTrajectoryCache
 
 
 class PreviewJobState(str, Enum):
@@ -63,6 +66,8 @@ class PreviewFilmData:
     min_thickness_um: tuple[float, ...]
     max_thickness_um: tuple[float, ...]
     mean_thickness_um: tuple[float, ...]
+    std_thickness_um: tuple[float, ...] = ()
+    edge_exclusion_mm: float = 0.0
 
     def decode_film_frames(self) -> NDArray[np.uint8] | None:
         """Decode base64 quantized film keyframes into a (n_frames, gn, gn) uint8 array."""
@@ -205,6 +210,8 @@ class PreviewFilmData:
             min_thickness_um=tuple(float(x) for x in (data.get("min_thickness_um") or ())),
             max_thickness_um=tuple(float(x) for x in (data.get("max_thickness_um") or ())),
             mean_thickness_um=tuple(float(x) for x in (data.get("mean_thickness_um") or ())),
+            std_thickness_um=tuple(float(x) for x in (data.get("std_thickness_um") or ())),
+            edge_exclusion_mm=float(data.get("edge_exclusion_mm", 0.0)),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -227,6 +234,8 @@ class PreviewFilmData:
             "min_thickness_um": list(self.min_thickness_um),
             "max_thickness_um": list(self.max_thickness_um),
             "mean_thickness_um": list(self.mean_thickness_um),
+            "std_thickness_um": list(self.std_thickness_um),
+            "edge_exclusion_mm": self.edge_exclusion_mm,
         }
 
 
@@ -250,6 +259,201 @@ class _PendingPreviewJob:
     preview_grid_resolution: int
 
 
+def _encode_preview_film_data(
+    *,
+    gn: int,
+    grid: WaferGrid,
+    binner: RadialBinner,
+    h_crit_um: float,
+    substeps: int,
+    elapsed_ms: float,
+    film_times: Sequence[float],
+    film_angles: Sequence[float],
+    raw_frames: Sequence[NDArray[np.float32]],
+    radial_means_list: Sequence[NDArray[np.float32]],
+    radial_stds_list: Sequence[NDArray[np.float32]],
+    wet_pcts: Sequence[float],
+    min_ums: Sequence[float],
+    max_ums: Sequence[float],
+    mean_ums: Sequence[float],
+    std_ums: Sequence[float] = (),
+    edge_exclusion_mm: float = 0.0,
+) -> PreviewFilmData:
+    flipped_mask = grid.wafer_mask[::-1, :]
+    wet_chunks = [arr[flipped_mask & (arr >= h_crit_um)] for arr in raw_frames]
+    non_empty = [chunk for chunk in wet_chunks if chunk.size > 0]
+    if non_empty:
+        all_wet = np.concatenate(non_empty)
+        vmax_um = max(h_crit_um + 1.0, float(np.percentile(all_wet, 98)))
+    else:
+        vmax_um = max(10.0, h_crit_um + 1.0)
+
+    q_buf = np.zeros((len(raw_frames), gn, gn), dtype=np.uint8)
+    inv_span = 254.0 / max(1e-9, vmax_um - h_crit_um)
+    for k, arr in enumerate(raw_frames):
+        wet = flipped_mask & (arr >= h_crit_um)
+        if np.any(wet):
+            scaled = np.clip((arr[wet] - h_crit_um) * inv_span, 0.0, 254.0)
+            q_buf[k][wet] = np.rint(1.0 + scaled).astype(np.uint8)
+
+    radial_means_arr = np.ascontiguousarray(np.stack(radial_means_list, axis=0), dtype="<f4")
+    radial_stds_arr = np.ascontiguousarray(np.stack(radial_stds_list, axis=0), dtype="<f4")
+    upper_arr = radial_means_arr + radial_stds_arr
+    if np.any(~np.isnan(upper_arr)):
+        radial_y_max_um = max(1.0, float(np.nanmax(upper_arr)))
+    else:
+        radial_y_max_um = 10.0
+
+    frames_b64 = base64.b64encode(q_buf.tobytes()).decode("ascii")
+    radial_mean_b64 = base64.b64encode(radial_means_arr.tobytes()).decode("ascii")
+    radial_std_b64 = base64.b64encode(radial_stds_arr.tobytes()).decode("ascii")
+    return PreviewFilmData(
+        gn=gn,
+        times=tuple(round(float(t), 4) for t in film_times),
+        angs=tuple(round(float(a), 4) for a in film_angles),
+        h_crit_um=round(h_crit_um, 4),
+        vmax_um=round(vmax_um, 3),
+        frames_b64=frames_b64,
+        compute_ms=round(elapsed_ms, 1),
+        substeps=int(substeps),
+        radial_r_mm=tuple(round(float(r), 4) for r in binner.r_centers_mm),
+        radial_counts=tuple(int(c) for c in binner.counts),
+        radial_mean_b64=radial_mean_b64,
+        radial_std_b64=radial_std_b64,
+        radial_y_max_um=round(radial_y_max_um, 3),
+        wet_coverage_pct=tuple(wet_pcts),
+        min_thickness_um=tuple(min_ums),
+        max_thickness_um=tuple(max_ums),
+        mean_thickness_um=tuple(mean_ums),
+        std_thickness_um=tuple(std_ums),
+        edge_exclusion_mm=round(float(edge_exclusion_mm), 3),
+    )
+
+
+def build_preview_film_data_from_trajectory(
+    trajectory: LiquidTrajectory,
+    sim_config: SimConfig,
+    *,
+    film_fps: float = 30.0,
+    max_film_frames: int = 450,
+    compute_ms_override: float | None = None,
+) -> PreviewFilmData:
+    """Convert a cached LiquidTrajectory into a 60-FPS-ready PreviewFilmData without re-solving."""
+    from eos_sim.physics.liquid_cache import _close_memmap
+
+    t_start = time.perf_counter()
+    gn = trajectory.gn
+    grid = trajectory.grid
+    effective_max_frames = min(max_film_frames, 240) if gn >= 96 else max_film_frames
+    effective_fps = min(float(film_fps), 15.0) if gn >= 96 else float(film_fps)
+    total_dur = max(0.0, float(trajectory.total_duration_s))
+
+    if total_dur <= 0.0:
+        target_times = [0.0]
+    else:
+        dt_kf = max(
+            1.0 / max(1.0, effective_fps),
+            total_dur / max(1, effective_max_frames - 1),
+        )
+        target_times = []
+        t_cur = 0.0
+        while t_cur < total_dur - 1e-9:
+            target_times.append(t_cur)
+            t_cur += dt_kf
+        target_times.append(total_dur)
+
+    binner = RadialBinner(
+        grid,
+        interval_mm=max(1e-6, float(sim_config.report_interval_mm)),
+        edge_exclusion_mm=max(0.0, float(sim_config.edge_exclusion_mm)),
+    )
+    h_crit_um = float(sim_config.critical_dewetting_thickness_um)
+    edge_excl_mm = max(0.0, float(sim_config.edge_exclusion_mm))
+    valid_mask = grid.wafer_mask & (
+        grid.r_m <= max(0.0, grid.wafer_radius_m - edge_excl_mm * 1.0e-3)
+    )
+    if not np.any(valid_mask):
+        valid_mask = grid.wafer_mask
+    n_wafer = max(1, grid.n_wafer_cells)
+
+    film_times: list[float] = []
+    film_angles: list[float] = []
+    raw_frames: list[NDArray[np.float32]] = []
+    radial_means_list: list[NDArray[np.float32]] = []
+    radial_stds_list: list[NDArray[np.float32]] = []
+    wet_pcts: list[float] = []
+    min_ums: list[float] = []
+    max_ums: list[float] = []
+    mean_ums: list[float] = []
+    std_ums: list[float] = []
+
+    def _append_frame(t_val: float, ang_val: float, h_um_2d: NDArray[np.float32]) -> None:
+        h_wafer = h_um_2d[grid.wafer_mask]
+        h_valid = h_um_2d[valid_mask]
+        wet_pct = 100.0 * float(np.count_nonzero(h_wafer >= h_crit_um)) / float(n_wafer)
+        min_um = float(np.min(h_wafer)) if h_wafer.size > 0 else 0.0
+        max_um = float(np.max(h_wafer)) if h_wafer.size > 0 else 0.0
+        mean_um = float(np.mean(h_wafer)) if h_wafer.size > 0 else 0.0
+        std_um = float(np.std(h_valid)) if h_valid.size > 0 else 0.0
+        r_mean64, r_std64 = binner.mean_and_std(h_um_2d)
+
+        film_times.append(float(t_val))
+        film_angles.append(float(ang_val))
+        raw_frames.append(h_um_2d[::-1, :].copy())
+        radial_means_list.append(r_mean64.astype(np.float32))
+        radial_stds_list.append(r_std64.astype(np.float32))
+        wet_pcts.append(round(wet_pct, 2))
+        min_ums.append(round(min_um, 3))
+        max_ums.append(round(max_um, 3))
+        mean_ums.append(round(mean_um, 3))
+        std_ums.append(round(std_um, 3))
+
+    fields_mm = trajectory.open_fields_readonly()
+    try:
+        sub_times = np.array([m.t_end_s for m in trajectory.substep_meta], dtype=np.float64)
+        init_h = np.zeros((gn, gn), dtype=np.float32)
+        if trajectory.initial_film_thickness_um > 0.0:
+            init_h[grid.wafer_mask] = np.float32(trajectory.initial_film_thickness_um)
+        init_ang = trajectory.keyframes[0].wafer_angle_rad if trajectory.keyframes else 0.0
+
+        for t_target in target_times:
+            if t_target <= 1e-12 or fields_mm is None or sub_times.size == 0:
+                _append_frame(t_target, init_ang, init_h)
+            else:
+                idx = int(np.searchsorted(sub_times, t_target, side="left"))
+                idx = max(0, min(trajectory.n_steps - 1, idx))
+                meta = trajectory.substep_meta[idx]
+                h_um_2d = (fields_mm[idx, 0] * np.float32(1.0e6)).astype(np.float32)
+                _append_frame(t_target, meta.wafer_angle_rad, h_um_2d)
+    finally:
+        _close_memmap(fields_mm)
+
+    elapsed_ms = (
+        float(compute_ms_override)
+        if compute_ms_override is not None
+        else (trajectory.compute_ms + (time.perf_counter() - t_start) * 1000.0)
+    )
+    return _encode_preview_film_data(
+        gn=gn,
+        grid=grid,
+        binner=binner,
+        h_crit_um=h_crit_um,
+        substeps=trajectory.substeps_taken,
+        elapsed_ms=elapsed_ms,
+        film_times=film_times,
+        film_angles=film_angles,
+        raw_frames=raw_frames,
+        radial_means_list=radial_means_list,
+        radial_stds_list=radial_stds_list,
+        wet_pcts=wet_pcts,
+        min_ums=min_ums,
+        max_ums=max_ums,
+        mean_ums=mean_ums,
+        std_ums=std_ums,
+        edge_exclusion_mm=edge_excl_mm,
+    )
+
+
 def _compute_preview_film_data(
     recipe: Recipe,
     machine: MachineConfig,
@@ -260,10 +464,33 @@ def _compute_preview_film_data(
     max_film_frames: int = 450,
     cancel_event: threading.Event | None = None,
     progress_callback: Callable[[float], None] | None = None,
+    trajectory_cache: LiquidTrajectoryCache | None = None,
 ) -> PreviewFilmData | None:
     """Run authoritative ContinuumFilmSolver at preview resolution and encode uint8 keyframes."""
-    t_start = time.perf_counter()
     gn = max(24, min(preview_grid_resolution, sim_config.grid_resolution))
+    if trajectory_cache is not None:
+        t_start = time.perf_counter()
+        traj = trajectory_cache.get_or_compute(
+            recipe,
+            machine,
+            sim_config,
+            grid_resolution=gn,
+            cancel_event=cancel_event,
+            on_progress=progress_callback,
+        )
+        if traj is None:
+            return None
+        return build_preview_film_data_from_trajectory(
+            traj,
+            sim_config,
+            film_fps=film_fps,
+            max_film_frames=max_film_frames,
+            compute_ms_override=(time.perf_counter() - t_start) * 1000.0
+            if traj.compute_ms == 0.0
+            else None,
+        )
+
+    t_start = time.perf_counter()
     effective_max_frames = min(max_film_frames, 240) if gn >= 96 else max_film_frames
     effective_fps = min(float(film_fps), 15.0) if gn >= 96 else float(film_fps)
     machine_si = machine.to_si()
@@ -294,6 +521,12 @@ def _compute_preview_film_data(
         edge_exclusion_mm=max(0.0, float(sim_config.edge_exclusion_mm)),
     )
     h_crit_um = float(sim_config.critical_dewetting_thickness_um)
+    edge_excl_mm = max(0.0, float(sim_config.edge_exclusion_mm))
+    valid_mask = grid.wafer_mask & (
+        grid.r_m <= max(0.0, grid.wafer_radius_m - edge_excl_mm * 1.0e-3)
+    )
+    if not np.any(valid_mask):
+        valid_mask = grid.wafer_mask
     n_wafer = max(1, grid.n_wafer_cells)
 
     film_angles: list[float] = []
@@ -304,14 +537,17 @@ def _compute_preview_film_data(
     min_ums: list[float] = []
     max_ums: list[float] = []
     mean_ums: list[float] = []
+    std_ums: list[float] = []
 
     def _record_keyframe(t_val: float) -> None:
         h_um = (solver.h * 1.0e6).astype(np.float32)
         h_wafer = h_um[grid.wafer_mask]
+        h_valid = h_um[valid_mask]
         wet_pct = 100.0 * float(np.count_nonzero(h_wafer >= h_crit_um)) / float(n_wafer)
         min_um = float(np.min(h_wafer)) if h_wafer.size > 0 else 0.0
         max_um = float(np.max(h_wafer)) if h_wafer.size > 0 else 0.0
         mean_um = float(np.mean(h_wafer)) if h_wafer.size > 0 else 0.0
+        std_um = float(np.std(h_valid)) if h_valid.size > 0 else 0.0
         r_mean64, r_std64 = binner.mean_and_std(h_um)
         r_mean = r_mean64.astype(np.float32)
         r_std = r_std64.astype(np.float32)
@@ -325,6 +561,7 @@ def _compute_preview_film_data(
         min_ums.append(round(min_um, 3))
         max_ums.append(round(max_um, 3))
         mean_ums.append(round(mean_um, 3))
+        std_ums.append(round(std_um, 3))
 
     _record_keyframe(film_times[0])
     total_segs = max(1, len(film_times) - 1)
@@ -359,53 +596,25 @@ def _compute_preview_film_data(
     if cancel_event is not None and cancel_event.is_set():
         return None
 
-    flipped_mask = grid.wafer_mask[::-1, :]
-    wet_chunks = [arr[flipped_mask & (arr >= h_crit_um)] for arr in raw_frames]
-    non_empty = [chunk for chunk in wet_chunks if chunk.size > 0]
-    if non_empty:
-        all_wet = np.concatenate(non_empty)
-        vmax_um = max(h_crit_um + 1.0, float(np.percentile(all_wet, 98)))
-    else:
-        vmax_um = max(10.0, h_crit_um + 1.0)
-
-    q_buf = np.zeros((len(raw_frames), gn, gn), dtype=np.uint8)
-    inv_span = 254.0 / max(1e-9, vmax_um - h_crit_um)
-    for k, arr in enumerate(raw_frames):
-        wet = flipped_mask & (arr >= h_crit_um)
-        if np.any(wet):
-            scaled = np.clip((arr[wet] - h_crit_um) * inv_span, 0.0, 254.0)
-            q_buf[k][wet] = np.rint(1.0 + scaled).astype(np.uint8)
-
-    radial_means_arr = np.ascontiguousarray(np.stack(radial_means_list, axis=0), dtype="<f4")
-    radial_stds_arr = np.ascontiguousarray(np.stack(radial_stds_list, axis=0), dtype="<f4")
-    upper_arr = radial_means_arr + radial_stds_arr
-    if np.any(~np.isnan(upper_arr)):
-        radial_y_max_um = max(1.0, float(np.nanmax(upper_arr)))
-    else:
-        radial_y_max_um = 10.0
-
-    frames_b64 = base64.b64encode(q_buf.tobytes()).decode("ascii")
-    radial_mean_b64 = base64.b64encode(radial_means_arr.tobytes()).decode("ascii")
-    radial_std_b64 = base64.b64encode(radial_stds_arr.tobytes()).decode("ascii")
     elapsed_ms = (time.perf_counter() - t_start) * 1000.0
-    return PreviewFilmData(
+    return _encode_preview_film_data(
         gn=gn,
-        times=tuple(round(float(t), 4) for t in film_times),
-        angs=tuple(round(float(a), 4) for a in film_angles),
-        h_crit_um=round(h_crit_um, 4),
-        vmax_um=round(vmax_um, 3),
-        frames_b64=frames_b64,
-        compute_ms=round(elapsed_ms, 1),
+        grid=grid,
+        binner=binner,
+        h_crit_um=h_crit_um,
         substeps=solver.substeps_taken,
-        radial_r_mm=tuple(round(float(r), 4) for r in binner.r_centers_mm),
-        radial_counts=tuple(int(c) for c in binner.counts),
-        radial_mean_b64=radial_mean_b64,
-        radial_std_b64=radial_std_b64,
-        radial_y_max_um=round(radial_y_max_um, 3),
-        wet_coverage_pct=tuple(wet_pcts),
-        min_thickness_um=tuple(min_ums),
-        max_thickness_um=tuple(max_ums),
-        mean_thickness_um=tuple(mean_ums),
+        elapsed_ms=elapsed_ms,
+        film_times=film_times,
+        film_angles=film_angles,
+        raw_frames=raw_frames,
+        radial_means_list=radial_means_list,
+        radial_stds_list=radial_stds_list,
+        wet_pcts=wet_pcts,
+        min_ums=min_ums,
+        max_ums=max_ums,
+        mean_ums=mean_ums,
+        std_ums=std_ums,
+        edge_exclusion_mm=edge_excl_mm,
     )
 
 
@@ -419,6 +628,7 @@ def compute_live_preview_film_data(
     max_film_frames: int = 450,
     cancel_event: threading.Event | None = None,
     progress_callback: Callable[[float], None] | None = None,
+    trajectory_cache: LiquidTrajectoryCache | None = None,
 ) -> PreviewFilmData | None:
     """Compute preview film keyframes and return a typed PreviewFilmData (or None if cancelled)."""
     return _compute_preview_film_data(
@@ -430,6 +640,7 @@ def compute_live_preview_film_data(
         max_film_frames=max_film_frames,
         cancel_event=cancel_event,
         progress_callback=progress_callback,
+        trajectory_cache=trajectory_cache,
     )
 
 
@@ -461,8 +672,14 @@ def compute_live_preview_film(
 class LivePreviewFilmManager:
     """Daemon-thread manager for multi-session cancellable background preview computation."""
 
-    def __init__(self, max_cache_entries: int = 16) -> None:
+    def __init__(
+        self,
+        max_cache_entries: int = 16,
+        *,
+        trajectory_cache: LiquidTrajectoryCache | None = None,
+    ) -> None:
         self._max_cache = max(1, max_cache_entries)
+        self._trajectory_cache = trajectory_cache
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._cache: OrderedDict[str, PreviewFilmData] = OrderedDict()
@@ -580,6 +797,7 @@ class LivePreviewFilmManager:
                     preview_grid_resolution=job.preview_grid_resolution,
                     cancel_event=cancel_ev,
                     progress_callback=on_prog,
+                    trajectory_cache=self._trajectory_cache,
                 )
             except Exception as exc:
                 err_msg = str(exc)

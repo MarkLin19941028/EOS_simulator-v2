@@ -205,8 +205,16 @@ input[type="range"] {
   justify-content: flex-start;
   gap: 12px;
 }
-#lblRadialCurrentTime {
+#lblRadialCurrentTime, #lblCumulativeCurrentTime {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.cum-panel-wrap {
+  margin-top: 2px;
+}
+.cum-canvas {
+  display: block;
+  width: 100%;
+  height: 290px;
 }
 canvas {
   display: block;
@@ -266,12 +274,25 @@ _PREVIEW_HTML = """
           <canvas id="radial1dCanvas"></canvas>
         </div>
         <div class="card-footer card-footer-inline">
-          <button id="btnExportRadialCsv" class="btn" type="button">Export Radial CSV (.csv)</button>
+          <button id="btnExportRadialCsv" class="btn" type="button">Export CSV (.csv)</button>
           <label class="footer-check" title="Unchecked: export full-process average radial distribution. Checked: export radial distribution at the current timestamp.">
             <input id="chkRadialCurrentTime" type="checkbox" />
             <span id="lblRadialCurrentTime">t = 0.00s</span>
           </label>
         </div>
+      </div>
+    </div>
+    <div class="film-analysis-col cum-panel-wrap">
+      <div class="panel">
+        <div class="panel-title">Cumulative Liquid Evolution</div>
+        <canvas id="cumulative1dCanvas" class="cum-canvas"></canvas>
+      </div>
+      <div class="card-footer card-footer-inline">
+        <button id="btnExportCumulativeCsv" class="btn" type="button">Export CSV (.csv)</button>
+        <label class="footer-check" title="Unchecked: export full-process evolution curve. Checked: export curve truncated up to the current timestamp.">
+          <input id="chkCumulativeCurrentTime" type="checkbox" />
+          <span id="lblCumulativeCurrentTime">t = 0.00s</span>
+        </label>
       </div>
     </div>
   </div>
@@ -327,6 +348,12 @@ function initLivePreview(rootEl, DATA, opts) {
   if (chkRadialCurrentTime) {
     chkRadialCurrentTime.checked = Boolean(opts.initialRadialCurrentTime);
   }
+  const btnExportCumulativeCsv = rootEl.querySelector("#btnExportCumulativeCsv");
+  const chkCumulativeCurrentTime = rootEl.querySelector("#chkCumulativeCurrentTime");
+  const lblCumulativeCurrentTime = rootEl.querySelector("#lblCumulativeCurrentTime");
+  if (chkCumulativeCurrentTime) {
+    chkCumulativeCurrentTime.checked = Boolean(opts.initialCumulativeCurrentTime);
+  }
   const speedLbl = rootEl.querySelector("#speedLbl");
   const scrubber = rootEl.querySelector("#scrubber");
   const timeReadout = rootEl.querySelector("#timeReadout");
@@ -334,11 +361,13 @@ function initLivePreview(rootEl, DATA, opts) {
   const patternCanvas = rootEl.querySelector("#patternCanvas");
   const film2dCanvas = rootEl.querySelector("#film2dCanvas");
   const radial1dCanvas = rootEl.querySelector("#radial1dCanvas");
+  const cumulative1dCanvas = rootEl.querySelector("#cumulative1dCanvas");
   const canvasesWrap = rootEl.querySelector(".canvases");
   const ctxC = chamberCanvas.getContext("2d");
   const ctxP = patternCanvas.getContext("2d");
   const ctxF = film2dCanvas ? film2dCanvas.getContext("2d") : null;
   const ctxR = radial1dCanvas ? radial1dCanvas.getContext("2d") : null;
+  const ctxCum = cumulative1dCanvas ? cumulative1dCanvas.getContext("2d") : null;
 
   scrubber.max = String(Math.max(0, N - 1));
   scrubber.value = "0";
@@ -359,6 +388,8 @@ function initLivePreview(rootEl, DATA, opts) {
   const filmMinArr = (FILM && Array.isArray(FILM.min_thickness_um)) ? FILM.min_thickness_um : [];
   const filmMaxArr = (FILM && Array.isArray(FILM.max_thickness_um)) ? FILM.max_thickness_um : [];
   const filmMeanArr = (FILM && Array.isArray(FILM.mean_thickness_um)) ? FILM.mean_thickness_um : [];
+  const filmStdArr = (FILM && Array.isArray(FILM.std_thickness_um)) ? FILM.std_thickness_um : [];
+  const filmEdgeExclMm = (FILM && FILM.edge_exclusion_mm !== undefined && FILM.edge_exclusion_mm !== null) ? Number(FILM.edge_exclusion_mm) : 0.0;
   const radialRMm = (FILM && Array.isArray(FILM.radial_r_mm)) ? FILM.radial_r_mm : [];
   const radialBins = radialRMm.length;
   const radialYMaxUm = FILM ? Math.max(1.0, Number(FILM.radial_y_max_um || 10.0)) : 10.0;
@@ -387,6 +418,12 @@ function initLivePreview(rootEl, DATA, opts) {
   }
   if (chkRadialCurrentTime) {
     chkRadialCurrentTime.disabled = !(FILM && radialBins > 0 && radialMeanArr);
+  }
+  if (btnExportCumulativeCsv) {
+    btnExportCumulativeCsv.disabled = !(FILM && filmTimes.length > 0 && filmMeanArr.length > 0);
+  }
+  if (chkCumulativeCurrentTime) {
+    chkCumulativeCurrentTime.disabled = !(FILM && filmTimes.length > 0 && filmMeanArr.length > 0);
   }
   const filmCanvas = document.createElement("canvas");
   filmCanvas.width = filmGn;
@@ -940,6 +977,7 @@ function initLivePreview(rootEl, DATA, opts) {
 
   let film2dHover = null;
   let radial1dHover = null;
+  let cum1dHover = null;
 
   function niceAxisMax(val) {
     if (!Number.isFinite(val) || val <= 0) return 1.0;
@@ -1377,6 +1415,31 @@ function initLivePreview(rootEl, DATA, opts) {
       ctxR.restore();
     }
 
+    // Edge Exclusion vertical dashed reference line
+    if (Number.isFinite(filmEdgeExclMm) && filmEdgeExclMm > 0 && filmEdgeExclMm < xMax) {
+      const rValidMax = xMax - filmEdgeExclMm;
+      const xEePx = toPxX(rValidMax);
+      ctxR.save();
+      ctxR.strokeStyle = "rgba(255, 203, 107, 0.8)";
+      ctxR.lineWidth = 1.4 * dpr;
+      ctxR.setLineDash([5 * dpr, 4 * dpr]);
+      ctxR.beginPath();
+      ctxR.moveTo(xEePx, padT);
+      ctxR.lineTo(xEePx, padT + plotH);
+      ctxR.stroke();
+      ctxR.setLineDash([]);
+      const eeLbl = `EE (${rValidMax.toFixed(0)}mm)`;
+      ctxR.font = `${Math.round(10 * dpr)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      const eeW = ctxR.measureText(eeLbl).width + 6 * dpr;
+      const eeX = Math.max(padL + 4 * dpr, xEePx - eeW - 4 * dpr);
+      ctxR.fillStyle = "rgba(5, 6, 8, 0.82)";
+      ctxR.fillRect(eeX, padT + 4 * dpr, eeW, 14 * dpr);
+      ctxR.fillStyle = "#ffcb6b";
+      ctxR.textAlign = "left";
+      ctxR.fillText(eeLbl, eeX + 3 * dpr, padT + 14.5 * dpr);
+      ctxR.restore();
+    }
+
     // Top-left legend & live timestamp
     ctxR.font = `${Math.round(11 * dpr)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
     const tFilm = (filmIdx < filmTimes.length) ? Number(filmTimes[filmIdx]) : s.t;
@@ -1460,6 +1523,210 @@ function initLivePreview(rootEl, DATA, opts) {
     }
   }
 
+  function drawCumulative1D(idx, tOverride) {
+    if (!cumulative1dCanvas || !ctxCum) return;
+    const { w, h, dpr } = syncCanvasSize(cumulative1dCanvas);
+    ctxCum.clearRect(0, 0, w, h);
+    ctxCum.fillStyle = "#050608";
+    ctxCum.fillRect(0, 0, w, h);
+
+    const s = sampleAtTime(tOverride !== undefined ? tOverride : Number(times[idx] || 0));
+    const hasCum = (FILM && filmTimes.length > 0 && filmMeanArr.length > 0);
+    if (lblCumulativeCurrentTime) {
+      lblCumulativeCurrentTime.textContent = `t = ${s.t.toFixed(2)}s`;
+    }
+    if (!hasCum) {
+      ctxCum.font = `${Math.round(13 * dpr)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      ctxCum.fillStyle = "#9aa6b4";
+      ctxCum.textAlign = "center";
+      ctxCum.fillText('Film not computed — click "Refresh Preview" or "Run Liquid Simulation"', w * 0.5, h * 0.5);
+      ctxCum.textAlign = "left";
+      return;
+    }
+
+    const padL = 58 * dpr;
+    const padR = 58 * dpr;
+    const padT = 32 * dpr;
+    const padB = 42 * dpr;
+    const plotW = Math.max(60 * dpr, w - padL - padR);
+    const plotH = Math.max(40 * dpr, h - padT - padB);
+
+    const tMax = Math.max(0.1, totalDur, Number(filmTimes[filmTimes.length - 1] || 0));
+    let meanMax = 1.0;
+    const hasCumStd = (filmStdArr.length === filmTimes.length);
+    for (let i = 0; i < filmMeanArr.length; i++) {
+      const m = Number(filmMeanArr[i]);
+      const sd = hasCumStd ? Number(filmStdArr[i] || 0) : 0;
+      if (m + sd > meanMax) meanMax = m + sd;
+    }
+    const yMax = niceAxisMax(meanMax * 1.12);
+    const toPxX = function(tv) { return padL + (Math.max(0, Math.min(tMax, tv)) / tMax) * plotW; };
+    const toPxY = function(yv) { return padT + plotH - (Math.max(0, Math.min(yMax, yv)) / yMax) * plotH; };
+    const toPxY2 = function(pct) { return padT + plotH - (Math.max(0, Math.min(100, pct)) / 100.0) * plotH; };
+
+    ctxCum.strokeStyle = "rgba(120, 135, 155, 0.18)";
+    ctxCum.lineWidth = 1 * dpr;
+    ctxCum.fillStyle = "#9aa6b4";
+    ctxCum.font = `${Math.round(10 * dpr)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+
+    const yTicks = 4;
+    for (let yi = 0; yi <= yTicks; yi++) {
+      const yv = (yMax * yi) / yTicks;
+      const py = toPxY(yv);
+      ctxCum.beginPath();
+      ctxCum.moveTo(padL, py);
+      ctxCum.lineTo(padL + plotW, py);
+      ctxCum.stroke();
+      ctxCum.textAlign = "right";
+      ctxCum.fillStyle = "#4ce8ff";
+      ctxCum.fillText(formatTickVal(yv), padL - 6 * dpr, py + 3 * dpr);
+      ctxCum.textAlign = "left";
+      ctxCum.fillStyle = "#34d399";
+      ctxCum.fillText(`${Math.round((100 * yi) / yTicks)}%`, padL + plotW + 6 * dpr, py + 3 * dpr);
+    }
+
+    const xTicks = 5;
+    ctxCum.textAlign = "center";
+    ctxCum.fillStyle = "#9aa6b4";
+    for (let xi = 0; xi <= xTicks; xi++) {
+      const tv = (tMax * xi) / xTicks;
+      const px = toPxX(tv);
+      ctxCum.beginPath();
+      ctxCum.moveTo(px, padT);
+      ctxCum.lineTo(px, padT + plotH);
+      ctxCum.stroke();
+      ctxCum.fillText(`${tv.toFixed(1)}s`, px, padT + plotH + 15 * dpr);
+    }
+
+    ctxCum.strokeStyle = "#3a4250";
+    ctxCum.lineWidth = 1.2 * dpr;
+    ctxCum.strokeRect(padL, padT, plotW, plotH);
+
+    ctxCum.fillStyle = "#c5ced8";
+    ctxCum.font = `${Math.round(11 * dpr)}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+    ctxCum.fillText("Time (s)", padL + plotW * 0.5, h - 8 * dpr);
+    ctxCum.save();
+    ctxCum.translate(15 * dpr, padT + plotH * 0.5);
+    ctxCum.rotate(-Math.PI * 0.5);
+    ctxCum.fillStyle = "#4ce8ff";
+    ctxCum.fillText("Mean Thickness (um)", 0, 0);
+    ctxCum.restore();
+    ctxCum.save();
+    ctxCum.translate(w - 13 * dpr, padT + plotH * 0.5);
+    ctxCum.rotate(Math.PI * 0.5);
+    ctxCum.fillStyle = "#34d399";
+    ctxCum.fillText("Wet Coverage (%)", 0, 0);
+    ctxCum.restore();
+    ctxCum.textAlign = "left";
+
+    // Wet Coverage (%) curve
+    if (filmWetArr.length === filmTimes.length) {
+      ctxCum.beginPath();
+      for (let i = 0; i < filmTimes.length; i++) {
+        const px = toPxX(Number(filmTimes[i]));
+        const py = toPxY2(Number(filmWetArr[i]));
+        if (i === 0) ctxCum.moveTo(px, py);
+        else ctxCum.lineTo(px, py);
+      }
+      ctxCum.strokeStyle = "rgba(52, 211, 153, 0.85)";
+      ctxCum.lineWidth = 1.8 * dpr;
+      ctxCum.stroke();
+    }
+
+    // +-1 Std Dev shaded band for Mean Thickness
+    if (hasCumStd && filmTimes.length > 0) {
+      ctxCum.beginPath();
+      for (let i = 0; i < filmTimes.length; i++) {
+        const px = toPxX(Number(filmTimes[i]));
+        const py = toPxY(Number(filmMeanArr[i]) + Number(filmStdArr[i] || 0));
+        if (i === 0) ctxCum.moveTo(px, py);
+        else ctxCum.lineTo(px, py);
+      }
+      for (let i = filmTimes.length - 1; i >= 0; i--) {
+        const px = toPxX(Number(filmTimes[i]));
+        const py = toPxY(Math.max(0.0, Number(filmMeanArr[i]) - Number(filmStdArr[i] || 0)));
+        ctxCum.lineTo(px, py);
+      }
+      ctxCum.closePath();
+      ctxCum.fillStyle = "rgba(56, 189, 248, 0.18)";
+      ctxCum.fill();
+    }
+
+    // Mean Thickness (um) curve
+    ctxCum.beginPath();
+    for (let i = 0; i < filmTimes.length; i++) {
+      const px = toPxX(Number(filmTimes[i]));
+      const py = toPxY(Number(filmMeanArr[i]));
+      if (i === 0) ctxCum.moveTo(px, py);
+      else ctxCum.lineTo(px, py);
+    }
+    ctxCum.strokeStyle = "#4ce8ff";
+    ctxCum.lineWidth = 2.2 * dpr;
+    ctxCum.stroke();
+
+    // Synced vertical playhead line at s.t
+    const fIdx = Math.max(0, filmTimeIndex(s.t));
+    const curX = toPxX(s.t);
+    ctxCum.save();
+    ctxCum.strokeStyle = "rgba(76, 232, 255, 0.7)";
+    ctxCum.lineWidth = 1.4 * dpr;
+    ctxCum.setLineDash([4 * dpr, 3 * dpr]);
+    ctxCum.beginPath();
+    ctxCum.moveTo(curX, padT);
+    ctxCum.lineTo(curX, padT + plotH);
+    ctxCum.stroke();
+    ctxCum.restore();
+
+    const curMean = Number(filmMeanArr[fIdx] || 0);
+    const curWet = (fIdx < filmWetArr.length) ? Number(filmWetArr[fIdx]) : 0;
+    ctxCum.beginPath();
+    ctxCum.arc(curX, toPxY(curMean), 4.2 * dpr, 0, 2 * Math.PI);
+    ctxCum.fillStyle = "#4ce8ff";
+    ctxCum.fill();
+    if (filmWetArr.length === filmTimes.length) {
+      ctxCum.beginPath();
+      ctxCum.arc(curX, toPxY2(curWet), 4.0 * dpr, 0, 2 * Math.PI);
+      ctxCum.fillStyle = "#34d399";
+      ctxCum.fill();
+    }
+
+    ctxCum.font = `${Math.round(11 * dpr)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctxCum.fillStyle = "#eef4fa";
+    ctxCum.fillText(
+      `t = ${s.t.toFixed(2)}s | Mean: ${curMean.toFixed(2)} um | Wet: ${curWet.toFixed(1)}%`,
+      padL + 8 * dpr,
+      padT + 16 * dpr
+    );
+
+    if (
+      cum1dHover !== null &&
+      cum1dHover.x >= padL &&
+      cum1dHover.x <= padL + plotW &&
+      cum1dHover.y >= padT &&
+      cum1dHover.y <= padT + plotH
+    ) {
+      const tHover = ((cum1dHover.x - padL) / plotW) * tMax;
+      const hi = Math.max(0, filmTimeIndex(tHover));
+      const tx = toPxX(Number(filmTimes[hi]));
+      const ty = toPxY(Number(filmMeanArr[hi]));
+      ctxCum.strokeStyle = "rgba(255, 255, 255, 0.35)";
+      ctxCum.lineWidth = 1 * dpr;
+      ctxCum.beginPath();
+      ctxCum.moveTo(tx, padT);
+      ctxCum.lineTo(tx, padT + plotH);
+      ctxCum.stroke();
+      const wetH = (hi < filmWetArr.length) ? Number(filmWetArr[hi]) : 0;
+      const tipLines = [
+        `t: ${Number(filmTimes[hi]).toFixed(2)} s`,
+        hasCumStd
+          ? `Mean: ${Number(filmMeanArr[hi]).toFixed(2)} ±${Number(filmStdArr[hi] || 0).toFixed(2)} um`
+          : `Mean: ${Number(filmMeanArr[hi]).toFixed(2)} um`,
+        `Wet: ${wetH.toFixed(1)}%`
+      ];
+      drawTooltipBox(ctxCum, w, h, tx, ty, tipLines, dpr);
+    }
+  }
+
   function updateUI(idx, tOverride) {
     curIdx = Math.max(0, Math.min(N - 1, idx));
     scrubber.value = String(curIdx);
@@ -1468,10 +1735,14 @@ function initLivePreview(rootEl, DATA, opts) {
     if (lblRadialCurrentTime) {
       lblRadialCurrentTime.textContent = `t = ${tVal.toFixed(2)}s`;
     }
+    if (lblCumulativeCurrentTime) {
+      lblCumulativeCurrentTime.textContent = `t = ${tVal.toFixed(2)}s`;
+    }
     drawChamberFrame(curIdx, tVal);
     drawPatternFrame(curIdx, tVal);
     const filmIdx = drawFilm2D(curIdx, tVal);
     drawRadial1D(curIdx, tVal, filmIdx);
+    drawCumulative1D(curIdx, tVal);
   }
 
   function tick(ts) {
@@ -1557,6 +1828,10 @@ function initLivePreview(rootEl, DATA, opts) {
     return Boolean(chkRadialCurrentTime && chkRadialCurrentTime.checked);
   }
 
+  function isCumulativeCurrentChecked() {
+    return Boolean(chkCumulativeCurrentTime && chkCumulativeCurrentTime.checked);
+  }
+
   function onGenVideoClick() {
     if (typeof opts.onAction === "function") {
       opts.onAction({
@@ -1610,6 +1885,7 @@ function initLivePreview(rootEl, DATA, opts) {
         time_s: tFilm,
         radial_mode: radialChecked ? "current" : "process_avg",
         radial_current_time: radialChecked,
+        cumulative_current_time: isCumulativeCurrentChecked(),
         show_film: showFilm,
         speed: SPEEDS[speedIdx]
       });
@@ -1617,6 +1893,27 @@ function initLivePreview(rootEl, DATA, opts) {
   }
   if (btnExportRadialCsv) {
     btnExportRadialCsv.addEventListener("click", onExportRadialCsvClick);
+  }
+
+  function onExportCumulativeCsvClick() {
+    if (typeof opts.onAction === "function" && FILM && filmTimes.length > 0) {
+      const fIdx = Math.max(0, filmTimeIndex(curTime));
+      const tFilm = (fIdx < filmTimes.length) ? Number(filmTimes[fIdx]) : curTime;
+      const cumChecked = isCumulativeCurrentChecked();
+      opts.onAction({
+        type: "export_cumulative_csv",
+        film_frame_idx: fIdx,
+        time_s: tFilm,
+        cumulative_mode: cumChecked ? "current" : "full",
+        cumulative_current_time: cumChecked,
+        radial_current_time: isRadialCurrentChecked(),
+        show_film: showFilm,
+        speed: SPEEDS[speedIdx]
+      });
+    }
+  }
+  if (btnExportCumulativeCsv) {
+    btnExportCumulativeCsv.addEventListener("click", onExportCumulativeCsvClick);
   }
 
   function canvasPointerPos(canvas, ev) {
@@ -1645,6 +1942,15 @@ function initLivePreview(rootEl, DATA, opts) {
     radial1dHover = null;
     if (!playing) updateUI(curIdx, curTime);
   }
+  function onCum1dMove(ev) {
+    if (!cumulative1dCanvas) return;
+    cum1dHover = canvasPointerPos(cumulative1dCanvas, ev);
+    if (!playing) updateUI(curIdx, curTime);
+  }
+  function onCum1dLeave() {
+    cum1dHover = null;
+    if (!playing) updateUI(curIdx, curTime);
+  }
   if (film2dCanvas) {
     film2dCanvas.addEventListener("mousemove", onFilm2dMove);
     film2dCanvas.addEventListener("mouseleave", onFilm2dLeave);
@@ -1652,6 +1958,10 @@ function initLivePreview(rootEl, DATA, opts) {
   if (radial1dCanvas) {
     radial1dCanvas.addEventListener("mousemove", onRadial1dMove);
     radial1dCanvas.addEventListener("mouseleave", onRadial1dLeave);
+  }
+  if (cumulative1dCanvas) {
+    cumulative1dCanvas.addEventListener("mousemove", onCum1dMove);
+    cumulative1dCanvas.addEventListener("mouseleave", onCum1dLeave);
   }
 
   function onScrubberInput() {
@@ -1711,6 +2021,9 @@ function initLivePreview(rootEl, DATA, opts) {
     if (btnExportRadialCsv) {
       btnExportRadialCsv.removeEventListener("click", onExportRadialCsvClick);
     }
+    if (btnExportCumulativeCsv) {
+      btnExportCumulativeCsv.removeEventListener("click", onExportCumulativeCsvClick);
+    }
     if (film2dCanvas) {
       film2dCanvas.removeEventListener("mousemove", onFilm2dMove);
       film2dCanvas.removeEventListener("mouseleave", onFilm2dLeave);
@@ -1718,6 +2031,10 @@ function initLivePreview(rootEl, DATA, opts) {
     if (radial1dCanvas) {
       radial1dCanvas.removeEventListener("mousemove", onRadial1dMove);
       radial1dCanvas.removeEventListener("mouseleave", onRadial1dLeave);
+    }
+    if (cumulative1dCanvas) {
+      cumulative1dCanvas.removeEventListener("mousemove", onCum1dMove);
+      cumulative1dCanvas.removeEventListener("mouseleave", onCum1dLeave);
     }
     scrubber.removeEventListener("input", onScrubberInput);
   };
@@ -1768,6 +2085,7 @@ export default function(component) {
     initialShowFilm: data.initial_show_film,
     initialSpeed: data.initial_speed,
     initialRadialCurrentTime: data.initial_radial_current_time,
+    initialCumulativeCurrentTime: data.initial_cumulative_current_time,
     canvasHeightPx: data.canvas_height_px,
     onAction: emitAction
   });
@@ -1805,6 +2123,7 @@ def render_live_preview_component(
     initial_show_film: bool = True,
     initial_speed: float = 1.0,
     initial_radial_current_time: bool = False,
+    initial_cumulative_current_time: bool = False,
     canvas_height_px: int = 410,
     pending_download: dict[str, str] | None = None,
     key: str = "live_preview_widget",
@@ -1818,6 +2137,7 @@ def render_live_preview_component(
             "initial_show_film": initial_show_film,
             "initial_speed": float(initial_speed),
             "initial_radial_current_time": initial_radial_current_time,
+            "initial_cumulative_current_time": initial_cumulative_current_time,
             "canvas_height_px": max(240, canvas_height_px),
             "pending_download": pending_download,
         },
