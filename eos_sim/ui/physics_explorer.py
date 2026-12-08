@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, Sequence
 import uuid
 
 import numpy as np
@@ -843,6 +843,7 @@ def render_physics_explorer(
     speed_key = f"{mod}_canvas_speed"
     rad_chk_key = f"{mod}_canvas_radial_current"
     cum_chk_key = f"{mod}_canvas_cum_current"
+    share_chk_key = f"{mod}_canvas_share_current"
     dl_key = f"{mod}_canvas_pending_download"
     nonce_key = f"{mod}_canvas_last_nonce"
 
@@ -862,6 +863,7 @@ def render_physics_explorer(
         initial_speed=float(st.session_state.get(speed_key, 1.0)),
         initial_radial_current_time=bool(st.session_state.get(rad_chk_key, False)),
         initial_cumulative_current_time=bool(st.session_state.get(cum_chk_key, False)),
+        initial_charge_share_current_time=bool(st.session_state.get(share_chk_key, False)),
         pending_download=pending_dl,
         key=f"{mod}_explorer_canvas_widget",
     )
@@ -873,6 +875,8 @@ def render_physics_explorer(
             st.session_state[rad_chk_key] = bool(action["radial_current_time"])
         if "cumulative_current_time" in action:
             st.session_state[cum_chk_key] = bool(action["cumulative_current_time"])
+        if "charge_share_current_time" in action:
+            st.session_state[share_chk_key] = bool(action["charge_share_current_time"])
 
         out_dir: Path = st.session_state.export_dir
         safe_name = sanitize_output_name(bundle.recipe_name)

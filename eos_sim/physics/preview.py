@@ -315,7 +315,7 @@ def _encode_preview_film_data(
         vmax_um=round(vmax_um, 3),
         frames_b64=frames_b64,
         compute_ms=round(elapsed_ms, 1),
-        substeps=int(substeps),
+        substeps=substeps,
         radial_r_mm=tuple(round(float(r), 4) for r in binner.r_centers_mm),
         radial_counts=tuple(int(c) for c in binner.counts),
         radial_mean_b64=radial_mean_b64,
@@ -365,7 +365,7 @@ def build_preview_film_data_from_trajectory(
     binner = RadialBinner(
         grid,
         interval_mm=max(1e-6, float(sim_config.report_interval_mm)),
-        edge_exclusion_mm=max(0.0, float(sim_config.edge_exclusion_mm)),
+        edge_exclusion_mm=0.0,
     )
     h_crit_um = float(sim_config.critical_dewetting_thickness_um)
     edge_excl_mm = max(0.0, float(sim_config.edge_exclusion_mm))
@@ -393,7 +393,7 @@ def build_preview_film_data_from_trajectory(
         wet_pct = 100.0 * float(np.count_nonzero(h_wafer >= h_crit_um)) / float(n_wafer)
         min_um = float(np.min(h_wafer)) if h_wafer.size > 0 else 0.0
         max_um = float(np.max(h_wafer)) if h_wafer.size > 0 else 0.0
-        mean_um = float(np.mean(h_wafer)) if h_wafer.size > 0 else 0.0
+        mean_um = float(np.mean(h_valid)) if h_valid.size > 0 else 0.0
         std_um = float(np.std(h_valid)) if h_valid.size > 0 else 0.0
         r_mean64, r_std64 = binner.mean_and_std(h_um_2d)
 
@@ -518,7 +518,7 @@ def _compute_preview_film_data(
     binner = RadialBinner(
         grid,
         interval_mm=max(1e-6, float(sim_config.report_interval_mm)),
-        edge_exclusion_mm=max(0.0, float(sim_config.edge_exclusion_mm)),
+        edge_exclusion_mm=0.0,
     )
     h_crit_um = float(sim_config.critical_dewetting_thickness_um)
     edge_excl_mm = max(0.0, float(sim_config.edge_exclusion_mm))
@@ -546,7 +546,7 @@ def _compute_preview_film_data(
         wet_pct = 100.0 * float(np.count_nonzero(h_wafer >= h_crit_um)) / float(n_wafer)
         min_um = float(np.min(h_wafer)) if h_wafer.size > 0 else 0.0
         max_um = float(np.max(h_wafer)) if h_wafer.size > 0 else 0.0
-        mean_um = float(np.mean(h_wafer)) if h_wafer.size > 0 else 0.0
+        mean_um = float(np.mean(h_valid)) if h_valid.size > 0 else 0.0
         std_um = float(np.std(h_valid)) if h_valid.size > 0 else 0.0
         r_mean64, r_std64 = binner.mean_and_std(h_um)
         r_mean = r_mean64.astype(np.float32)

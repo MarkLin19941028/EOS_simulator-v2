@@ -6,7 +6,7 @@ import atexit
 import base64
 from collections import OrderedDict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 import hashlib
 import json
@@ -134,8 +134,8 @@ class ExplorerPlaybackBundle:
     def radial_frame(self, frame_idx: int) -> tuple[float, list[float], list[float], list[float]]:
         """Return (time_s, r_centers_mm, mean_vals, std_vals) at frame_idx."""
         n_frames = max(1, len(self.times))
-        f_idx = max(0, min(n_frames - 1, int(frame_idx)))
-        t_val = float(self.times[f_idx]) if self.times else 0.0
+        f_idx = max(0, min(n_frames - 1, frame_idx))
+        t_val = self.times[f_idx] if self.times else 0.0
         decoded = self.decode_radial_arrays()
         if decoded is None:
             return t_val, [], [], []
@@ -270,7 +270,7 @@ def _encode_radial_series(
     binner = RadialBinner(
         grid,
         interval_mm=max(1e-6, float(sim_config.report_interval_mm)),
-        edge_exclusion_mm=max(0.0, float(sim_config.edge_exclusion_mm)),
+        edge_exclusion_mm=0.0,
     )
     means_list: list[NDArray[np.float32]] = []
     stds_list: list[NDArray[np.float32]] = []
@@ -302,26 +302,131 @@ def _encode_radial_series(
     )
 
 
-def build_explorer_playback_bundle(
-    module_name: ExplorerModuleName,
+def _u_3sigma(three_sigma_pct: float) -> float:
+    return 0.0 if np.isnan(three_sigma_pct) else (100.0 - three_sigma_pct)
+
+
+def _sample_keyframes(keyframes: tuple[Any, ...]) -> list[Any]:
+    if not keyframes:
+        return []
+    return [keyframes[i] for i in _subsample_indices(len(keyframes), _MAX_EXPLORER_FRAMES)]
+
+
+def _build_etching_bundle(
+    mod_out: EtchingResult,
     result: SimulationResult,
     sim_config: SimConfig,
     *,
     mode: ExecutionMode,
-    compute_ms: float = 0.0,
+    compute_ms: float,
 ) -> ExplorerPlaybackBundle:
-    """Convert a SimulationResult with module output into a 60-FPS ExplorerPlaybackBundle."""
-    mod_out = result.module_outputs.get(module_name)
-    if mod_out is None:
-        raise ValueError(f"SimulationResult missing module output for {module_name!r}")
-
     grid = result.grid
     gn = grid.resolution
-    wafer_r_mm = float(grid.wafer_radius_m * 1000.0)
-    edge_excl_mm = float(sim_config.edge_exclusion_mm)
+    wafer_r_mm = grid.wafer_radius_m * 1000.0
+    edge_excl_mm = sim_config.edge_exclusion_mm
     flipped_mask = grid.wafer_mask[::-1, :]
 
-    keyframes = getattr(mod_out, "keyframes", ())
+    times: list[float] = []
+    rpm: list[float] = []
+    nozzle_x: list[float | None] = []
+    nozzle_y: list[float | None] = []
+    raw_unflipped: list[NDArray[np.float64]] = []
+    raw_flipped: list[NDArray[np.float64]] = []
+    frame_mean: list[float] = []
+    frame_std: list[float] = []
+    frame_min: list[float] = []
+    frame_max: list[float] = []
+    frame_extra: list[float] = []
+
+    kfs = _sample_keyframes(mod_out.keyframes)
+    for kf in kfs:
+        arr = np.asarray(kf.etch_amount, dtype=np.float64)
+        stats = compute_uniformity_stats(arr, grid, edge_exclusion_mm=edge_excl_mm)
+        times.append(round(kf.time_s, 4))
+        rpm.append(round(kf.rpm, 1))
+        nozzle_x.append(kf.nozzle_pos_wafer_mm[0] if kf.nozzle_pos_wafer_mm else None)
+        nozzle_y.append(kf.nozzle_pos_wafer_mm[1] if kf.nozzle_pos_wafer_mm else None)
+        raw_unflipped.append(arr)
+        raw_flipped.append(arr[::-1, :].copy())
+        frame_mean.append(stats.mean)
+        frame_std.append(stats.std)
+        frame_min.append(stats.min_val)
+        frame_max.append(stats.max_val)
+        frame_extra.append(_u_3sigma(stats.three_sigma_pct))
+    if not kfs:
+        arr = np.asarray(mod_out.final_etch_amount, dtype=np.float64)
+        stats = compute_uniformity_stats(arr, grid, edge_exclusion_mm=edge_excl_mm)
+        times.append(round(result.total_duration_s, 4))
+        rpm.append(0.0)
+        nozzle_x.append(None)
+        nozzle_y.append(None)
+        raw_unflipped.append(arr)
+        raw_flipped.append(arr[::-1, :].copy())
+        frame_mean.append(stats.mean)
+        frame_std.append(stats.std)
+        frame_min.append(stats.min_val)
+        frame_max.append(stats.max_val)
+        frame_extra.append(_u_3sigma(stats.three_sigma_pct))
+
+    frames_b64, vmax = _quantize_frames(raw_flipped, flipped_mask, signed=False)
+    r_mm, r_counts, r_mean_b64, r_std_b64, ry_min, ry_max = _encode_radial_series(
+        raw_unflipped, grid, sim_config, signed=False
+    )
+    return ExplorerPlaybackBundle(
+        module_name="etching",
+        mode=mode,
+        recipe_name=result.recipe_name,
+        gn=gn,
+        wafer_radius_mm=wafer_r_mm,
+        edge_exclusion_mm=edge_excl_mm,
+        total_duration_s=result.total_duration_s,
+        unit="a.u.",
+        colormap="plasma",
+        signed_scale=False,
+        vmax=vmax,
+        times=tuple(times),
+        rpm=tuple(rpm),
+        nozzle_x_mm=tuple(nozzle_x),
+        nozzle_y_mm=tuple(nozzle_y),
+        frames_u8_b64=frames_b64,
+        frame_mean=tuple(frame_mean),
+        frame_min=tuple(frame_min),
+        frame_max=tuple(frame_max),
+        frame_metric_extra=tuple(frame_extra),
+        radial_r_mm=r_mm,
+        radial_counts=r_counts,
+        radial_mean_b64=r_mean_b64,
+        radial_std_b64=r_std_b64,
+        radial_y_min=ry_min,
+        radial_y_max=ry_max,
+        cumulative_times=tuple(times),
+        cumulative_primary=tuple(frame_mean),
+        cumulative_secondary=tuple(frame_extra),
+        cumulative_primary_label="Mean Etching Amount",
+        cumulative_secondary_label="Uniformity (U%)",
+        cumulative_unit="a.u.",
+        cumulative_primary_std=tuple(frame_std),
+        cumulative_secondary_axis="right",
+        cumulative_secondary_unit="%",
+        pre_defects=None,
+        compute_ms=round(compute_ms, 1),
+    )
+
+
+def _build_pre_bundle(
+    mod_out: PREResult,
+    result: SimulationResult,
+    sim_config: SimConfig,
+    *,
+    mode: ExecutionMode,
+    compute_ms: float,
+) -> ExplorerPlaybackBundle:
+    grid = result.grid
+    gn = grid.resolution
+    wafer_r_mm = grid.wafer_radius_m * 1000.0
+    edge_excl_mm = sim_config.edge_exclusion_mm
+    flipped_mask = grid.wafer_mask[::-1, :]
+
     times: list[float] = []
     rpm: list[float] = []
     nozzle_x: list[float | None] = []
@@ -335,294 +440,255 @@ def build_explorer_playback_bundle(
     frame_extra: list[float] = []
     pre_defects_payload: dict[str, Any] | None = None
 
-    def _u_3sigma(three_sigma_pct: float) -> float:
-        return 0.0 if np.isnan(three_sigma_pct) else (100.0 - float(three_sigma_pct))
+    kfs = _sample_keyframes(mod_out.keyframes)
+    defect_x_frames: list[NDArray[np.float32]] = []
+    defect_y_frames: list[NDArray[np.float32]] = []
+    defect_s_frames: list[NDArray[np.int8]] = []
+    n_total_defects = mod_out.initial_defect_count
+    sample_idx: NDArray[np.int64] | None = None
+
+    for kf in kfs:
+        arr = np.asarray(kf.cleaning_dose, dtype=np.float64)
+        stats = compute_uniformity_stats(arr, grid, edge_exclusion_mm=edge_excl_mm)
+        times.append(round(kf.time_s, 4))
+        rpm.append(round(kf.rpm, 1))
+        nozzle_x.append(kf.nozzle_pos_wafer_mm[0] if kf.nozzle_pos_wafer_mm else None)
+        nozzle_y.append(kf.nozzle_pos_wafer_mm[1] if kf.nozzle_pos_wafer_mm else None)
+        raw_unflipped.append(arr)
+        raw_flipped.append(arr[::-1, :].copy())
+        frame_mean.append(stats.mean)
+        frame_std.append(stats.std)
+        frame_min.append(stats.min_val)
+        frame_max.append(stats.max_val)
+        frame_extra.append(kf.pre_pct)
+
+        if sample_idx is None:
+            n_p = int(kf.defect_state.shape[0])
+            if n_p <= _MAX_CANVAS_DEFECTS:
+                sample_idx = np.arange(n_p, dtype=np.int64)
+            else:
+                sample_idx = np.linspace(0, n_p - 1, _MAX_CANVAS_DEFECTS, dtype=np.int64)
+        defect_x_frames.append(np.asarray(kf.defect_x_mm[sample_idx], dtype="<f4"))
+        defect_y_frames.append(np.asarray(kf.defect_y_mm[sample_idx], dtype="<f4"))
+        defect_s_frames.append(np.asarray(kf.defect_state[sample_idx], dtype=np.int8))
+
+    if not kfs:
+        arr = np.asarray(mod_out.final_cleaning_dose, dtype=np.float64)
+        stats = compute_uniformity_stats(arr, grid, edge_exclusion_mm=edge_excl_mm)
+        times.append(round(result.total_duration_s, 4))
+        rpm.append(0.0)
+        nozzle_x.append(None)
+        nozzle_y.append(None)
+        raw_unflipped.append(arr)
+        raw_flipped.append(arr[::-1, :].copy())
+        frame_mean.append(stats.mean)
+        frame_std.append(stats.std)
+        frame_min.append(stats.min_val)
+        frame_max.append(stats.max_val)
+        frame_extra.append(mod_out.overall_pre_pct)
+        n_p = int(mod_out.final_defect_state.shape[0])
+        sample_idx = (
+            np.arange(n_p, dtype=np.int64)
+            if n_p <= _MAX_CANVAS_DEFECTS
+            else np.linspace(0, n_p - 1, _MAX_CANVAS_DEFECTS, dtype=np.int64)
+        )
+        defect_x_frames.append(np.asarray(mod_out.final_defect_x_mm[sample_idx], dtype="<f4"))
+        defect_y_frames.append(np.asarray(mod_out.final_defect_y_mm[sample_idx], dtype="<f4"))
+        defect_s_frames.append(np.asarray(mod_out.final_defect_state[sample_idx], dtype=np.int8))
+
+    if defect_x_frames and sample_idx is not None and sample_idx.size > 0:
+        x_stack = np.ascontiguousarray(np.stack(defect_x_frames, axis=0), dtype="<f4")
+        y_stack = np.ascontiguousarray(np.stack(defect_y_frames, axis=0), dtype="<f4")
+        s_stack = np.ascontiguousarray(np.stack(defect_s_frames, axis=0), dtype=np.int8)
+        pre_defects_payload = {
+            "total_count": n_total_defects,
+            "sample_count": sample_idx.size,
+            "x_b64": base64.b64encode(x_stack.tobytes()).decode("ascii"),
+            "y_b64": base64.b64encode(y_stack.tobytes()).decode("ascii"),
+            "state_b64": base64.b64encode(s_stack.tobytes()).decode("ascii"),
+        }
+
+    frames_b64, vmax = _quantize_frames(raw_flipped, flipped_mask, signed=False)
+    r_mm, r_counts, r_mean_b64, r_std_b64, ry_min, ry_max = _encode_radial_series(
+        raw_unflipped, grid, sim_config, signed=False
+    )
+    return ExplorerPlaybackBundle(
+        module_name="pre",
+        mode=mode,
+        recipe_name=result.recipe_name,
+        gn=gn,
+        wafer_radius_mm=wafer_r_mm,
+        edge_exclusion_mm=edge_excl_mm,
+        total_duration_s=result.total_duration_s,
+        unit="a.u.",
+        colormap="viridis",
+        signed_scale=False,
+        vmax=vmax,
+        times=tuple(times),
+        rpm=tuple(rpm),
+        nozzle_x_mm=tuple(nozzle_x),
+        nozzle_y_mm=tuple(nozzle_y),
+        frames_u8_b64=frames_b64,
+        frame_mean=tuple(frame_mean),
+        frame_min=tuple(frame_min),
+        frame_max=tuple(frame_max),
+        frame_metric_extra=tuple(frame_extra),
+        radial_r_mm=r_mm,
+        radial_counts=r_counts,
+        radial_mean_b64=r_mean_b64,
+        radial_std_b64=r_std_b64,
+        radial_y_min=ry_min,
+        radial_y_max=ry_max,
+        cumulative_times=tuple(times),
+        cumulative_primary=tuple(frame_mean),
+        cumulative_secondary=tuple(frame_extra),
+        cumulative_primary_label="Mean Cleaning Dose",
+        cumulative_secondary_label="Cumulative PRE (%)",
+        cumulative_unit="a.u.",
+        cumulative_primary_std=tuple(frame_std),
+        cumulative_secondary_axis="right",
+        cumulative_secondary_unit="%",
+        pre_defects=pre_defects_payload,
+        compute_ms=round(compute_ms, 1),
+    )
+
+
+def _build_charging_bundle(
+    mod_out: ChargingResult,
+    result: SimulationResult,
+    sim_config: SimConfig,
+    *,
+    mode: ExecutionMode,
+    compute_ms: float,
+) -> ExplorerPlaybackBundle:
+    grid = result.grid
+    gn = grid.resolution
+    wafer_r_mm = grid.wafer_radius_m * 1000.0
+    edge_excl_mm = sim_config.edge_exclusion_mm
+    flipped_mask = grid.wafer_mask[::-1, :]
+
+    times: list[float] = []
+    rpm: list[float] = []
+    nozzle_x: list[float | None] = []
+    nozzle_y: list[float | None] = []
+    raw_unflipped: list[NDArray[np.float64]] = []
+    raw_flipped: list[NDArray[np.float64]] = []
+    frame_mean: list[float] = []
+    frame_std: list[float] = []
+    frame_min: list[float] = []
+    frame_max: list[float] = []
+    frame_extra: list[float] = []
+
+    kfs = _sample_keyframes(mod_out.keyframes)
+    for kf in kfs:
+        arr = np.asarray(kf.surface_potential_v, dtype=np.float64)
+        stats = compute_uniformity_stats(arr, grid, edge_exclusion_mm=edge_excl_mm)
+        times.append(round(kf.time_s, 4))
+        rpm.append(round(kf.rpm, 1))
+        nozzle_x.append(kf.nozzle_pos_wafer_mm[0] if kf.nozzle_pos_wafer_mm else None)
+        nozzle_y.append(kf.nozzle_pos_wafer_mm[1] if kf.nozzle_pos_wafer_mm else None)
+        raw_unflipped.append(arr)
+        raw_flipped.append(arr[::-1, :].copy())
+        frame_mean.append(stats.mean)
+        frame_std.append(stats.std)
+        frame_min.append(stats.min_val)
+        frame_max.append(stats.max_val)
+        frame_extra.append(kf.max_abs_potential_v)
+    if not kfs:
+        arr = np.asarray(mod_out.final_surface_potential_v, dtype=np.float64)
+        stats = compute_uniformity_stats(arr, grid, edge_exclusion_mm=edge_excl_mm)
+        times.append(round(result.total_duration_s, 4))
+        rpm.append(0.0)
+        nozzle_x.append(None)
+        nozzle_y.append(None)
+        raw_unflipped.append(arr)
+        raw_flipped.append(arr[::-1, :].copy())
+        frame_mean.append(stats.mean)
+        frame_std.append(stats.std)
+        frame_min.append(stats.min_val)
+        frame_max.append(stats.max_val)
+        frame_extra.append(mod_out.max_abs_potential_v)
+
+    frames_b64, vmax = _quantize_frames(raw_flipped, flipped_mask, signed=True)
+    r_mm, r_counts, r_mean_b64, r_std_b64, ry_min, ry_max = _encode_radial_series(
+        raw_unflipped, grid, sim_config, signed=True
+    )
+    share_payload: dict[str, Any] | None = None
+    if mod_out.surface_charge_share_history_pct.size > 0 and mod_out.time_s.size > 0:
+        share_payload = {
+            "times": [round(float(t), 4) for t in mod_out.time_s],
+            "surface_pct": [round(float(v), 2) for v in mod_out.surface_charge_share_history_pct],
+            "liquid_pct": [round(float(v), 2) for v in mod_out.liquid_charge_share_history_pct],
+        }
+    return ExplorerPlaybackBundle(
+        module_name="charging",
+        mode=mode,
+        recipe_name=result.recipe_name,
+        gn=gn,
+        wafer_radius_mm=wafer_r_mm,
+        edge_exclusion_mm=edge_excl_mm,
+        total_duration_s=result.total_duration_s,
+        unit="V",
+        colormap="rdbu",
+        signed_scale=True,
+        vmax=vmax,
+        times=tuple(times),
+        rpm=tuple(rpm),
+        nozzle_x_mm=tuple(nozzle_x),
+        nozzle_y_mm=tuple(nozzle_y),
+        frames_u8_b64=frames_b64,
+        frame_mean=tuple(frame_mean),
+        frame_min=tuple(frame_min),
+        frame_max=tuple(frame_max),
+        frame_metric_extra=tuple(frame_extra),
+        radial_r_mm=r_mm,
+        radial_counts=r_counts,
+        radial_mean_b64=r_mean_b64,
+        radial_std_b64=r_std_b64,
+        radial_y_min=ry_min,
+        radial_y_max=ry_max,
+        cumulative_times=tuple(times),
+        cumulative_primary=tuple(frame_mean),
+        cumulative_secondary=None,
+        cumulative_primary_label="Mean Potential (V)",
+        cumulative_secondary_label=None,
+        cumulative_unit="V",
+        cumulative_primary_std=tuple(frame_std),
+        cumulative_min=tuple(frame_min),
+        cumulative_max=tuple(frame_max),
+        charge_share=share_payload,
+        pre_defects=None,
+        compute_ms=round(compute_ms, 1),
+    )
+
+
+def build_explorer_playback_bundle(
+    module_name: ExplorerModuleName,
+    result: SimulationResult,
+    sim_config: SimConfig,
+    *,
+    mode: ExecutionMode,
+    compute_ms: float = 0.0,
+) -> ExplorerPlaybackBundle:
+    """Convert a SimulationResult with module output into a 60-FPS ExplorerPlaybackBundle."""
+    mod_out = result.module_outputs.get(module_name)
+    if mod_out is None:
+        raise ValueError(f"SimulationResult missing module output for {module_name!r}")
 
     if module_name == "etching":
         assert isinstance(mod_out, EtchingResult)
-        if keyframes:
-            sel = _subsample_indices(len(keyframes), _MAX_EXPLORER_FRAMES)
-            kfs = [keyframes[i] for i in sel]
-        else:
-            kfs = []
-        for kf in kfs:
-            arr = np.asarray(kf.etch_amount, dtype=np.float64)
-            stats = compute_uniformity_stats(arr, grid, edge_exclusion_mm=edge_excl_mm)
-            times.append(round(float(kf.time_s), 4))
-            rpm.append(round(float(kf.rpm), 1))
-            nozzle_x.append(float(kf.nozzle_pos_wafer_mm[0]) if kf.nozzle_pos_wafer_mm else None)
-            nozzle_y.append(float(kf.nozzle_pos_wafer_mm[1]) if kf.nozzle_pos_wafer_mm else None)
-            raw_unflipped.append(arr)
-            raw_flipped.append(arr[::-1, :].copy())
-            frame_mean.append(float(stats.mean))
-            frame_std.append(float(stats.std))
-            frame_min.append(float(stats.min_val))
-            frame_max.append(float(stats.max_val))
-            frame_extra.append(_u_3sigma(stats.three_sigma_pct))
-        if not kfs:
-            arr = np.asarray(mod_out.final_etch_amount, dtype=np.float64)
-            stats = compute_uniformity_stats(arr, grid, edge_exclusion_mm=edge_excl_mm)
-            times.append(round(float(result.total_duration_s), 4))
-            rpm.append(0.0)
-            nozzle_x.append(None)
-            nozzle_y.append(None)
-            raw_unflipped.append(arr)
-            raw_flipped.append(arr[::-1, :].copy())
-            frame_mean.append(float(stats.mean))
-            frame_std.append(float(stats.std))
-            frame_min.append(float(stats.min_val))
-            frame_max.append(float(stats.max_val))
-            frame_extra.append(_u_3sigma(stats.three_sigma_pct))
-
-        frames_b64, vmax = _quantize_frames(raw_flipped, flipped_mask, signed=False)
-        r_mm, r_counts, r_mean_b64, r_std_b64, ry_min, ry_max = _encode_radial_series(
-            raw_unflipped, grid, sim_config, signed=False
+        return _build_etching_bundle(
+            mod_out, result, sim_config, mode=mode, compute_ms=compute_ms
         )
-        return ExplorerPlaybackBundle(
-            module_name="etching",
-            mode=mode,
-            recipe_name=result.recipe_name,
-            gn=gn,
-            wafer_radius_mm=wafer_r_mm,
-            edge_exclusion_mm=edge_excl_mm,
-            total_duration_s=float(result.total_duration_s),
-            unit="a.u.",
-            colormap="plasma",
-            signed_scale=False,
-            vmax=float(vmax),
-            times=tuple(times),
-            rpm=tuple(rpm),
-            nozzle_x_mm=tuple(nozzle_x),
-            nozzle_y_mm=tuple(nozzle_y),
-            frames_u8_b64=frames_b64,
-            frame_mean=tuple(frame_mean),
-            frame_min=tuple(frame_min),
-            frame_max=tuple(frame_max),
-            frame_metric_extra=tuple(frame_extra),
-            radial_r_mm=r_mm,
-            radial_counts=r_counts,
-            radial_mean_b64=r_mean_b64,
-            radial_std_b64=r_std_b64,
-            radial_y_min=ry_min,
-            radial_y_max=ry_max,
-            cumulative_times=tuple(times),
-            cumulative_primary=tuple(frame_mean),
-            cumulative_secondary=tuple(frame_extra),
-            cumulative_primary_label="Mean Etching Amount",
-            cumulative_secondary_label="Uniformity (U%)",
-            cumulative_unit="a.u.",
-            cumulative_primary_std=tuple(frame_std),
-            cumulative_secondary_axis="right",
-            cumulative_secondary_unit="%",
-            pre_defects=None,
-            compute_ms=round(float(compute_ms), 1),
-        )
-
     if module_name == "pre":
         assert isinstance(mod_out, PREResult)
-        if keyframes:
-            sel = _subsample_indices(len(keyframes), _MAX_EXPLORER_FRAMES)
-            kfs = [keyframes[i] for i in sel]
-        else:
-            kfs = []
-
-        defect_x_frames: list[NDArray[np.float32]] = []
-        defect_y_frames: list[NDArray[np.float32]] = []
-        defect_s_frames: list[NDArray[np.int8]] = []
-        n_total_defects = int(mod_out.initial_defect_count)
-        sample_idx: NDArray[np.int64] | None = None
-
-        for kf in kfs:
-            arr = np.asarray(kf.cleaning_dose, dtype=np.float64)
-            stats = compute_uniformity_stats(arr, grid, edge_exclusion_mm=edge_excl_mm)
-            times.append(round(float(kf.time_s), 4))
-            rpm.append(round(float(kf.rpm), 1))
-            nozzle_x.append(float(kf.nozzle_pos_wafer_mm[0]) if kf.nozzle_pos_wafer_mm else None)
-            nozzle_y.append(float(kf.nozzle_pos_wafer_mm[1]) if kf.nozzle_pos_wafer_mm else None)
-            raw_unflipped.append(arr)
-            raw_flipped.append(arr[::-1, :].copy())
-            frame_mean.append(float(stats.mean))
-            frame_std.append(float(stats.std))
-            frame_min.append(float(stats.min_val))
-            frame_max.append(float(stats.max_val))
-            frame_extra.append(float(kf.pre_pct))
-
-            if sample_idx is None:
-                n_p = int(kf.defect_state.shape[0])
-                if n_p <= _MAX_CANVAS_DEFECTS:
-                    sample_idx = np.arange(n_p, dtype=np.int64)
-                else:
-                    sample_idx = np.linspace(0, n_p - 1, _MAX_CANVAS_DEFECTS, dtype=np.int64)
-            defect_x_frames.append(np.asarray(kf.defect_x_mm[sample_idx], dtype="<f4"))
-            defect_y_frames.append(np.asarray(kf.defect_y_mm[sample_idx], dtype="<f4"))
-            defect_s_frames.append(np.asarray(kf.defect_state[sample_idx], dtype=np.int8))
-
-        if not kfs:
-            arr = np.asarray(mod_out.final_cleaning_dose, dtype=np.float64)
-            stats = compute_uniformity_stats(arr, grid, edge_exclusion_mm=edge_excl_mm)
-            times.append(round(float(result.total_duration_s), 4))
-            rpm.append(0.0)
-            nozzle_x.append(None)
-            nozzle_y.append(None)
-            raw_unflipped.append(arr)
-            raw_flipped.append(arr[::-1, :].copy())
-            frame_mean.append(float(stats.mean))
-            frame_std.append(float(stats.std))
-            frame_min.append(float(stats.min_val))
-            frame_max.append(float(stats.max_val))
-            frame_extra.append(float(mod_out.overall_pre_pct))
-            n_p = int(mod_out.final_defect_state.shape[0])
-            sample_idx = (
-                np.arange(n_p, dtype=np.int64)
-                if n_p <= _MAX_CANVAS_DEFECTS
-                else np.linspace(0, n_p - 1, _MAX_CANVAS_DEFECTS, dtype=np.int64)
-            )
-            defect_x_frames.append(np.asarray(mod_out.final_defect_x_mm[sample_idx], dtype="<f4"))
-            defect_y_frames.append(np.asarray(mod_out.final_defect_y_mm[sample_idx], dtype="<f4"))
-            defect_s_frames.append(np.asarray(mod_out.final_defect_state[sample_idx], dtype=np.int8))
-
-        if defect_x_frames and sample_idx is not None and sample_idx.size > 0:
-            x_stack = np.ascontiguousarray(np.stack(defect_x_frames, axis=0), dtype="<f4")
-            y_stack = np.ascontiguousarray(np.stack(defect_y_frames, axis=0), dtype="<f4")
-            s_stack = np.ascontiguousarray(np.stack(defect_s_frames, axis=0), dtype=np.int8)
-            pre_defects_payload = {
-                "total_count": n_total_defects,
-                "sample_count": int(sample_idx.size),
-                "x_b64": base64.b64encode(x_stack.tobytes()).decode("ascii"),
-                "y_b64": base64.b64encode(y_stack.tobytes()).decode("ascii"),
-                "state_b64": base64.b64encode(s_stack.tobytes()).decode("ascii"),
-            }
-
-        frames_b64, vmax = _quantize_frames(raw_flipped, flipped_mask, signed=False)
-        r_mm, r_counts, r_mean_b64, r_std_b64, ry_min, ry_max = _encode_radial_series(
-            raw_unflipped, grid, sim_config, signed=False
+        return _build_pre_bundle(
+            mod_out, result, sim_config, mode=mode, compute_ms=compute_ms
         )
-        return ExplorerPlaybackBundle(
-            module_name="pre",
-            mode=mode,
-            recipe_name=result.recipe_name,
-            gn=gn,
-            wafer_radius_mm=wafer_r_mm,
-            edge_exclusion_mm=edge_excl_mm,
-            total_duration_s=float(result.total_duration_s),
-            unit="a.u.",
-            colormap="viridis",
-            signed_scale=False,
-            vmax=float(vmax),
-            times=tuple(times),
-            rpm=tuple(rpm),
-            nozzle_x_mm=tuple(nozzle_x),
-            nozzle_y_mm=tuple(nozzle_y),
-            frames_u8_b64=frames_b64,
-            frame_mean=tuple(frame_mean),
-            frame_min=tuple(frame_min),
-            frame_max=tuple(frame_max),
-            frame_metric_extra=tuple(frame_extra),
-            radial_r_mm=r_mm,
-            radial_counts=r_counts,
-            radial_mean_b64=r_mean_b64,
-            radial_std_b64=r_std_b64,
-            radial_y_min=ry_min,
-            radial_y_max=ry_max,
-            cumulative_times=tuple(times),
-            cumulative_primary=tuple(frame_mean),
-            cumulative_secondary=tuple(frame_extra),
-            cumulative_primary_label="Mean Cleaning Dose",
-            cumulative_secondary_label="Cumulative PRE (%)",
-            cumulative_unit="a.u.",
-            cumulative_primary_std=tuple(frame_std),
-            cumulative_secondary_axis="right",
-            cumulative_secondary_unit="%",
-            pre_defects=pre_defects_payload,
-            compute_ms=round(float(compute_ms), 1),
-        )
-
     if module_name == "charging":
         assert isinstance(mod_out, ChargingResult)
-        if keyframes:
-            sel = _subsample_indices(len(keyframes), _MAX_EXPLORER_FRAMES)
-            kfs = [keyframes[i] for i in sel]
-        else:
-            kfs = []
-        for kf in kfs:
-            arr = np.asarray(kf.surface_potential_v, dtype=np.float64)
-            stats = compute_uniformity_stats(arr, grid, edge_exclusion_mm=edge_excl_mm)
-            times.append(round(float(kf.time_s), 4))
-            rpm.append(round(float(kf.rpm), 1))
-            nozzle_x.append(float(kf.nozzle_pos_wafer_mm[0]) if kf.nozzle_pos_wafer_mm else None)
-            nozzle_y.append(float(kf.nozzle_pos_wafer_mm[1]) if kf.nozzle_pos_wafer_mm else None)
-            raw_unflipped.append(arr)
-            raw_flipped.append(arr[::-1, :].copy())
-            frame_mean.append(float(stats.mean))
-            frame_std.append(float(stats.std))
-            frame_min.append(float(stats.min_val))
-            frame_max.append(float(stats.max_val))
-            frame_extra.append(float(kf.max_abs_potential_v))
-        if not kfs:
-            arr = np.asarray(mod_out.final_surface_potential_v, dtype=np.float64)
-            stats = compute_uniformity_stats(arr, grid, edge_exclusion_mm=edge_excl_mm)
-            times.append(round(float(result.total_duration_s), 4))
-            rpm.append(0.0)
-            nozzle_x.append(None)
-            nozzle_y.append(None)
-            raw_unflipped.append(arr)
-            raw_flipped.append(arr[::-1, :].copy())
-            frame_mean.append(float(stats.mean))
-            frame_std.append(float(stats.std))
-            frame_min.append(float(stats.min_val))
-            frame_max.append(float(stats.max_val))
-            frame_extra.append(float(mod_out.max_abs_potential_v))
-
-        frames_b64, vmax = _quantize_frames(raw_flipped, flipped_mask, signed=True)
-        r_mm, r_counts, r_mean_b64, r_std_b64, ry_min, ry_max = _encode_radial_series(
-            raw_unflipped, grid, sim_config, signed=True
-        )
-        share_payload: dict[str, Any] | None = None
-        if mod_out.surface_charge_share_history_pct.size > 0 and mod_out.time_s.size > 0:
-            share_payload = {
-                "times": [round(float(t), 4) for t in mod_out.time_s],
-                "surface_pct": [round(float(v), 2) for v in mod_out.surface_charge_share_history_pct],
-                "liquid_pct": [round(float(v), 2) for v in mod_out.liquid_charge_share_history_pct],
-            }
-        return ExplorerPlaybackBundle(
-            module_name="charging",
-            mode=mode,
-            recipe_name=result.recipe_name,
-            gn=gn,
-            wafer_radius_mm=wafer_r_mm,
-            edge_exclusion_mm=edge_excl_mm,
-            total_duration_s=float(result.total_duration_s),
-            unit="V",
-            colormap="rdbu",
-            signed_scale=True,
-            vmax=float(vmax),
-            times=tuple(times),
-            rpm=tuple(rpm),
-            nozzle_x_mm=tuple(nozzle_x),
-            nozzle_y_mm=tuple(nozzle_y),
-            frames_u8_b64=frames_b64,
-            frame_mean=tuple(frame_mean),
-            frame_min=tuple(frame_min),
-            frame_max=tuple(frame_max),
-            frame_metric_extra=tuple(frame_extra),
-            radial_r_mm=r_mm,
-            radial_counts=r_counts,
-            radial_mean_b64=r_mean_b64,
-            radial_std_b64=r_std_b64,
-            radial_y_min=ry_min,
-            radial_y_max=ry_max,
-            cumulative_times=tuple(times),
-            cumulative_primary=tuple(frame_mean),
-            cumulative_secondary=None,
-            cumulative_primary_label="Mean Potential (V)",
-            cumulative_secondary_label=None,
-            cumulative_unit="V",
-            cumulative_primary_std=tuple(frame_std),
-            cumulative_min=tuple(frame_min),
-            cumulative_max=tuple(frame_max),
-            charge_share=share_payload,
-            pre_defects=None,
-            compute_ms=round(float(compute_ms), 1),
+        return _build_charging_bundle(
+            mod_out, result, sim_config, mode=mode, compute_ms=compute_ms
         )
 
     raise ValueError(f"Unsupported explorer module_name: {module_name!r}")
@@ -645,8 +711,8 @@ def compute_explorer_cache_key(
         "recipe": recipe.to_dict(),
         "machine": machine_config.to_dict(),
         "sim_config": sim_config.to_dict(),
-        "grid_resolution": int(grid_resolution),
-        "initial_film_thickness_um": float(initial_film_thickness_um),
+        "grid_resolution": grid_resolution,
+        "initial_film_thickness_um": initial_film_thickness_um,
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:24]
@@ -732,7 +798,7 @@ class UnifiedSimulationManager:
         max_bundle_entries: int = 24,
         max_workers: int = 2,
     ) -> None:
-        self._max_workers = max(1, int(max_workers))
+        self._max_workers = max(1, max_workers)
         self._lock = threading.RLock()
         self._process_pool: ProcessPoolExecutor | None = None
         self.trajectory_cache = LiquidTrajectoryCache(
@@ -825,7 +891,7 @@ class UnifiedSimulationManager:
         rec_copy = Recipe.from_dict(recipe.to_dict())
         mach_copy = MachineConfig.from_dict(machine_config.to_dict())
         cfg_copy = SimConfig.from_dict(sim_config.to_dict())
-        eff_res = max(24, min(int(grid_resolution), int(cfg_copy.grid_resolution)))
+        eff_res = max(24, min(grid_resolution, cfg_copy.grid_resolution))
 
         with self._lock:
             if not force and key in self._bundle_cache:
@@ -878,7 +944,7 @@ class UnifiedSimulationManager:
                     with self._lock:
                         if self._active_jobs.get(key) is rec:
                             rec.stage_label = stage
-                            rec.progress = max(0.0, min(1.0, float(frac)))
+                            rec.progress = max(0.0, min(1.0, frac))
 
                 if cache_hit:
                     _update_stage(
@@ -958,12 +1024,7 @@ class UnifiedSimulationManager:
                     return
                 bundle_raw, sim_res = out_pair
                 total_elapsed_ms = (time.perf_counter() - t_start) * 1000.0
-                bundle = ExplorerPlaybackBundle(
-                    **{
-                        **bundle_raw.__dict__,
-                        "compute_ms": round(total_elapsed_ms, 1),
-                    }
-                )
+                bundle = replace(bundle_raw, compute_ms=round(total_elapsed_ms, 1))
                 with self._lock:
                     if not cancel_ev.is_set():
                         self._bundle_cache[key] = (bundle, sim_res)

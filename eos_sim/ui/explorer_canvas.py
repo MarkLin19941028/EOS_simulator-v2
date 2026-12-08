@@ -304,6 +304,7 @@ function initExplorerCanvas(rootEl, B, opts) {
   if (btnExportCumulativeCsv && opts.cumulativeCsvButtonLabel) btnExportCumulativeCsv.textContent = opts.cumulativeCsvButtonLabel;
   if (chkRadialCurrentTime) chkRadialCurrentTime.checked = Boolean(opts.initialRadialCurrentTime);
   if (chkCumulativeCurrentTime) chkCumulativeCurrentTime.checked = Boolean(opts.initialCumulativeCurrentTime);
+  if (chkChargeShareCurrentTime) chkChargeShareCurrentTime.checked = Boolean(opts.initialChargeShareCurrentTime);
 
   const wafer2dCanvas = rootEl.querySelector("#wafer2dCanvas");
   const radial1dCanvas = rootEl.querySelector("#radial1dCanvas");
@@ -977,13 +978,26 @@ function initExplorerCanvas(rootEl, B, opts) {
       yMax = niceAxisMax(Math.max(1e-6, vMax * 1.12));
     }
 
+    let rMin = 0, rMax = 100;
+    if (hasRightSec && cumSecondary) {
+      let minSec = 0;
+      for (let i = 0; i < cumSecondary.length; i++) {
+        const sv = Number(cumSecondary[i]);
+        if (Number.isFinite(sv) && sv < minSec) minSec = sv;
+      }
+      if (minSec < 0) {
+        rMin = -niceAxisMax(Math.abs(minSec) * 1.1);
+      }
+    }
+
     const toPxX = function(tv) { return padL + (Math.max(0, Math.min(tMax, tv)) / tMax) * plotW; };
     const toPxY = function(yv) {
       const cl = Math.max(yMin, Math.min(yMax, yv));
       return padT + plotH - ((cl - yMin) / Math.max(1e-12, yMax - yMin)) * plotH;
     };
     const toPxYRight = function(pct) {
-      return padT + plotH - (Math.max(0, Math.min(100, pct)) / 100.0) * plotH;
+      const clR = Math.max(rMin, Math.min(rMax, pct));
+      return padT + plotH - ((clR - rMin) / Math.max(1e-12, rMax - rMin)) * plotH;
     };
 
     ctxCum.strokeStyle = "rgba(120, 135, 155, 0.18)";
@@ -1003,7 +1017,7 @@ function initExplorerCanvas(rootEl, B, opts) {
       if (hasRightSec) {
         ctxCum.textAlign = "left";
         ctxCum.fillStyle = "#34d399";
-        ctxCum.fillText(`${Math.round((100 * yi) / 4)}%`, padL + plotW + 6 * dpr, py + 3 * dpr);
+        ctxCum.fillText(`${Math.round(rMin + ((rMax - rMin) * yi) / 4)}%`, padL + plotW + 6 * dpr, py + 3 * dpr);
       }
     }
 
@@ -1559,6 +1573,7 @@ export default function(component) {
     initialSpeed: data.initial_speed,
     initialRadialCurrentTime: data.initial_radial_current_time,
     initialCumulativeCurrentTime: data.initial_cumulative_current_time,
+    initialChargeShareCurrentTime: data.initial_charge_share_current_time,
     canvasHeightPx: data.canvas_height_px,
     title2d: data.title_2d,
     title1d: data.title_1d,
@@ -1610,6 +1625,7 @@ def render_explorer_canvas_component(
     initial_speed: float = 1.0,
     initial_radial_current_time: bool = False,
     initial_cumulative_current_time: bool = False,
+    initial_charge_share_current_time: bool = False,
     canvas_height_px: int = 410,
     pending_download: dict[str, str] | None = None,
     key: str = "explorer_canvas_widget",
@@ -1630,6 +1646,7 @@ def render_explorer_canvas_component(
             "initial_speed": float(initial_speed),
             "initial_radial_current_time": initial_radial_current_time,
             "initial_cumulative_current_time": initial_cumulative_current_time,
+            "initial_charge_share_current_time": initial_charge_share_current_time,
             "canvas_height_px": max(240, canvas_height_px),
             "pending_download": pending_download,
         },

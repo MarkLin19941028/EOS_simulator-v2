@@ -838,7 +838,7 @@ class TestPlotlyFigures:
         for label in (
             "Import / Export Recipe",
             "Tool Settings",
-            "Rendor Settings",
+            "Render Settings",
         ):
             assert label in expander_map
             assert expander_map[label].proto.expanded is False
@@ -1396,7 +1396,8 @@ function stepRaf(ts) {
         )
         assert np.nanmax(mean_arr[-1]) > 0.0
         assert np.all(np.nan_to_num(std_arr, nan=0.0) >= 0.0)
-        assert max(film["radial_r_mm"]) <= 147.0
+        assert 147.0 < max(film["radial_r_mm"]) <= 150.0
+        assert film["edge_exclusion_mm"] == 3.0
 
     def test_live_preview_html_includes_water_film_analysis_card(self) -> None:
         recipe = Recipe(

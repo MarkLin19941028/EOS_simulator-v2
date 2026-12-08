@@ -1072,7 +1072,7 @@ def _render_recipe_editor_page() -> None:
                 recipe.spin_dir = "ccw" if spin_dir_choice == "ccw" else "cw"
 
         with col_rendor:
-            with st.expander("Rendor Settings", expanded=False):
+            with st.expander("Render Settings", expanded=False):
                 cfg.grid_resolution = st.number_input(
                     "Grid Resolution (N x N)",
                     min_value=30,
