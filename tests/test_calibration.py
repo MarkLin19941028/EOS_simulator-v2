@@ -7,10 +7,12 @@ import pytest
 
 from eos_sim.calibration import (
     CalibrationDatasetEntry,
+    CalibrationResult,
     TuningParameterSpec,
     compute_pre_radial_pct_profile,
     default_tuning_parameters,
     evaluate_radial_fit,
+    fold_global_scale_into_config,
     parse_experimental_curve_csv,
     run_calibration,
     run_sensitivity_analysis,
@@ -696,3 +698,645 @@ def test_etching_global_scale_analytical_fold() -> None:
         normalization="none",
     )
     assert re_fit.nrmse < 0.08
+
+
+@pytest.mark.parametrize("bad_weight", [0.0, -1.0, float("nan"), float("inf")])
+def test_solve_global_scale_factor_invalid_weight_edge_cases(bad_weight: float) -> None:
+    arr = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="weight"):
+        solve_global_scale_factor([(arr, arr, bad_weight)])
+
+
+@pytest.mark.parametrize(
+    ("exp_arr", "pred_arr"),
+    [
+        (np.array([], dtype=np.float64), np.array([], dtype=np.float64)),
+        (np.ones((2, 2), dtype=np.float64), np.ones((2, 2), dtype=np.float64)),
+        (np.array([1.0], dtype=np.float64), np.array([1.0, 2.0, 3.0], dtype=np.float64)),
+    ],
+)
+def test_solve_global_scale_factor_invalid_shape_edge_cases(
+    exp_arr: np.ndarray, pred_arr: np.ndarray
+) -> None:
+    with pytest.raises(ValueError):
+        solve_global_scale_factor([(exp_arr, pred_arr, 1.0)])
+
+
+def test_solve_global_scale_factor_edge_cases() -> None:
+    # Empty pairs falls back to 1.0
+    assert solve_global_scale_factor([]) == 1.0
+
+    # Small-magnitude predictions (|pred| ~ 1e-7 -> pred^2 ~ 1e-14 < 1e-12) still solve K*
+    small_pred = np.array([1.0e-7, 2.0e-7, 3.0e-7], dtype=np.float64)
+    assert solve_global_scale_factor([(small_pred * 5.0, small_pred, 1.0)]) == pytest.approx(
+        5.0, rel=1e-9
+    )
+
+    # Very small positive true scale (1e-14) still solves K* instead of falling back to 1.0
+    large_pred = np.array([1.0e8, 2.0e8], dtype=np.float64)
+    assert solve_global_scale_factor([(large_pred * 1.0e-14, large_pred, 1.0)]) == pytest.approx(
+        1.0e-14, rel=1e-9
+    )
+
+    # Mixed finite / non-finite points filter cleanly; all non-finite falls back to 1.0
+    exp_mixed = np.array([5.0, float("nan"), 15.0, float("inf")], dtype=np.float64)
+    pred_mixed = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+    assert solve_global_scale_factor([(exp_mixed, pred_mixed, 1.0)]) == pytest.approx(5.0, rel=1e-9)
+
+    all_nan = np.array([float("nan"), float("nan")], dtype=np.float64)
+    assert solve_global_scale_factor([(all_nan, np.array([1.0, 2.0]), 1.0)]) == 1.0
+
+
+@pytest.mark.parametrize("bad_scale", [0.0, -2.0, float("nan"), float("inf")])
+def test_evaluate_radial_fit_global_scale_invalid_scale_edge_cases(bad_scale: float) -> None:
+    r_grid = np.array([10.0, 50.0, 100.0, 140.0], dtype=np.float64)
+    pred = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+    prof = RadialProfile(
+        r_centers_mm=r_grid,
+        mean=pred,
+        std=np.zeros_like(pred),
+        min=pred,
+        max=pred,
+        counts=np.ones(len(r_grid), dtype=np.int64),
+    )
+    with pytest.raises(ValueError, match="scale_factor"):
+        evaluate_radial_fit(
+            r_grid,
+            pred * 3.0,
+            prof,
+            wafer_radius_mm=150.0,
+            edge_exclusion_mm=3.0,
+            normalization="global_scale",
+            scale_factor=bad_scale,
+        )
+
+
+def test_evaluate_radial_fit_global_scale_edge_cases() -> None:
+    r_grid = np.array([10.0, 50.0, 100.0, 140.0], dtype=np.float64)
+    pred = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+    prof = RadialProfile(
+        r_centers_mm=r_grid,
+        mean=pred,
+        std=np.zeros_like(pred),
+        min=pred,
+        max=pred,
+        counts=np.ones(len(r_grid), dtype=np.int64),
+    )
+    fit = evaluate_radial_fit(
+        r_grid,
+        pred * 4.0,
+        prof,
+        wafer_radius_mm=150.0,
+        edge_exclusion_mm=3.0,
+        normalization="global_scale",
+        scale_factor=None,
+    )
+    assert fit.nrmse == pytest.approx(0.0, abs=1e-12)
+    assert fit.pred_eval.tolist() == pytest.approx((pred * 4.0).tolist())
+
+
+@pytest.mark.parametrize("invalid_k", [None, 0.0, -1.5, float("nan"), float("inf")])
+def test_fold_global_scale_invalid_k_edge_cases(invalid_k: float | None) -> None:
+    cfg = SimConfig(etching_global_scale=2.5, kpfm_capacitance=1.0e-10)
+    assert fold_global_scale_into_config(cfg, "etching", invalid_k) == cfg
+    assert fold_global_scale_into_config(cfg, "charging", invalid_k) == cfg
+
+
+def test_fold_global_scale_and_apply_to_config_edge_cases() -> None:
+    cfg = SimConfig(etching_global_scale=2.5, kpfm_capacitance=1.0e-10)
+    # PRE target has no global scale parameter to fold
+    assert fold_global_scale_into_config(cfg, "pre", 3.0) == cfg
+
+    # CalibrationResult.apply_to_config does not overwrite scale params under mean/none
+    for mode in ("mean", "none"):
+        result = CalibrationResult(
+            target="charging",
+            normalization=mode,  # type: ignore[arg-type]
+            edge_exclusion_mm=3.0,
+            used_pre_seed=None,
+            resolved_parameters=(),
+            baseline_params={"charging_rpm_factor": 1.0},
+            best_params={"charging_rpm_factor": 2.0},
+            best_config=SimConfig(charging_rpm_factor=2.0, kpfm_capacitance=5.0e-11),
+            baseline_train_nrmse=0.5,
+            best_train_nrmse=0.1,
+            baseline_val_nrmse=None,
+            best_val_nrmse=None,
+            train_evaluations=(),
+            validation_evaluations=(),
+            baseline_train_evaluations=(),
+            baseline_validation_evaluations=(),
+            trial_history=(),
+            n_trials_completed=1,
+            n_workers=1,
+            global_scale_factor=2.0,
+        )
+        applied = result.apply_to_config(SimConfig(kpfm_capacitance=1.0e-10))
+        assert applied.kpfm_capacitance == pytest.approx(1.0e-10)
+        assert applied.charging_rpm_factor == pytest.approx(2.0)
+
+
+def test_default_tuning_parameters_edge_cases() -> None:
+    for mode in ("global_scale", "mean", "minmax"):
+        chg_names = [s.name for s in default_tuning_parameters("charging", normalization=mode)]  # type: ignore[arg-type]
+        assert "kpfm_capacitance" not in chg_names
+        assert "charging_efficiency" not in chg_names
+
+    raw_names = [s.name for s in default_tuning_parameters("charging", normalization="none")]
+    assert "kpfm_capacitance" in raw_names
+    assert "charging_efficiency" in raw_names
+
+    with pytest.raises(ValueError, match="Unsupported normalization mode"):
+        default_tuning_parameters("charging", normalization="invalid")  # type: ignore[arg-type]
+
+
+def test_spatial_weighting_area_vs_uniform_in_evaluate_radial_fit_and_k_star() -> None:
+    from eos_sim.calibration import compute_spatial_weights
+
+    radii = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float64)
+    w_area = compute_spatial_weights(radii, mode="area")
+    w_unif = compute_spatial_weights(radii, mode="uniform")
+    assert w_area.tolist() == pytest.approx([0.1, 0.2, 0.3, 0.4], rel=1e-12)
+    assert w_unif.tolist() == pytest.approx([0.25, 0.25, 0.25, 0.25], rel=1e-12)
+
+    # r=0 should get positive non-NaN weight and still sum to 1
+    w_zero = compute_spatial_weights(np.array([0.0, 10.0, 20.0], dtype=np.float64), mode="area")
+    assert np.all(np.isfinite(w_zero))
+    assert float(np.sum(w_zero)) == pytest.approx(1.0, abs=1e-12)
+    assert w_zero[0] > 0.0
+    assert w_zero[2] > w_zero[1] > w_zero[0]
+
+    with pytest.raises(ValueError, match="Unsupported spatial weighting"):
+        compute_spatial_weights(radii, mode="invalid")  # type: ignore[arg-type]
+
+    # Compare inner-error vs outer-error under area vs uniform weighting
+    r_grid = np.array([10.0, 50.0, 100.0, 140.0], dtype=np.float64)
+    y_exp = np.array([10.0, 10.0, 10.0, 10.0], dtype=np.float64)
+    y_inner_err = np.array([14.0, 10.0, 10.0, 10.0], dtype=np.float64)
+    y_outer_err = np.array([10.0, 10.0, 10.0, 14.0], dtype=np.float64)
+
+    def _make_prof(vals: np.ndarray) -> RadialProfile:
+        return RadialProfile(
+            r_centers_mm=r_grid,
+            mean=vals,
+            std=np.zeros_like(vals),
+            min=vals,
+            max=vals,
+            counts=np.ones(len(r_grid), dtype=np.int64),
+        )
+
+    ev_inner_area = evaluate_radial_fit(
+        r_grid, y_exp, _make_prof(y_inner_err), 150.0, 3.0, "none", spatial_weighting="area"
+    )
+    ev_outer_area = evaluate_radial_fit(
+        r_grid, y_exp, _make_prof(y_outer_err), 150.0, 3.0, "none", spatial_weighting="area"
+    )
+    ev_inner_unif = evaluate_radial_fit(
+        r_grid, y_exp, _make_prof(y_inner_err), 150.0, 3.0, "none", spatial_weighting="uniform"
+    )
+    ev_outer_unif = evaluate_radial_fit(
+        r_grid, y_exp, _make_prof(y_outer_err), 150.0, 3.0, "none", spatial_weighting="uniform"
+    )
+    assert ev_outer_area.rmse > ev_inner_area.rmse
+    assert ev_outer_unif.rmse == pytest.approx(ev_inner_unif.rmse, rel=1e-12)
+
+    # solve_global_scale_factor with area weights emphasizes outer radii
+    pred = np.array([1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    exp = np.array([2.0, 2.0, 2.0, 10.0], dtype=np.float64)
+    sw = compute_spatial_weights(r_grid, mode="area")
+    k_area = solve_global_scale_factor([(exp, pred, 1.0)], spatial_weights=[sw])
+    k_unif = solve_global_scale_factor([(exp, pred, 1.0)])
+    assert k_unif == pytest.approx(4.0, rel=1e-12)
+    assert k_area == pytest.approx(float(np.sum(sw * exp)), rel=1e-12)
+    assert k_area > k_unif
+
+
+def test_engineering_diagnostics_wiwnu_zones_and_boundary_warnings() -> None:
+    from eos_sim.calibration import ResolvedParameterSpec, detect_boundary_hits
+
+    # WIWNU% = (max - min) / (2 * |mean|) * 100
+    # Zones on wafer_radius=150, edge_exclusion=3 -> valid_r=147 -> thirds at 49 mm and 98 mm
+    r_grid = np.array([10.0, 30.0, 60.0, 80.0, 110.0, 130.0], dtype=np.float64)
+    y_exp = np.array([8.0, 10.0, 10.0, 10.0, 10.0, 12.0], dtype=np.float64)  # mean=10, range=4 -> WIWNU=20%
+    y_pred = np.array([10.0, 12.0, 10.0, 10.0, 8.0, 10.0], dtype=np.float64)  # mean=10, range=4 -> WIWNU=20%
+    prof = RadialProfile(
+        r_centers_mm=r_grid,
+        mean=y_pred,
+        std=np.zeros_like(y_pred),
+        min=y_pred,
+        max=y_pred,
+        counts=np.ones(len(r_grid), dtype=np.int64),
+    )
+    ev = evaluate_radial_fit(
+        r_grid,
+        y_exp,
+        prof,
+        wafer_radius_mm=150.0,
+        edge_exclusion_mm=3.0,
+        normalization="none",
+        spatial_weighting="uniform",
+    )
+    assert ev.spatial_weighting == "uniform"
+    assert ev.exp_wiwnu_pct == pytest.approx(20.0, rel=1e-12)
+    assert ev.pred_wiwnu_pct == pytest.approx(20.0, rel=1e-12)
+    assert ev.wiwnu_delta_pct == pytest.approx(0.0, abs=1e-12)
+
+    assert len(ev.zone_metrics) == 3
+    z_map = {z.zone: z for z in ev.zone_metrics}
+    assert z_map["center"].point_count == 2
+    assert z_map["center"].mean_bias == pytest.approx(2.0, rel=1e-12)
+    assert z_map["mid"].point_count == 2
+    assert z_map["mid"].nrmse == pytest.approx(0.0, abs=1e-12)
+    assert z_map["mid"].mean_bias == pytest.approx(0.0, abs=1e-12)
+    assert z_map["edge"].point_count == 2
+    assert z_map["edge"].mean_bias == pytest.approx(-2.0, rel=1e-12)
+
+    # Boundary-hitting parameter detection (linear & log)
+    specs = (
+        ResolvedParameterSpec("a_lin_low", "A", "-", "float", 0.0, 10.0, False, 5.0),
+        ResolvedParameterSpec("b_lin_high", "B", "-", "float", 0.0, 10.0, False, 5.0),
+        ResolvedParameterSpec("c_log_low", "C", "-", "float", 1.0, 1000.0, True, 10.0),
+        ResolvedParameterSpec("d_interior", "D", "-", "float", 0.0, 10.0, False, 5.0),
+    )
+    warnings = detect_boundary_hits(
+        specs,
+        {
+            "a_lin_low": 0.1,      # 1% from low -> flag
+            "b_lin_high": 9.9,     # 1% from high -> flag
+            "c_log_low": 1.05,     # log10(1.05)/3 = 0.007 < 0.02 -> flag
+            "d_interior": 5.0,     # 50% -> do not flag
+        },
+        tolerance_frac=0.02,
+    )
+    flagged = {w.parameter_name: w for w in warnings}
+    assert set(flagged.keys()) == {"a_lin_low", "b_lin_high", "c_log_low"}
+    assert flagged["a_lin_low"].bound_side == "low"
+    assert flagged["b_lin_high"].bound_side == "high"
+    assert flagged["c_log_low"].bound_side == "low"
+
+
+def test_cli_calibrate_report_includes_spatial_weighting_and_diagnostics(tmp_path) -> None:
+    import json
+    from eos_sim.cli import main as cli_main
+    from eos_sim.core.recipe_io import save_recipe_json
+
+    recipe = _make_calibration_recipe("cli_diag_rec", rpm=400.0)
+    rec_path = tmp_path / "rec.json"
+    save_recipe_json(rec_path, recipe)
+
+    true_cfg = SimConfig(grid_resolution=28, etching_tau_s=0.08, etching_impingement_bonus=4.0)
+    sim = run_simulation(
+        recipe,
+        MachineConfig.eos(),
+        true_cfg,
+        modules=[EtchingModule(record_keyframes=False)],
+        dt_macro_s=0.1,
+        record_keyframes=False,
+    )
+    prof = sim.module_outputs["etching"].radial_etch_amount
+    valid = np.isfinite(prof.mean)
+    csv_lines = ["radius_mm,value"] + [
+        f"{r},{v}" for r, v in zip(prof.r_centers_mm[valid], prof.mean[valid])
+    ]
+    csv_path = tmp_path / "exp.csv"
+    csv_path.write_text("\n".join(csv_lines), encoding="utf-8")
+    report_path = tmp_path / "report.json"
+
+    rc = cli_main(
+        [
+            "calibrate",
+            "--recipe",
+            str(rec_path),
+            "--exp-csv",
+            str(csv_path),
+            "--target",
+            "etching",
+            "--normalization",
+            "global_scale",
+            "--spatial-weighting",
+            "area",
+            "--params",
+            "etching_impingement_bonus",
+            "--trials",
+            "2",
+            "--workers",
+            "1",
+            "--grid",
+            "28",
+            "--output-report",
+            str(report_path),
+        ]
+    )
+    assert rc == 0
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["spatial_weighting"] == "area"
+    assert "boundary_warnings" in report
+    assert len(report["train_diagnostics"]) == 1
+    diag = report["train_diagnostics"][0]
+    assert "exp_wiwnu_pct" in diag
+    assert "pred_wiwnu_pct" in diag
+    assert [z["zone"] for z in diag["zone_metrics"]] == ["center", "mid", "edge"]
+
+
+def test_downstream_only_parameter_detection() -> None:
+    from eos_sim.calibration import is_downstream_only_parameter_set
+
+    assert is_downstream_only_parameter_set(
+        [
+            TuningParameterSpec("etching_impingement_bonus"),
+            TuningParameterSpec("etching_shear_coeff"),
+            TuningParameterSpec("etching_saturation_thickness_um"),
+        ]
+    ) is True
+    assert is_downstream_only_parameter_set(default_tuning_parameters("pre")) is True
+    assert is_downstream_only_parameter_set(default_tuning_parameters("charging")) is True
+
+    # etching_tau_s couples into ContinuumFilmSolver -> not downstream-only
+    assert is_downstream_only_parameter_set([TuningParameterSpec("etching_tau_s")]) is False
+    assert (
+        is_downstream_only_parameter_set(default_tuning_parameters("etching")) is False
+    )
+
+    # Upstream Thin Film parameters -> not downstream-only
+    assert (
+        is_downstream_only_parameter_set(
+            [
+                TuningParameterSpec("nozzle_impact_radius_mm"),
+                TuningParameterSpec("pre_alpha"),
+            ]
+        )
+        is False
+    )
+    assert is_downstream_only_parameter_set([]) is False
+
+
+def test_downstream_cached_calibration_matches_uncached_parity() -> None:
+    recipe = _make_calibration_recipe("cache_parity", rpm=400.0)
+    machine = MachineConfig.eos()
+    true_cfg = SimConfig(
+        grid_resolution=32,
+        etching_tau_s=0.08,
+        etching_impingement_bonus=4.2,
+        etching_shear_coeff=0.03,
+        edge_exclusion_mm=3.0,
+    )
+    true_res = run_simulation(
+        recipe,
+        machine,
+        true_cfg,
+        modules=[EtchingModule(record_keyframes=False)],
+        dt_macro_s=0.1,
+        record_keyframes=False,
+    )
+    prof = true_res.module_outputs["etching"].radial_etch_amount
+    valid = np.isfinite(prof.mean)
+    entry = CalibrationDatasetEntry(
+        name="cache_parity",
+        recipe=recipe,
+        exp_radius_mm=prof.r_centers_mm[valid],
+        exp_values=prof.mean[valid] * 2.5,
+        split="train",
+        machine_config=machine,
+    )
+    params = [
+        TuningParameterSpec("etching_impingement_bonus", low=1.0, high=8.0),
+        TuningParameterSpec("etching_shear_coeff", low=0.005, high=0.1),
+    ]
+    base_cfg = SimConfig(grid_resolution=32, etching_tau_s=0.08, edge_exclusion_mm=3.0)
+
+    res_cached = run_calibration(
+        [entry],
+        base_cfg,
+        target="etching",
+        parameters=params,
+        normalization="global_scale",
+        n_trials=4,
+        n_workers=1,
+        calibration_grid_resolution=32,
+        dt_macro_s=0.1,
+        seed=17,
+        use_liquid_cache=True,
+    )
+    res_uncached = run_calibration(
+        [entry],
+        base_cfg,
+        target="etching",
+        parameters=params,
+        normalization="global_scale",
+        n_trials=4,
+        n_workers=1,
+        calibration_grid_resolution=32,
+        dt_macro_s=0.1,
+        seed=17,
+        use_liquid_cache=False,
+    )
+
+    assert res_cached.used_liquid_cache is True
+    assert res_uncached.used_liquid_cache is False
+    assert res_cached.best_train_nrmse == pytest.approx(
+        res_uncached.best_train_nrmse, rel=2e-2, abs=1e-2
+    )
+    assert np.allclose(
+        res_cached.train_evaluations[0].pred_raw,
+        res_uncached.train_evaluations[0].pred_raw,
+        rtol=5e-3,
+        atol=1e-4,
+    )
+
+    sens_cached = run_sensitivity_analysis(
+        [entry],
+        base_cfg,
+        target="etching",
+        parameters=params,
+        calibration_grid_resolution=32,
+        dt_macro_s=0.1,
+        use_liquid_cache=True,
+    )
+    assert sens_cached.used_liquid_cache is True
+
+
+def test_etching_tau_s_bypasses_downstream_liquid_cache() -> None:
+    recipe = _make_calibration_recipe("tau_bypass", rpm=400.0)
+    machine = MachineConfig.eos()
+    true_cfg = SimConfig(grid_resolution=28, etching_tau_s=0.08, edge_exclusion_mm=3.0)
+    sim = run_simulation(
+        recipe,
+        machine,
+        true_cfg,
+        modules=[EtchingModule(record_keyframes=False)],
+        dt_macro_s=0.1,
+        record_keyframes=False,
+    )
+    prof = sim.module_outputs["etching"].radial_etch_amount
+    valid = np.isfinite(prof.mean)
+    entry = CalibrationDatasetEntry(
+        name="tau_bypass",
+        recipe=recipe,
+        exp_radius_mm=prof.r_centers_mm[valid],
+        exp_values=prof.mean[valid],
+        split="train",
+        machine_config=machine,
+    )
+    res = run_calibration(
+        [entry],
+        SimConfig(grid_resolution=28, edge_exclusion_mm=3.0),
+        target="etching",
+        parameters=[TuningParameterSpec("etching_tau_s", low=0.04, high=0.2)],
+        n_trials=2,
+        n_workers=1,
+        calibration_grid_resolution=28,
+        dt_macro_s=0.1,
+        use_liquid_cache=True,
+    )
+    assert res.used_liquid_cache is False
+
+
+def test_multiworker_cached_calibration_completes_without_race_conditions() -> None:
+    machine = MachineConfig.eos()
+    r_train = _make_calibration_recipe("mw_train", rpm=300.0)
+    r_val = _make_calibration_recipe("mw_val", rpm=600.0)
+    true_cfg = SimConfig(
+        grid_resolution=28,
+        charging_rpm_factor=5.0,
+        surface_diffusion_coeff=0.2,
+        edge_exclusion_mm=3.0,
+    )
+
+    def _make_entry(rec: Recipe, split: str) -> CalibrationDatasetEntry:
+        sim = run_simulation(
+            rec,
+            machine,
+            true_cfg,
+            modules=[ChargingModule(record_keyframes=False)],
+            dt_macro_s=0.1,
+            record_keyframes=False,
+        )
+        prof = sim.module_outputs["charging"].radial_surface_potential_v
+        valid = np.isfinite(prof.mean)
+        return CalibrationDatasetEntry(
+            name=rec.name,
+            recipe=rec,
+            exp_radius_mm=prof.r_centers_mm[valid],
+            exp_values=prof.mean[valid],
+            split=split,  # type: ignore[arg-type]
+            machine_config=machine,
+        )
+
+    dataset = [_make_entry(r_train, "train"), _make_entry(r_val, "validation")]
+    res = run_calibration(
+        dataset,
+        SimConfig(grid_resolution=28, edge_exclusion_mm=3.0),
+        target="charging",
+        parameters=[
+            TuningParameterSpec("charging_rpm_factor", low=0.5, high=20.0),
+            TuningParameterSpec("surface_diffusion_coeff", low=0.05, high=1.0),
+        ],
+        normalization="global_scale",
+        n_trials=4,
+        n_workers=2,
+        calibration_grid_resolution=28,
+        dt_macro_s=0.1,
+        seed=11,
+        use_liquid_cache=True,
+    )
+    assert res.used_liquid_cache is True
+    assert res.n_trials_completed == 4
+    assert res.best_val_nrmse is not None
+
+
+@pytest.mark.parametrize("bad_dt", [0.0, -0.05, float("nan"), float("inf")])
+def test_liquid_cache_rejects_non_positive_or_non_finite_dt_macro(
+    bad_dt: float, tmp_path
+) -> None:
+    from eos_sim.physics.liquid_cache import LiquidTrajectoryCache
+
+    recipe = _make_calibration_recipe("bad_dt", rpm=300.0)
+    cache = LiquidTrajectoryCache(max_entries=2, cache_dir=tmp_path)
+    try:
+        with pytest.raises(ValueError, match="dt_macro_s"):
+            cache.get_or_compute(
+                recipe,
+                MachineConfig.eos(),
+                SimConfig(grid_resolution=24),
+                grid_resolution=24,
+                dt_macro_s=bad_dt,
+            )
+    finally:
+        cache.clear()
+
+
+def test_liquid_cache_record_keyframes_false_and_atexit_unregister() -> None:
+    import atexit
+    from eos_sim.physics.liquid_cache import LiquidTrajectoryCache
+
+    recipe = _make_calibration_recipe("no_kf", rpm=300.0)
+    cache = LiquidTrajectoryCache(max_entries=2)
+    try:
+        traj = cache.get_or_compute(
+            recipe,
+            MachineConfig.eos(),
+            SimConfig(grid_resolution=24),
+            grid_resolution=24,
+            dt_macro_s=0.1,
+            record_keyframes=False,
+        )
+        assert traj is not None
+        assert traj.keyframes == ()
+    finally:
+        cache.clear()
+        # Re-registering or checking unregister behavior: calling unregister again is a no-op,
+        # and atexit._ncallbacks() should not retain cache.clear.
+        assert not cache.cache_dir.exists()
+        atexit.unregister(cache.clear)
+
+
+def test_compute_spatial_weights_duplicate_radii_splits_annular_weight() -> None:
+    from eos_sim.calibration import compute_spatial_weights
+
+    r_dup = np.array([10.0, 10.0, 20.0, 30.0], dtype=np.float64)
+    w_dup = compute_spatial_weights(r_dup, mode="area")
+    w_uniq = compute_spatial_weights(np.array([10.0, 20.0, 30.0], dtype=np.float64), mode="area")
+    assert float(np.sum(w_dup)) == pytest.approx(1.0, abs=1e-12)
+    assert w_dup[0] > 0.0
+    assert w_dup[0] == pytest.approx(w_dup[1], rel=1e-12)
+    assert w_dup[0] + w_dup[1] == pytest.approx(w_uniq[0], rel=1e-12)
+
+    w_all_same = compute_spatial_weights(np.array([25.0, 25.0, 25.0], dtype=np.float64), mode="area")
+    assert w_all_same.tolist() == pytest.approx([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], rel=1e-12)
+
+
+def test_mean_profile_shift_respects_spatial_weighting() -> None:
+    from eos_sim.calibration.engine import _mean_profile_shift
+    from eos_sim.calibration.models import EntryCalibrationEvaluation
+
+    r_mm = np.array([10.0, 50.0, 100.0, 140.0], dtype=np.float64)
+    base_pred = np.zeros_like(r_mm)
+    inner_shift = np.array([4.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    outer_shift = np.array([0.0, 0.0, 0.0, 4.0], dtype=np.float64)
+
+    def _ev(pred: np.ndarray, sw_mode: str) -> EntryCalibrationEvaluation:
+        return EntryCalibrationEvaluation(
+            entry_name="e",
+            split="train",
+            weight=1.0,
+            r_mm=r_mm,
+            exp_raw=base_pred,
+            pred_raw=pred,
+            exp_eval=base_pred,
+            pred_eval=pred,
+            residuals=pred,
+            rmse=0.0,
+            nrmse=0.0,
+            mae=0.0,
+            r2=1.0,
+            excluded_point_count=0,
+            spatial_weighting=sw_mode,  # type: ignore[arg-type]
+        )
+
+    s_inner_area = _mean_profile_shift([_ev(inner_shift, "area")], [_ev(base_pred, "area")])
+    s_outer_area = _mean_profile_shift([_ev(outer_shift, "area")], [_ev(base_pred, "area")])
+    s_inner_unif = _mean_profile_shift([_ev(inner_shift, "uniform")], [_ev(base_pred, "uniform")])
+    s_outer_unif = _mean_profile_shift([_ev(outer_shift, "uniform")], [_ev(base_pred, "uniform")])
+
+    assert s_outer_area > s_inner_area
+    assert s_outer_unif == pytest.approx(s_inner_unif, rel=1e-12)

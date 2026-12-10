@@ -12,6 +12,8 @@ import numpy as np
 import optuna
 
 from eos_sim.calibration.metrics import (
+    compute_spatial_weights,
+    detect_boundary_hits,
     evaluate_radial_fit,
     prepare_radial_comparison,
     should_use_log_scale,
@@ -21,23 +23,35 @@ from eos_sim.calibration.models import (
     CalibrationDatasetEntry,
     CalibrationResult,
     CalibrationTarget,
+    DEFAULT_NORMALIZATION_MODE,
+    DEFAULT_SPATIAL_WEIGHTING_MODE,
     DatasetSplit,
     EntryCalibrationEvaluation,
     NormalizationMode,
     ParameterSensitivity,
     ResolvedParameterSpec,
     SensitivityReport,
+    SpatialWeightingMode,
     TrialRecord,
     TuningParameterSpec,
+    VALID_NORMALIZATION_MODES,
+    VALID_SPATIAL_WEIGHTING_MODES,
     apply_params_to_sim_config,
     fold_global_scale_into_config,
 )
 from eos_sim.core.config import PARAMETER_REGISTRY, SimConfig
 from eos_sim.core.models import MachineConfig, Recipe
 from eos_sim.core.units import m_to_mm
+from eos_sim.physics.liquid_cache import (
+    LIQUID_CONFIG_FIELDS,
+    LiquidTrajectory,
+    LiquidTrajectoryCache,
+    compute_liquid_cache_key,
+    replay_coupled_modules,
+)
 from eos_sim.physics.pre import PREResult
 from eos_sim.physics.radial import RadialProfile, bin_radial_samples
-from eos_sim.physics.runner import build_coupled_module, run_simulation
+from eos_sim.physics.runner import SimulationResult, build_coupled_module, run_simulation
 
 CORE_PARAMETERS_BY_TARGET: dict[CalibrationTarget, tuple[str, ...]] = {
     "etching": (
@@ -65,7 +79,7 @@ CORE_PARAMETERS_BY_TARGET: dict[CalibrationTarget, tuple[str, ...]] = {
 _PURE_SCALE_PARAMS_BY_TARGET: dict[CalibrationTarget, frozenset[str]] = {
     "etching": frozenset({"etching_global_scale"}),
     "pre": frozenset(),
-    "charging": frozenset({"kpfm_capacitance"}),
+    "charging": frozenset({"kpfm_capacitance", "charging_efficiency"}),
 }
 
 
@@ -80,9 +94,11 @@ class _ResolvedRunContext:
 
 def default_tuning_parameters(
     target: CalibrationTarget,
-    normalization: NormalizationMode = "global_scale",
+    normalization: NormalizationMode = DEFAULT_NORMALIZATION_MODE,
 ) -> list[TuningParameterSpec]:
     """Return the focused set of physically meaningful parameters for a target module."""
+    if normalization not in VALID_NORMALIZATION_MODES:
+        raise ValueError(f"Unsupported normalization mode: {normalization!r}")
     names = CORE_PARAMETERS_BY_TARGET[target]
     if normalization != "none":
         excluded = _PURE_SCALE_PARAMS_BY_TARGET[target]
@@ -212,27 +228,24 @@ def compute_pre_radial_pct_profile(
     )
 
 
-def _run_target_radial_profile(
-    recipe: Recipe,
-    machine: MachineConfig,
+def is_downstream_only_parameter_set(
+    parameters: Sequence[ResolvedParameterSpec | TuningParameterSpec],
+) -> bool:
+    """Return True when every tuned parameter only affects downstream physics modules."""
+    if not parameters:
+        return False
+    return all(
+        spec.name not in LIQUID_CONFIG_FIELDS and spec.name != "grid_resolution"
+        for spec in parameters
+    )
+
+
+def _extract_target_radial_profile(
+    sim_res: SimulationResult,
     sim_config: SimConfig,
     target: CalibrationTarget,
-    dt_macro_s: float | None,
-    initial_film_thickness_um: float,
 ) -> tuple[RadialProfile, float]:
-    modules = [build_coupled_module(target, record_keyframes=False)]
-
-    sim_res = run_simulation(
-        recipe,
-        machine,
-        sim_config,
-        modules=modules,
-        dt_macro_s=dt_macro_s,
-        initial_film_thickness_um=initial_film_thickness_um,
-        record_keyframes=False,
-    )
     wafer_radius_mm = m_to_mm(sim_res.grid.wafer_radius_m)
-
     if target == "etching":
         profile = sim_res.module_outputs["etching"].radial_etch_amount
     elif target == "pre":
@@ -245,8 +258,85 @@ def _run_target_radial_profile(
         )
     else:
         profile = sim_res.module_outputs["charging"].radial_surface_potential_v
-
     return profile, wafer_radius_mm
+
+
+def _run_target_radial_profile(
+    recipe: Recipe,
+    machine: MachineConfig,
+    sim_config: SimConfig,
+    target: CalibrationTarget,
+    dt_macro_s: float | None,
+    initial_film_thickness_um: float,
+    cached_trajectory: LiquidTrajectory | None = None,
+) -> tuple[RadialProfile, float]:
+    if cached_trajectory is not None:
+        sim_res = replay_coupled_modules(
+            cached_trajectory,
+            recipe,
+            sim_config,
+            module_names=(target,),
+            record_keyframes=False,
+        )
+        if sim_res is None:
+            raise RuntimeError(f"Cached replay cancelled/failed for recipe {recipe.name!r}")
+        return _extract_target_radial_profile(sim_res, sim_config, target)
+
+    modules = [build_coupled_module(target, record_keyframes=False)]
+    sim_res = run_simulation(
+        recipe,
+        machine,
+        sim_config,
+        modules=modules,
+        dt_macro_s=dt_macro_s,
+        initial_film_thickness_um=initial_film_thickness_um,
+        record_keyframes=False,
+    )
+    return _extract_target_radial_profile(sim_res, sim_config, target)
+
+
+def _prepopulate_liquid_trajectories(
+    entries: Sequence[CalibrationDatasetEntry],
+    sim_config: SimConfig,
+    default_machine: MachineConfig,
+    *,
+    initial_film_thickness_um: float,
+    dt_macro_s: float | None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[LiquidTrajectoryCache, dict[str, LiquidTrajectory]]:
+    cache = LiquidTrajectoryCache(max_entries=max(4, len(entries)))
+    traj_by_key: dict[str, LiquidTrajectory] = {}
+    try:
+        for entry in entries:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            machine = entry.machine_config if entry.machine_config is not None else default_machine
+            key = compute_liquid_cache_key(
+                entry.recipe,
+                machine,
+                sim_config,
+                grid_resolution=sim_config.grid_resolution,
+                initial_film_thickness_um=initial_film_thickness_um,
+                dt_macro_s=dt_macro_s,
+            )
+            if key in traj_by_key:
+                continue
+            traj = cache.get_or_compute(
+                entry.recipe,
+                machine,
+                sim_config,
+                grid_resolution=sim_config.grid_resolution,
+                initial_film_thickness_um=initial_film_thickness_um,
+                dt_macro_s=dt_macro_s,
+                record_keyframes=False,
+                cancel_event=cancel_event,
+            )
+            if traj is not None:
+                traj_by_key[key] = traj
+    except Exception:
+        cache.clear()
+        raise
+    return cache, traj_by_key
 
 
 def build_synthetic_dataset_entry(
@@ -293,6 +383,44 @@ def _weighted_mean_nrmse(evals: Sequence[EntryCalibrationEvaluation]) -> float:
     return float(sum(e.weight * e.nrmse for e in evals) / total_w)
 
 
+_WORKER_CACHED_TRAJECTORIES: dict[str, LiquidTrajectory] | None = None
+
+
+def _init_worker_liquid_cache(trajs: dict[str, LiquidTrajectory] | None) -> None:
+    """Initialize per-process cached liquid trajectories once at worker startup."""
+    global _WORKER_CACHED_TRAJECTORIES
+    _WORKER_CACHED_TRAJECTORIES = trajs
+
+
+def _filter_cached_trajectories(
+    entries: Sequence[CalibrationDatasetEntry],
+    cached_trajs: dict[str, LiquidTrajectory] | None,
+    sim_config: SimConfig,
+    default_machine: MachineConfig,
+    *,
+    initial_film_thickness_um: float,
+    dt_macro_s: float | None,
+) -> dict[str, LiquidTrajectory] | None:
+    """Return the subset of cached_trajs needed by entries, or None."""
+    if not cached_trajs:
+        return None
+    subset: dict[str, LiquidTrajectory] = {}
+    for entry in entries:
+        machine = entry.machine_config if entry.machine_config is not None else default_machine
+        key = compute_liquid_cache_key(
+            entry.recipe,
+            machine,
+            sim_config,
+            grid_resolution=sim_config.grid_resolution,
+            initial_film_thickness_um=initial_film_thickness_um,
+            dt_macro_s=dt_macro_s,
+        )
+        traj = cached_trajs.get(key)
+        if traj is not None:
+            subset[key] = traj
+    return subset or None
+
+
 def _evaluate_dataset_worker(
     entries: Sequence[CalibrationDatasetEntry],
     sim_config: SimConfig,
@@ -303,11 +431,27 @@ def _evaluate_dataset_worker(
     dt_macro_s: float | None,
     initial_film_thickness_um: float,
     fixed_scale_factor: float | None = None,
+    spatial_weighting: SpatialWeightingMode = DEFAULT_SPATIAL_WEIGHTING_MODE,
+    cached_trajectories: dict[str, LiquidTrajectory] | None = None,
 ) -> tuple[float, list[EntryCalibrationEvaluation], float | None]:
     """Top-level picklable worker evaluating a parameter set across DOE entries."""
+    eff_cached = (
+        cached_trajectories if cached_trajectories is not None else _WORKER_CACHED_TRAJECTORIES
+    )
     profiles: list[tuple[CalibrationDatasetEntry, RadialProfile, float]] = []
     for entry in entries:
         machine = entry.machine_config if entry.machine_config is not None else default_machine
+        cached_traj: LiquidTrajectory | None = None
+        if eff_cached:
+            key = compute_liquid_cache_key(
+                entry.recipe,
+                machine,
+                sim_config,
+                grid_resolution=sim_config.grid_resolution,
+                initial_film_thickness_um=initial_film_thickness_um,
+                dt_macro_s=dt_macro_s,
+            )
+            cached_traj = eff_cached.get(key)
         profile, wafer_radius_mm = _run_target_radial_profile(
             recipe=entry.recipe,
             machine=machine,
@@ -315,15 +459,17 @@ def _evaluate_dataset_worker(
             target=target,
             dt_macro_s=dt_macro_s,
             initial_film_thickness_um=initial_film_thickness_um,
+            cached_trajectory=cached_traj,
         )
         profiles.append((entry, profile, wafer_radius_mm))
 
     scale_factor: float | None = None
     if normalization == "global_scale":
         if fixed_scale_factor is None:
-            pairs = []
+            pairs: list[tuple[np.ndarray, np.ndarray, float]] = []
+            sw_list: list[np.ndarray] = []
             for entry, profile, wafer_radius_mm in profiles:
-                _, exp_raw, pred_raw, _ = prepare_radial_comparison(
+                valid_r, exp_raw, pred_raw, _ = prepare_radial_comparison(
                     r_exp_mm=entry.exp_radius_mm,
                     y_exp_raw=entry.exp_values,
                     sim_profile=profile,
@@ -331,7 +477,8 @@ def _evaluate_dataset_worker(
                     edge_exclusion_mm=edge_exclusion_mm,
                 )
                 pairs.append((exp_raw, pred_raw, entry.weight))
-            scale_factor = solve_global_scale_factor(pairs)
+                sw_list.append(compute_spatial_weights(valid_r, mode=spatial_weighting))
+            scale_factor = solve_global_scale_factor(pairs, spatial_weights=sw_list)
         else:
             scale_factor = float(fixed_scale_factor)
 
@@ -348,6 +495,7 @@ def _evaluate_dataset_worker(
             split=entry.split,
             weight=entry.weight,
             scale_factor=scale_factor,
+            spatial_weighting=spatial_weighting,
         )
         evals.append(ev)
     return _weighted_mean_nrmse(evals), evals, scale_factor
@@ -381,7 +529,8 @@ def _mean_profile_shift(
     weighted_shift = 0.0
     for ep, eb in zip(evals_perturbed, evals_base):
         diff = ep.pred_eval - eb.pred_eval
-        rms_shift = float(math.sqrt(float(np.mean(diff * diff))))
+        sw = compute_spatial_weights(ep.r_mm, mode=ep.spatial_weighting)
+        rms_shift = float(math.sqrt(float(np.sum(sw * (diff * diff)))))
         weighted_shift += ep.weight * rms_shift
         total_w += ep.weight
     return weighted_shift / total_w if total_w > 0.0 else 0.0
@@ -393,7 +542,8 @@ def run_sensitivity_analysis(
     *,
     target: CalibrationTarget = "etching",
     parameters: Sequence[TuningParameterSpec] | None = None,
-    normalization: NormalizationMode = "global_scale",
+    normalization: NormalizationMode = DEFAULT_NORMALIZATION_MODE,
+    spatial_weighting: SpatialWeightingMode = DEFAULT_SPATIAL_WEIGHTING_MODE,
     edge_exclusion_mm: float | None = None,
     default_machine: MachineConfig | None = None,
     n_workers: int = 1,
@@ -401,11 +551,14 @@ def run_sensitivity_analysis(
     dt_macro_s: float | None = None,
     initial_film_thickness_um: float = 0.0,
     pre_seed: int | None = None,
+    use_liquid_cache: bool = True,
     cancel_event: threading.Event | None = None,
 ) -> SensitivityReport:
     """Perform One-at-a-Time (OAT) parameter sensitivity screening on training entries."""
     if n_workers < 1:
         raise ValueError(f"n_workers must be >= 1, got {n_workers}")
+    if spatial_weighting not in VALID_SPATIAL_WEIGHTING_MODES:
+        raise ValueError(f"Unsupported spatial weighting mode: {spatial_weighting!r}")
     train_entries = [e for e in dataset if e.split == "train"]
     if not train_entries:
         raise ValueError("Sensitivity analysis requires at least one 'train' entry in dataset")
@@ -423,99 +576,139 @@ def run_sensitivity_analysis(
         base_config, ctx.baseline_params, ctx, calibration_grid_resolution
     )
 
-    base_loss, base_evals, _ = _evaluate_dataset_worker(
-        train_entries,
-        base_cfg,
-        ctx.machine,
-        target,
-        normalization,
-        ctx.edge_exclusion_mm,
-        dt_macro_s,
-        initial_film_thickness_um,
-    )
+    liquid_cache: LiquidTrajectoryCache | None = None
+    cached_trajs: dict[str, LiquidTrajectory] | None = None
+    if use_liquid_cache and is_downstream_only_parameter_set(ctx.resolved_params):
+        liquid_cache, cached_trajs = _prepopulate_liquid_trajectories(
+            train_entries,
+            base_cfg,
+            ctx.machine,
+            initial_film_thickness_um=initial_film_thickness_um,
+            dt_macro_s=dt_macro_s,
+            cancel_event=cancel_event,
+        )
 
-    probe_jobs: list[tuple[ResolvedParameterSpec, float, float, SimConfig, SimConfig]] = []
-    for spec in ctx.resolved_params:
-        val_lo, val_hi = _oat_perturbation_values(spec)
-        params_lo = dict(ctx.baseline_params)
-        params_lo[spec.name] = val_lo
-        params_hi = dict(ctx.baseline_params)
-        params_hi[spec.name] = val_hi
+    try:
+        base_loss, base_evals, _ = _evaluate_dataset_worker(
+            train_entries,
+            base_cfg,
+            ctx.machine,
+            target,
+            normalization,
+            ctx.edge_exclusion_mm,
+            dt_macro_s,
+            initial_film_thickness_um,
+            spatial_weighting=spatial_weighting,
+            cached_trajectories=cached_trajs,
+        )
 
-        cfg_lo = _make_trial_config(base_config, params_lo, ctx, calibration_grid_resolution)
-        cfg_hi = _make_trial_config(base_config, params_hi, ctx, calibration_grid_resolution)
-        probe_jobs.append((spec, val_lo, val_hi, cfg_lo, cfg_hi))
+        probe_jobs: list[tuple[ResolvedParameterSpec, float, float, SimConfig, SimConfig]] = []
+        for spec in ctx.resolved_params:
+            val_lo, val_hi = _oat_perturbation_values(spec)
+            params_lo = dict(ctx.baseline_params)
+            params_lo[spec.name] = val_lo
+            params_hi = dict(ctx.baseline_params)
+            params_hi[spec.name] = val_hi
 
-    probe_results: list[
-        tuple[
-            tuple[float, list[EntryCalibrationEvaluation], float | None],
-            tuple[float, list[EntryCalibrationEvaluation], float | None],
-        ]
-    ] = []
+            cfg_lo = _make_trial_config(base_config, params_lo, ctx, calibration_grid_resolution)
+            cfg_hi = _make_trial_config(base_config, params_hi, ctx, calibration_grid_resolution)
+            probe_jobs.append((spec, val_lo, val_hi, cfg_lo, cfg_hi))
 
-    if n_workers == 1:
-        for _, _, _, cfg_lo, cfg_hi in probe_jobs:
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            res_lo = _evaluate_dataset_worker(
-                train_entries,
-                cfg_lo,
-                ctx.machine,
-                target,
-                normalization,
-                ctx.edge_exclusion_mm,
-                dt_macro_s,
-                initial_film_thickness_um,
-            )
-            res_hi = _evaluate_dataset_worker(
-                train_entries,
-                cfg_hi,
-                ctx.machine,
-                target,
-                normalization,
-                ctx.edge_exclusion_mm,
-                dt_macro_s,
-                initial_film_thickness_um,
-            )
-            probe_results.append((res_lo, res_hi))
-    else:
-        with ProcessPoolExecutor(max_workers=n_workers) as pool:
-            futures = []
+        probe_results: list[
+            tuple[
+                tuple[float, list[EntryCalibrationEvaluation], float | None],
+                tuple[float, list[EntryCalibrationEvaluation], float | None],
+            ]
+        ] = []
+
+        if n_workers == 1:
             for _, _, _, cfg_lo, cfg_hi in probe_jobs:
                 if cancel_event is not None and cancel_event.is_set():
                     break
-                futures.append(
-                    (
-                        pool.submit(
-                            _evaluate_dataset_worker,
-                            train_entries,
-                            cfg_lo,
-                            ctx.machine,
-                            target,
-                            normalization,
-                            ctx.edge_exclusion_mm,
-                            dt_macro_s,
-                            initial_film_thickness_um,
-                        ),
-                        pool.submit(
-                            _evaluate_dataset_worker,
-                            train_entries,
-                            cfg_hi,
-                            ctx.machine,
-                            target,
-                            normalization,
-                            ctx.edge_exclusion_mm,
-                            dt_macro_s,
-                            initial_film_thickness_um,
-                        ),
-                    )
+                res_lo = _evaluate_dataset_worker(
+                    train_entries,
+                    cfg_lo,
+                    ctx.machine,
+                    target,
+                    normalization,
+                    ctx.edge_exclusion_mm,
+                    dt_macro_s,
+                    initial_film_thickness_um,
+                    spatial_weighting=spatial_weighting,
+                    cached_trajectories=cached_trajs,
                 )
-            for f_lo, f_hi in futures:
-                if cancel_event is not None and cancel_event.is_set():
-                    f_lo.cancel()
-                    f_hi.cancel()
-                    continue
-                probe_results.append((f_lo.result(), f_hi.result()))
+                res_hi = _evaluate_dataset_worker(
+                    train_entries,
+                    cfg_hi,
+                    ctx.machine,
+                    target,
+                    normalization,
+                    ctx.edge_exclusion_mm,
+                    dt_macro_s,
+                    initial_film_thickness_um,
+                    spatial_weighting=spatial_weighting,
+                    cached_trajectories=cached_trajs,
+                )
+                probe_results.append((res_lo, res_hi))
+        else:
+            train_cached_trajs = _filter_cached_trajectories(
+                train_entries,
+                cached_trajs,
+                base_cfg,
+                ctx.machine,
+                initial_film_thickness_um=initial_film_thickness_um,
+                dt_macro_s=dt_macro_s,
+            )
+            with ProcessPoolExecutor(
+                max_workers=n_workers,
+                initializer=_init_worker_liquid_cache,
+                initargs=(train_cached_trajs,),
+            ) as pool:
+                futures = []
+                for _, _, _, cfg_lo, cfg_hi in probe_jobs:
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    futures.append(
+                        (
+                            pool.submit(
+                                _evaluate_dataset_worker,
+                                train_entries,
+                                cfg_lo,
+                                ctx.machine,
+                                target,
+                                normalization,
+                                ctx.edge_exclusion_mm,
+                                dt_macro_s,
+                                initial_film_thickness_um,
+                                None,
+                                spatial_weighting,
+                                None,
+                            ),
+                            pool.submit(
+                                _evaluate_dataset_worker,
+                                train_entries,
+                                cfg_hi,
+                                ctx.machine,
+                                target,
+                                normalization,
+                                ctx.edge_exclusion_mm,
+                                dt_macro_s,
+                                initial_film_thickness_um,
+                                None,
+                                spatial_weighting,
+                                None,
+                            ),
+                        )
+                    )
+                for f_lo, f_hi in futures:
+                    if cancel_event is not None and cancel_event.is_set():
+                        f_lo.cancel()
+                        f_hi.cancel()
+                        continue
+                    probe_results.append((f_lo.result(), f_hi.result()))
+    finally:
+        if liquid_cache is not None:
+            liquid_cache.clear()
 
     raw_items: list[ParameterSensitivity] = []
     for (spec, val_lo, val_hi, _, _), ((loss_lo, evals_lo, _), (loss_hi, evals_hi, _)) in zip(
@@ -553,6 +746,8 @@ def run_sensitivity_analysis(
         edge_exclusion_mm=ctx.edge_exclusion_mm,
         baseline_loss=base_loss,
         items=ranked_items,
+        spatial_weighting=spatial_weighting,
+        used_liquid_cache=bool(cached_trajs),
     )
 
 
@@ -587,7 +782,8 @@ def run_calibration(
     *,
     target: CalibrationTarget = "etching",
     parameters: Sequence[TuningParameterSpec] | None = None,
-    normalization: NormalizationMode = "global_scale",
+    normalization: NormalizationMode = DEFAULT_NORMALIZATION_MODE,
+    spatial_weighting: SpatialWeightingMode = DEFAULT_SPATIAL_WEIGHTING_MODE,
     edge_exclusion_mm: float | None = None,
     default_machine: MachineConfig | None = None,
     n_trials: int = 20,
@@ -597,6 +793,7 @@ def run_calibration(
     initial_film_thickness_um: float = 0.0,
     seed: int = 42,
     pre_seed: int | None = None,
+    use_liquid_cache: bool = True,
     progress_callback: Callable[[int, int, float], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> CalibrationResult:
@@ -605,6 +802,8 @@ def run_calibration(
         raise ValueError(f"n_trials must be >= 1, got {n_trials}")
     if n_workers < 1:
         raise ValueError(f"n_workers must be >= 1, got {n_workers}")
+    if spatial_weighting not in VALID_SPATIAL_WEIGHTING_MODES:
+        raise ValueError(f"Unsupported spatial weighting mode: {spatial_weighting!r}")
 
     train_entries = [e for e in dataset if e.split == "train"]
     val_entries = [e for e in dataset if e.split == "validation"]
@@ -623,19 +822,22 @@ def run_calibration(
     base_eval_cfg = _make_trial_config(
         base_config, ctx.baseline_params, ctx, calibration_grid_resolution
     )
-    baseline_train_nrmse, baseline_train_evals, baseline_k_star = _evaluate_dataset_worker(
-        train_entries,
-        base_eval_cfg,
-        ctx.machine,
-        target,
-        normalization,
-        ctx.edge_exclusion_mm,
-        dt_macro_s,
-        initial_film_thickness_um,
-    )
-    if val_entries:
-        baseline_val_nrmse_val, baseline_val_evals, _ = _evaluate_dataset_worker(
-            val_entries,
+
+    liquid_cache: LiquidTrajectoryCache | None = None
+    cached_trajs: dict[str, LiquidTrajectory] | None = None
+    if use_liquid_cache and is_downstream_only_parameter_set(ctx.resolved_params):
+        liquid_cache, cached_trajs = _prepopulate_liquid_trajectories(
+            train_entries + val_entries,
+            base_eval_cfg,
+            ctx.machine,
+            initial_film_thickness_um=initial_film_thickness_um,
+            dt_macro_s=dt_macro_s,
+            cancel_event=cancel_event,
+        )
+
+    try:
+        baseline_train_nrmse, baseline_train_evals, baseline_k_star = _evaluate_dataset_worker(
+            train_entries,
             base_eval_cfg,
             ctx.machine,
             target,
@@ -643,137 +845,157 @@ def run_calibration(
             ctx.edge_exclusion_mm,
             dt_macro_s,
             initial_film_thickness_um,
-            fixed_scale_factor=baseline_k_star,
+            spatial_weighting=spatial_weighting,
+            cached_trajectories=cached_trajs,
         )
-        baseline_val_nrmse: float | None = baseline_val_nrmse_val
-    else:
-        baseline_val_nrmse = None
-        baseline_val_evals = []
-
-    optuna.logging.set_verbosity(optuna.logging.WARNING)
-    sampler = optuna.samplers.TPESampler(seed=seed)
-    study = optuna.create_study(direction="minimize", sampler=sampler)
-    study.enqueue_trial(
-        {
-            spec.name: (
-                int(round(spec.baseline_value))
-                if spec.param_type == "int"
-                else spec.baseline_value
-            )
-            for spec in ctx.resolved_params
-        }
-    )
-
-    trial_history: list[TrialRecord] = []
-    best_so_far = float("inf")
-
-    def _ask_trial_config() -> tuple[optuna.trial.Trial, dict[str, float], SimConfig]:
-        trial = study.ask()
-        params = _suggest_params(trial, ctx.resolved_params)
-        trial_cfg = _make_trial_config(base_config, params, ctx, calibration_grid_resolution)
-        return trial, params, trial_cfg
-
-    def _record_trial(
-        trial: optuna.trial.Trial, params: dict[str, float], loss: float
-    ) -> None:
-        nonlocal best_so_far
-        study.tell(trial, loss)
-        best_so_far = min(best_so_far, loss)
-        trial_history.append(
-            TrialRecord(
-                trial_number=trial.number,
-                params=params,
-                train_loss=loss,
-                best_so_far=best_so_far,
-            )
-        )
-        if progress_callback is not None:
-            progress_callback(len(trial_history), n_trials, best_so_far)
-
-    if n_workers == 1:
-        for _ in range(n_trials):
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            trial, params, trial_cfg = _ask_trial_config()
-            loss, _, _ = _evaluate_dataset_worker(
-                train_entries,
-                trial_cfg,
+        if val_entries:
+            baseline_val_nrmse_val, baseline_val_evals, _ = _evaluate_dataset_worker(
+                val_entries,
+                base_eval_cfg,
                 ctx.machine,
                 target,
                 normalization,
                 ctx.edge_exclusion_mm,
                 dt_macro_s,
                 initial_film_thickness_um,
+                fixed_scale_factor=baseline_k_star,
+                spatial_weighting=spatial_weighting,
+                cached_trajectories=cached_trajs,
             )
-            _record_trial(trial, params, loss)
-    else:
-        in_flight: dict[
-            Future[tuple[float, list[EntryCalibrationEvaluation], float | None]],
-            tuple[optuna.trial.Trial, dict[str, float]],
-        ] = {}
-        submitted = 0
+            baseline_val_nrmse: float | None = baseline_val_nrmse_val
+        else:
+            baseline_val_nrmse = None
+            baseline_val_evals = []
 
-        def _submit_next(pool: ProcessPoolExecutor) -> None:
-            nonlocal submitted
-            trial, params, trial_cfg = _ask_trial_config()
-            fut = pool.submit(
-                _evaluate_dataset_worker,
-                train_entries,
-                trial_cfg,
-                ctx.machine,
-                target,
-                normalization,
-                ctx.edge_exclusion_mm,
-                dt_macro_s,
-                initial_film_thickness_um,
+        optuna.logging.set_verbosity(optuna.logging.WARNING)
+        sampler = optuna.samplers.TPESampler(seed=seed)
+        study = optuna.create_study(direction="minimize", sampler=sampler)
+        study.enqueue_trial(
+            {
+                spec.name: (
+                    int(round(spec.baseline_value))
+                    if spec.param_type == "int"
+                    else spec.baseline_value
+                )
+                for spec in ctx.resolved_params
+            }
+        )
+
+        trial_history: list[TrialRecord] = []
+        best_so_far = float("inf")
+
+        def _ask_trial_config() -> tuple[optuna.trial.Trial, dict[str, float], SimConfig]:
+            trial = study.ask()
+            params = _suggest_params(trial, ctx.resolved_params)
+            trial_cfg = _make_trial_config(base_config, params, ctx, calibration_grid_resolution)
+            return trial, params, trial_cfg
+
+        def _record_trial(
+            trial: optuna.trial.Trial, params: dict[str, float], loss: float
+        ) -> None:
+            nonlocal best_so_far
+            study.tell(trial, loss)
+            best_so_far = min(best_so_far, loss)
+            trial_history.append(
+                TrialRecord(
+                    trial_number=trial.number,
+                    params=params,
+                    train_loss=loss,
+                    best_so_far=best_so_far,
+                )
             )
-            in_flight[fut] = (trial, params)
-            submitted += 1
+            if progress_callback is not None:
+                progress_callback(len(trial_history), n_trials, best_so_far)
 
-        with ProcessPoolExecutor(max_workers=n_workers) as pool:
-            while submitted < n_trials and len(in_flight) < n_workers:
+        if n_workers == 1:
+            for _ in range(n_trials):
                 if cancel_event is not None and cancel_event.is_set():
                     break
-                _submit_next(pool)
-            while in_flight:
-                if cancel_event is not None and cancel_event.is_set():
-                    for fut in list(in_flight):
-                        if fut.cancel():
-                            in_flight.pop(fut, None)
-                    if not in_flight:
+                trial, params, trial_cfg = _ask_trial_config()
+                loss, _, _ = _evaluate_dataset_worker(
+                    train_entries,
+                    trial_cfg,
+                    ctx.machine,
+                    target,
+                    normalization,
+                    ctx.edge_exclusion_mm,
+                    dt_macro_s,
+                    initial_film_thickness_um,
+                    spatial_weighting=spatial_weighting,
+                    cached_trajectories=cached_trajs,
+                )
+                _record_trial(trial, params, loss)
+        else:
+            in_flight: dict[
+                Future[tuple[float, list[EntryCalibrationEvaluation], float | None]],
+                tuple[optuna.trial.Trial, dict[str, float]],
+            ] = {}
+            submitted = 0
+
+            def _submit_next(pool: ProcessPoolExecutor) -> None:
+                nonlocal submitted
+                trial, params, trial_cfg = _ask_trial_config()
+                fut = pool.submit(
+                    _evaluate_dataset_worker,
+                    train_entries,
+                    trial_cfg,
+                    ctx.machine,
+                    target,
+                    normalization,
+                    ctx.edge_exclusion_mm,
+                    dt_macro_s,
+                    initial_film_thickness_um,
+                    None,
+                    spatial_weighting,
+                    None,
+                )
+                in_flight[fut] = (trial, params)
+                submitted += 1
+
+            train_cached_trajs = _filter_cached_trajectories(
+                train_entries,
+                cached_trajs,
+                base_eval_cfg,
+                ctx.machine,
+                initial_film_thickness_um=initial_film_thickness_um,
+                dt_macro_s=dt_macro_s,
+            )
+            with ProcessPoolExecutor(
+                max_workers=n_workers,
+                initializer=_init_worker_liquid_cache,
+                initargs=(train_cached_trajs,),
+            ) as pool:
+                while submitted < n_trials and len(in_flight) < n_workers:
+                    if cancel_event is not None and cancel_event.is_set():
                         break
-                done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
-                for fut in done:
-                    trial, params = in_flight.pop(fut)
-                    loss, _, _ = fut.result()
-                    _record_trial(trial, params, loss)
-                    if submitted < n_trials and not (
-                        cancel_event is not None and cancel_event.is_set()
-                    ):
-                        _submit_next(pool)
+                    _submit_next(pool)
+                while in_flight:
+                    if cancel_event is not None and cancel_event.is_set():
+                        for fut in list(in_flight):
+                            if fut.cancel():
+                                in_flight.pop(fut, None)
+                        if not in_flight:
+                            break
+                    done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        trial, params = in_flight.pop(fut)
+                        loss, _, _ = fut.result()
+                        _record_trial(trial, params, loss)
+                        if submitted < n_trials and not (
+                            cancel_event is not None and cancel_event.is_set()
+                        ):
+                            _submit_next(pool)
 
-    best_params: dict[str, float] = (
-        {spec.name: float(study.best_params[spec.name]) for spec in ctx.resolved_params}
-        if trial_history
-        else dict(ctx.baseline_params)
-    )
-    best_eval_cfg = _make_trial_config(
-        base_config, best_params, ctx, calibration_grid_resolution
-    )
-    best_train_nrmse, best_train_evals, best_k_star = _evaluate_dataset_worker(
-        train_entries,
-        best_eval_cfg,
-        ctx.machine,
-        target,
-        normalization,
-        ctx.edge_exclusion_mm,
-        dt_macro_s,
-        initial_film_thickness_um,
-    )
-
-    if val_entries:
-        best_val_nrmse_val, best_val_evals, _ = _evaluate_dataset_worker(
-            val_entries,
+        best_params: dict[str, float] = (
+            {spec.name: float(study.best_params[spec.name]) for spec in ctx.resolved_params}
+            if trial_history
+            else dict(ctx.baseline_params)
+        )
+        best_eval_cfg = _make_trial_config(
+            base_config, best_params, ctx, calibration_grid_resolution
+        )
+        best_train_nrmse, best_train_evals, best_k_star = _evaluate_dataset_worker(
+            train_entries,
             best_eval_cfg,
             ctx.machine,
             target,
@@ -781,18 +1003,38 @@ def run_calibration(
             ctx.edge_exclusion_mm,
             dt_macro_s,
             initial_film_thickness_um,
-            fixed_scale_factor=best_k_star,
+            spatial_weighting=spatial_weighting,
+            cached_trajectories=cached_trajs,
         )
-        best_val_nrmse: float | None = best_val_nrmse_val
-    else:
-        best_val_nrmse = None
-        best_val_evals = []
+
+        if val_entries:
+            best_val_nrmse_val, best_val_evals, _ = _evaluate_dataset_worker(
+                val_entries,
+                best_eval_cfg,
+                ctx.machine,
+                target,
+                normalization,
+                ctx.edge_exclusion_mm,
+                dt_macro_s,
+                initial_film_thickness_um,
+                fixed_scale_factor=best_k_star,
+                spatial_weighting=spatial_weighting,
+                cached_trajectories=cached_trajs,
+            )
+            best_val_nrmse: float | None = best_val_nrmse_val
+        else:
+            best_val_nrmse = None
+            best_val_evals = []
+    finally:
+        if liquid_cache is not None:
+            liquid_cache.clear()
 
     best_config_user_res = fold_global_scale_into_config(
         _make_trial_config(base_config, best_params, ctx, None),
         target,
         best_k_star,
     )
+    boundary_warnings = detect_boundary_hits(ctx.resolved_params, best_params)
 
     return CalibrationResult(
         target=target,
@@ -815,4 +1057,7 @@ def run_calibration(
         n_trials_completed=len(trial_history),
         n_workers=n_workers,
         global_scale_factor=best_k_star,
+        spatial_weighting=spatial_weighting,
+        boundary_warnings=boundary_warnings,
+        used_liquid_cache=bool(cached_trajs),
     )

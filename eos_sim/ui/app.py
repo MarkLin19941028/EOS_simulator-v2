@@ -28,8 +28,10 @@ from eos_sim.calibration import (
     DatasetSplit,
     NormalizationMode,
     SensitivityReport,
+    SpatialWeightingMode,
     TuningParameterSpec,
     build_synthetic_dataset_entry,
+    default_tuning_parameters,
     parse_experimental_curve_csv,
     should_use_log_scale,
 )
@@ -1522,7 +1524,7 @@ def _render_autotuner_page() -> None:
     cal_mgr = get_calibration_manager()
 
     # 1. Calibration Settings Bar
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4, c5 = st.columns(5)
     target_labels: dict[str, CalibrationTarget] = {
         "Etching Amount": "etching",
         "Particle Removal (PRE%)": "pre",
@@ -1541,6 +1543,13 @@ def _render_autotuner_page() -> None:
         norm_label = st.selectbox("Curve Normalization", options=list(norm_labels.keys()), index=0)
         normalization = norm_labels[norm_label]
     with c3:
+        sw_labels: dict[str, SpatialWeightingMode] = {
+            "Area-Weighted (r dr)": "area",
+            "Uniform (Point-by-Point)": "uniform",
+        }
+        sw_label = st.selectbox("Spatial Weighting", options=list(sw_labels.keys()), index=0)
+        spatial_weighting = sw_labels[sw_label]
+    with c4:
         edge_excl_mm = float(
             st.number_input(
                 "Edge Exclusion (mm)",
@@ -1550,7 +1559,7 @@ def _render_autotuner_page() -> None:
                 step=0.5,
             )
         )
-    with c4:
+    with c5:
         cal_grid_res = st.number_input(
             "Calibration Grid Resolution",
             min_value=24,
@@ -1697,19 +1706,19 @@ def _render_autotuner_page() -> None:
     # 3. Core Physics Parameters & Bounds
     st.subheader("2. Core Shape Parameters & Search Space")
     candidate_names = list(CORE_PARAMETERS_BY_TARGET[target])
+    default_enabled_names = {
+        spec.name for spec in default_tuning_parameters(target, normalization=normalization)
+    }
     selected_specs: list[TuningParameterSpec] = []
     for pname in candidate_names:
         meta = PARAMETER_REGISTRY[pname]
-        default_enabled = not (
-            normalization != "none"
-            and pname in ("etching_global_scale", "kpfm_capacitance")
-        )
+        default_enabled = pname in default_enabled_names
         p1, p2, p3, p4 = st.columns([1.6, 1.0, 1.0, 0.9])
         with p1:
             enabled = st.checkbox(
                 f"{meta.label} ({pname})",
                 value=default_enabled,
-                key=f"cal_en_{target}_{pname}",
+                key=f"cal_en_{target}_{normalization}_{pname}",
                 help=meta.description,
             )
         with p2:
@@ -1757,6 +1766,7 @@ def _render_autotuner_page() -> None:
                 target=target,
                 parameters=selected_specs,
                 normalization=normalization,
+                spatial_weighting=spatial_weighting,
                 edge_exclusion_mm=edge_excl_mm,
                 default_machine=machine,
                 n_workers=n_workers,
@@ -1779,6 +1789,7 @@ def _render_autotuner_page() -> None:
                 target=target,
                 parameters=selected_specs,
                 normalization=normalization,
+                spatial_weighting=spatial_weighting,
                 edge_exclusion_mm=edge_excl_mm,
                 default_machine=machine,
                 n_trials=n_trials,
@@ -1876,6 +1887,14 @@ def _render_autotuner_page() -> None:
         mean_r2 = float(np.mean([ev.r2 for ev in cal_result.train_evaluations]))
         k4.metric("Train Mean R²", f"{mean_r2:.4f}")
 
+        if cal_result.boundary_warnings:
+            for bw in cal_result.boundary_warnings:
+                st.warning(
+                    f"Parameter `{bw.parameter_name}` hit its {bw.bound_side} search bound "
+                    f"(value={bw.value:.4g}, bound={bw.bound_value:.4g}, "
+                    f"distance={bw.relative_distance * 100.0:.2f}%)."
+                )
+
         if st.button("Apply Best Parameters to Active Config", type="primary"):
             st.session_state.sim_config = cal_result.apply_to_config(st.session_state.sim_config)
             st.success("Applied calibrated best parameters to active SimConfig!")
@@ -1894,6 +1913,7 @@ def _render_autotuner_page() -> None:
         ]
         st.dataframe(pd.DataFrame(param_rows), use_container_width=True, hide_index=True)
 
+        all_evals = list(cal_result.train_evaluations) + list(cal_result.validation_evaluations)
         eval_rows = [
             {
                 "Entry": ev.entry_name,
@@ -1903,10 +1923,30 @@ def _render_autotuner_page() -> None:
                 "Edge Excluded": ev.excluded_point_count,
                 "NRMSE": ev.nrmse,
                 "R²": ev.r2,
+                "Exp WIWNU%": ev.exp_wiwnu_pct,
+                "Pred WIWNU%": ev.pred_wiwnu_pct,
+                "ΔWIWNU (pp)": ev.wiwnu_delta_pct,
             }
-            for ev in list(cal_result.train_evaluations) + list(cal_result.validation_evaluations)
+            for ev in all_evals
         ]
         st.dataframe(pd.DataFrame(eval_rows), use_container_width=True, hide_index=True)
+
+        zone_rows = [
+            {
+                "Entry": ev.entry_name,
+                "Split": ev.split,
+                "Zone": zm.zone.capitalize(),
+                "Radius (mm)": f"{zm.r_min_mm:.1f}–{zm.r_max_mm:.1f}",
+                "Points": zm.point_count,
+                "Zone NRMSE": zm.nrmse,
+                "Mean Bias": zm.mean_bias,
+            }
+            for ev in all_evals
+            for zm in ev.zone_metrics
+        ]
+        if zone_rows:
+            st.markdown("**Center / Mid / Edge Zone Error Breakdown**")
+            st.dataframe(pd.DataFrame(zone_rows), use_container_width=True, hide_index=True)
 
         t_fit, t_res, t_hist = st.tabs(
             ["Radial Fit (Exp vs Pred)", "Residual Diagnostics", "Optimization History"]

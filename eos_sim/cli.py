@@ -5,13 +5,18 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 import json
+import math
 from pathlib import Path
 from typing import Any, Sequence
 
 from eos_sim.calibration import (
     CalibrationDatasetEntry,
     CalibrationTarget,
+    DEFAULT_NORMALIZATION_MODE,
+    DEFAULT_SPATIAL_WEIGHTING_MODE,
+    EntryCalibrationEvaluation,
     NormalizationMode,
+    SpatialWeightingMode,
     TuningParameterSpec,
     parse_experimental_curve_csv,
     run_calibration,
@@ -224,12 +229,41 @@ def _load_calibration_dataset(
     return entries, (first_machine or MachineConfig.eos()), (first_cfg or SimConfig())
 
 
+def _sanitize_json_float(val: float) -> float | None:
+    return float(val) if math.isfinite(val) else None
+
+
+def _entry_diagnostic_dict(ev: EntryCalibrationEvaluation) -> dict[str, Any]:
+    return {
+        "entry_name": ev.entry_name,
+        "split": ev.split,
+        "weight": ev.weight,
+        "nrmse": _sanitize_json_float(ev.nrmse),
+        "r2": _sanitize_json_float(ev.r2),
+        "exp_wiwnu_pct": _sanitize_json_float(ev.exp_wiwnu_pct),
+        "pred_wiwnu_pct": _sanitize_json_float(ev.pred_wiwnu_pct),
+        "wiwnu_delta_pct": _sanitize_json_float(ev.wiwnu_delta_pct),
+        "zone_metrics": [
+            {
+                "zone": z.zone,
+                "r_min_mm": z.r_min_mm,
+                "r_max_mm": z.r_max_mm,
+                "point_count": z.point_count,
+                "nrmse": _sanitize_json_float(z.nrmse),
+                "mean_bias": _sanitize_json_float(z.mean_bias),
+            }
+            for z in ev.zone_metrics
+        ],
+    }
+
+
 def _cmd_calibrate(args: argparse.Namespace) -> int:
     machine_override = _resolve_machine_override(args.machine)
     entries, default_machine, base_cfg = _load_calibration_dataset(args, machine_override)
 
     target: CalibrationTarget = args.target
     normalization: NormalizationMode = args.normalization
+    spatial_weighting: SpatialWeightingMode = args.spatial_weighting
     params: list[TuningParameterSpec] | None = None
     if args.params:
         params = [
@@ -246,6 +280,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
             target=target,
             parameters=params,
             normalization=normalization,
+            spatial_weighting=spatial_weighting,
             edge_exclusion_mm=args.edge_exclusion_mm,
             default_machine=default_machine,
             n_workers=int(args.workers),
@@ -260,6 +295,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         target=target,
         parameters=params,
         normalization=normalization,
+        spatial_weighting=spatial_weighting,
         edge_exclusion_mm=args.edge_exclusion_mm,
         default_machine=default_machine,
         n_trials=int(args.trials),
@@ -278,6 +314,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     payload: dict[str, Any] = {
         "target": result.target,
         "normalization": result.normalization,
+        "spatial_weighting": result.spatial_weighting,
         "global_scale_factor": result.global_scale_factor,
         "edge_exclusion_mm": result.edge_exclusion_mm,
         "used_pre_seed": result.used_pre_seed,
@@ -286,6 +323,11 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         "baseline_val_nrmse": result.baseline_val_nrmse,
         "best_val_nrmse": result.best_val_nrmse,
         "best_params": result.best_params,
+        "boundary_warnings": [asdict(w) for w in result.boundary_warnings],
+        "train_diagnostics": [_entry_diagnostic_dict(ev) for ev in result.train_evaluations],
+        "validation_diagnostics": [
+            _entry_diagnostic_dict(ev) for ev in result.validation_evaluations
+        ],
         "n_trials_completed": result.n_trials_completed,
         "sensitivity": sensitivity_items,
     }
@@ -331,7 +373,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument(
         "--normalization",
         choices=["global_scale", "mean", "minmax", "none"],
-        default="global_scale",
+        default=DEFAULT_NORMALIZATION_MODE,
+    )
+    p_cal.add_argument(
+        "--spatial-weighting",
+        choices=["area", "uniform"],
+        default=DEFAULT_SPATIAL_WEIGHTING_MODE,
     )
     p_cal.add_argument("--edge-exclusion-mm", type=float, default=None)
     p_cal.add_argument("--params", type=str, default=None, help="Comma-separated tuning parameter names")

@@ -14,7 +14,18 @@ from eos_sim.core.models import MachineConfig, Recipe
 
 CalibrationTarget = Literal["etching", "pre", "charging"]
 NormalizationMode = Literal["global_scale", "mean", "minmax", "none"]
+SpatialWeightingMode = Literal["area", "uniform"]
 DatasetSplit = Literal["train", "validation"]
+ZoneName = Literal["center", "mid", "edge"]
+BoundarySide = Literal["low", "high"]
+VALID_NORMALIZATION_MODES: tuple[NormalizationMode, ...] = ("global_scale", "mean", "minmax", "none")
+DEFAULT_NORMALIZATION_MODE: NormalizationMode = "global_scale"
+VALID_SPATIAL_WEIGHTING_MODES: tuple[SpatialWeightingMode, ...] = ("area", "uniform")
+DEFAULT_SPATIAL_WEIGHTING_MODE: SpatialWeightingMode = "area"
+_GLOBAL_SCALE_FIELD_BY_TARGET: dict[CalibrationTarget, tuple[str, bool]] = {
+    "etching": ("etching_global_scale", False),
+    "charging": ("kpfm_capacitance", True),
+}
 
 
 def apply_params_to_sim_config(
@@ -42,12 +53,15 @@ def fold_global_scale_into_config(
         or global_scale_factor <= 0.0
     ):
         return config
+    spec = _GLOBAL_SCALE_FIELD_BY_TARGET.get(target)
+    if spec is None:
+        return config
+    field_name, is_inverse = spec
     k_star = float(global_scale_factor)
-    if target == "etching":
-        return replace(config, etching_global_scale=float(config.etching_global_scale) * k_star)
-    if target == "charging":
-        return replace(config, kpfm_capacitance=float(config.kpfm_capacitance) / k_star)
-    return config
+    base_val = float(getattr(config, field_name))
+    new_val = base_val / k_star if is_inverse else base_val * k_star
+    updates: dict[str, Any] = {field_name: new_val}
+    return replace(config, **updates)
 
 
 @dataclass(frozen=True)
@@ -112,6 +126,29 @@ class CalibrationDatasetEntry:
 
 
 @dataclass(frozen=True)
+class ZoneErrorMetric:
+    """Radial zone error breakdown (Center / Mid / Edge) for one evaluated curve."""
+
+    zone: ZoneName
+    r_min_mm: float
+    r_max_mm: float
+    point_count: int
+    nrmse: float
+    mean_bias: float
+
+
+@dataclass(frozen=True)
+class BoundaryHitWarning:
+    """Warning emitted when a calibrated parameter lands near a search bound."""
+
+    parameter_name: str
+    value: float
+    bound_side: BoundarySide
+    bound_value: float
+    relative_distance: float
+
+
+@dataclass(frozen=True)
 class EntryCalibrationEvaluation:
     """Per-entry radial fit evaluation and residuals after edge exclusion and normalization."""
 
@@ -129,6 +166,11 @@ class EntryCalibrationEvaluation:
     mae: float
     r2: float
     excluded_point_count: int
+    spatial_weighting: SpatialWeightingMode = DEFAULT_SPATIAL_WEIGHTING_MODE
+    exp_wiwnu_pct: float = math.nan
+    pred_wiwnu_pct: float = math.nan
+    wiwnu_delta_pct: float = math.nan
+    zone_metrics: tuple[ZoneErrorMetric, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -167,6 +209,8 @@ class SensitivityReport:
     edge_exclusion_mm: float
     baseline_loss: float
     items: tuple[ParameterSensitivity, ...]
+    spatial_weighting: SpatialWeightingMode = DEFAULT_SPATIAL_WEIGHTING_MODE
+    used_liquid_cache: bool = False
 
 
 @dataclass(frozen=True)
@@ -193,15 +237,17 @@ class CalibrationResult:
     n_trials_completed: int
     n_workers: int
     global_scale_factor: float | None = None
+    spatial_weighting: SpatialWeightingMode = DEFAULT_SPATIAL_WEIGHTING_MODE
+    boundary_warnings: tuple[BoundaryHitWarning, ...] = ()
+    used_liquid_cache: bool = False
 
     def apply_to_config(self, config: SimConfig) -> SimConfig:
         """Return a copy of config with calibrated best_params and folded global scale applied."""
         updated = apply_params_to_sim_config(config, self.best_params)
         if self.normalization == "global_scale" and self.global_scale_factor is not None:
-            if self.target == "etching":
-                updated = replace(
-                    updated, etching_global_scale=float(self.best_config.etching_global_scale)
-                )
-            elif self.target == "charging":
-                updated = replace(updated, kpfm_capacitance=float(self.best_config.kpfm_capacitance))
+            spec = _GLOBAL_SCALE_FIELD_BY_TARGET.get(self.target)
+            if spec is not None:
+                field_name, _ = spec
+                updates: dict[str, Any] = {field_name: float(getattr(self.best_config, field_name))}
+                updated = replace(updated, **updates)
         return updated

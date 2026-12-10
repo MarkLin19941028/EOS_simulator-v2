@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 import gc
 import hashlib
 import json
+import math
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -68,6 +70,7 @@ _LIQUID_CONFIG_FIELDS: tuple[str, ...] = (
     "dry_out_threshold_pct",
     "etching_tau_s",
 )
+LIQUID_CONFIG_FIELDS: frozenset[str] = frozenset(_LIQUID_CONFIG_FIELDS)
 
 
 def compute_liquid_cache_key(
@@ -78,6 +81,7 @@ def compute_liquid_cache_key(
     grid_resolution: int,
     initial_film_thickness_um: float = 0.0,
     initial_freshness: float = 0.0,
+    dt_macro_s: float | None = None,
 ) -> str:
     """Compute a deterministic hash key covering only Liquid/Kinematics inputs."""
     cfg_subset = {name: getattr(sim_config, name) for name in _LIQUID_CONFIG_FIELDS}
@@ -88,6 +92,7 @@ def compute_liquid_cache_key(
         "grid_resolution": int(grid_resolution),
         "initial_film_thickness_um": float(initial_film_thickness_um),
         "initial_freshness": float(initial_freshness),
+        "dt_macro_s": None if dt_macro_s is None else float(dt_macro_s),
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:24]
@@ -257,6 +262,8 @@ def _compute_trajectory_process_worker(
     initial_freshness: float,
     cancel_flag_path: Path | None,
     progress_file_path: Path | None,
+    dt_macro_s: float | None = None,
+    record_keyframes: bool = True,
 ) -> LiquidTrajectory | None:
     """ProcessPool worker executing ContinuumFilmSolver without Numba thread contention."""
     cancel_ev = _FileCancelEvent(cancel_flag_path) if cancel_flag_path is not None else None
@@ -278,6 +285,8 @@ def _compute_trajectory_process_worker(
         grid_resolution=grid_resolution,
         initial_film_thickness_um=initial_film_thickness_um,
         initial_freshness=initial_freshness,
+        dt_macro_s=dt_macro_s,
+        record_keyframes=record_keyframes,
         cancel_event=cancel_ev,
         on_progress=_on_prog if progress_file_path is not None else None,
     )
@@ -350,8 +359,10 @@ class LiquidTrajectoryCache:
             self._entries.clear()
         for entry in entries:
             entry.close_and_unlink()
-        if self._owns_dir and self._dir.exists():
-            shutil.rmtree(self._dir, ignore_errors=True)
+        if self._owns_dir:
+            atexit.unregister(self.clear)
+            if self._dir.exists():
+                shutil.rmtree(self._dir, ignore_errors=True)
 
     def get_or_compute(
         self,
@@ -362,6 +373,8 @@ class LiquidTrajectoryCache:
         grid_resolution: int,
         initial_film_thickness_um: float = 0.0,
         initial_freshness: float = 0.0,
+        dt_macro_s: float | None = None,
+        record_keyframes: bool = True,
         force: bool = False,
         cancel_event: threading.Event | None = None,
         on_progress: Callable[[float], None] | None = None,
@@ -374,6 +387,7 @@ class LiquidTrajectoryCache:
             grid_resolution=grid_resolution,
             initial_film_thickness_um=initial_film_thickness_um,
             initial_freshness=initial_freshness,
+            dt_macro_s=dt_macro_s,
         )
 
         wait_flight: _InFlightBuild | None = None
@@ -425,6 +439,8 @@ class LiquidTrajectoryCache:
                     initial_freshness,
                     cancel_flag_path,
                     progress_path if on_progress is not None else None,
+                    dt_macro_s,
+                    record_keyframes,
                 )
                 last_p = -1.0
                 while not fut.done():
@@ -462,6 +478,8 @@ class LiquidTrajectoryCache:
                     grid_resolution=grid_resolution,
                     initial_film_thickness_um=initial_film_thickness_um,
                     initial_freshness=initial_freshness,
+                    dt_macro_s=dt_macro_s,
+                    record_keyframes=record_keyframes,
                     cancel_event=cancel_event,
                     on_progress=on_progress,
                 )
@@ -513,6 +531,8 @@ def _compute_and_store_trajectory(
     grid_resolution: int,
     initial_film_thickness_um: float,
     initial_freshness: float,
+    dt_macro_s: float | None = None,
+    record_keyframes: bool = True,
     cancel_event: Any | None,
     on_progress: Callable[[float], None] | None,
 ) -> LiquidTrajectory | None:
@@ -522,7 +542,13 @@ def _compute_and_store_trajectory(
     gn = max(24, int(grid_resolution))
     cfg_si = sim_config.to_si()
     machine_si = machine_config.to_si()
-    macro_dt = 1.0 / max(1.0, float(sim_config.output_fps))
+    macro_dt = (
+        float(dt_macro_s)
+        if dt_macro_s is not None
+        else (1.0 / max(1.0, float(sim_config.output_fps)))
+    )
+    if not math.isfinite(macro_dt) or macro_dt <= 0.0:
+        raise ValueError(f"dt_macro_s must be finite and > 0, got {macro_dt}")
 
     grid = build_wafer_grid(resolution=gn, wafer_radius_m=machine_si.wafer.radius_m)
     timeline = build_kinematics_timeline(recipe, machine_config, sim_config)
@@ -542,9 +568,10 @@ def _compute_and_store_trajectory(
 
     keyframes: list[FilmKeyframe] = []
     keyframe_interval = 1.0 / max(1.0e-6, float(sim_config.keyframe_fps))
-    kf_0 = _make_keyframe(kin_0, film_0, front_r_0)
-    keyframes.append(kf_0)
     next_keyframe_t = keyframe_interval
+    if record_keyframes:
+        kf_0 = _make_keyframe(kin_0, film_0, front_r_0)
+        keyframes.append(kf_0)
 
     ts_time: list[float] = [0.0]
     ts_rpm: list[float] = [kin_0.rpm]
@@ -573,93 +600,108 @@ def _compute_and_store_trajectory(
     step_buf = np.empty((5, gn, gn), dtype=np.float32)
 
     memmap_path.parent.mkdir(parents=True, exist_ok=True)
-    with memmap_path.open("wb") as fh:
-        def _on_substep(
-            sub_t_end: float,
-            sub_dt_s: float,
-            film_sub: FilmSolverState,
-            kin_sub: KinematicsState,
-        ) -> None:
-            dry_tracker.update(sub_t_end, kin_sub, film_sub.wet_coverage_pct)
-            step_buf[0] = film_sub.h_m
-            step_buf[1] = film_sub.ux_m_s
-            step_buf[2] = film_sub.uy_m_s
-            step_buf[3] = film_sub.tau_w_pa
-            step_buf[4] = film_sub.c
-            fh.write(step_buf.tobytes())
-            substep_meta.append(
-                LiquidSubstepMeta(
-                    t_end_s=float(sub_t_end),
-                    dt_s=float(sub_dt_s),
-                    state=kin_sub.state,
-                    process_index=int(kin_sub.process_index),
-                    active_arm_id=int(kin_sub.active_arm_id),
-                    is_spraying=bool(kin_sub.is_spraying),
-                    flow_rate_ml_min=float(kin_sub.flow_rate_ml_min),
-                    flow_rate_m3_s=float(kin_sub.flow_rate_m3_s),
-                    rpm=float(kin_sub.rpm),
-                    omega_rad_s=float(kin_sub.omega_rad_s),
-                    wafer_angle_rad=float(kin_sub.wafer_angle_rad),
-                    nozzle_pos_chamber_mm=_point_tuple_from_arr(kin_sub.nozzle_pos_chamber_mm),
-                    nozzle_pos_wafer_mm=_point_tuple_from_arr(kin_sub.nozzle_pos_wafer_mm),
-                    nozzle_speed_mms=float(kin_sub.nozzle_speed_mms),
-                    step_label=str(kin_sub.step_label),
-                    fluid_idx=_intern_fluid(kin_sub.fluid),
-                    wet_coverage_pct=float(film_sub.wet_coverage_pct),
-                    remaining_volume_m3=float(film_sub.remaining_volume_m3),
+    write_path = memmap_path.with_name(f".{memmap_path.name}.{os.getpid()}.tmp")
+    cancelled = False
+    try:
+        with write_path.open("wb") as fh:
+            def _on_substep(
+                sub_t_end: float,
+                sub_dt_s: float,
+                film_sub: FilmSolverState,
+                kin_sub: KinematicsState,
+            ) -> None:
+                dry_tracker.update(sub_t_end, kin_sub, film_sub.wet_coverage_pct)
+                step_buf[0] = film_sub.h_m
+                step_buf[1] = film_sub.ux_m_s
+                step_buf[2] = film_sub.uy_m_s
+                step_buf[3] = film_sub.tau_w_pa
+                step_buf[4] = film_sub.c
+                fh.write(step_buf.tobytes())
+                substep_meta.append(
+                    LiquidSubstepMeta(
+                        t_end_s=float(sub_t_end),
+                        dt_s=float(sub_dt_s),
+                        state=kin_sub.state,
+                        process_index=int(kin_sub.process_index),
+                        active_arm_id=int(kin_sub.active_arm_id),
+                        is_spraying=bool(kin_sub.is_spraying),
+                        flow_rate_ml_min=float(kin_sub.flow_rate_ml_min),
+                        flow_rate_m3_s=float(kin_sub.flow_rate_m3_s),
+                        rpm=float(kin_sub.rpm),
+                        omega_rad_s=float(kin_sub.omega_rad_s),
+                        wafer_angle_rad=float(kin_sub.wafer_angle_rad),
+                        nozzle_pos_chamber_mm=_point_tuple_from_arr(kin_sub.nozzle_pos_chamber_mm),
+                        nozzle_pos_wafer_mm=_point_tuple_from_arr(kin_sub.nozzle_pos_wafer_mm),
+                        nozzle_speed_mms=float(kin_sub.nozzle_speed_mms),
+                        step_label=str(kin_sub.step_label),
+                        fluid_idx=_intern_fluid(kin_sub.fluid),
+                        wet_coverage_pct=float(film_sub.wet_coverage_pct),
+                        remaining_volume_m3=float(film_sub.remaining_volume_m3),
+                    )
                 )
-            )
 
-        t_cursor = 0.0
-        last_prog_frac = -1.0
-        while t_cursor < total_t - 1.0e-12:
-            if cancel_event is not None and cancel_event.is_set():
-                return None
-            step_dt = min(macro_dt, total_t - t_cursor)
-            kin_cur = step_film_interval(
-                solver,
-                timeline,
-                fluid_cache,
-                t_cursor,
-                step_dt,
-                sigma_m=cfg_si.nozzle_impact_radius_m,
-                max_dt_s=_KINEMATIC_SUBSTEP_MAX_DT_S,
-                max_dtheta_rad=_KINEMATIC_SUBSTEP_MAX_DTHETA_RAD,
-                max_substeps=_MAX_KINEMATIC_SUBSTEPS,
-                track_chemistry=True,
-                update_derived=True,
-                cancel_event=cancel_event,
-                on_substep=_on_substep,
-            )
-            if kin_cur is None:
-                return None
+            t_cursor = 0.0
+            last_prog_frac = -1.0
+            while t_cursor < total_t - 1.0e-12:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    return None
+                step_dt = min(macro_dt, total_t - t_cursor)
+                kin_cur = step_film_interval(
+                    solver,
+                    timeline,
+                    fluid_cache,
+                    t_cursor,
+                    step_dt,
+                    sigma_m=cfg_si.nozzle_impact_radius_m,
+                    max_dt_s=_KINEMATIC_SUBSTEP_MAX_DT_S,
+                    max_dtheta_rad=_KINEMATIC_SUBSTEP_MAX_DTHETA_RAD,
+                    max_substeps=_MAX_KINEMATIC_SUBSTEPS,
+                    track_chemistry=True,
+                    update_derived=True,
+                    cancel_event=cancel_event,
+                    on_substep=_on_substep,
+                )
+                if kin_cur is None:
+                    cancelled = True
+                    return None
 
-            t_cursor += step_dt
-            film_cur = solver.state()
+                t_cursor += step_dt
+                film_cur = solver.state()
 
-            is_final_step = t_cursor >= total_t - 1.0e-12
-            need_log = t_cursor + 1.0e-12 >= next_log_t or is_final_step
-            need_kf = t_cursor + 1.0e-12 >= next_keyframe_t or is_final_step
-            if need_log or need_kf:
-                _, front_r_cur = compute_dry_out_front(film_cur.wet_mask, grid)
-                if need_log:
-                    ts_time.append(t_cursor)
-                    ts_rpm.append(kin_cur.rpm)
-                    ts_wet_pct.append(film_cur.wet_coverage_pct)
-                    ts_front_r.append(front_r_cur)
-                    ts_mean_um.append(_mean_wafer_thickness_um(film_cur, grid))
-                    while next_log_t <= t_cursor + 1.0e-12:
-                        next_log_t += float(sim_config.report_log_interval_s)
-                if need_kf:
-                    keyframes.append(_make_keyframe(kin_cur, film_cur, front_r_cur))
-                    while next_keyframe_t <= t_cursor + 1.0e-12:
-                        next_keyframe_t += keyframe_interval
+                is_final_step = t_cursor >= total_t - 1.0e-12
+                need_log = t_cursor + 1.0e-12 >= next_log_t or is_final_step
+                need_kf = record_keyframes and (
+                    t_cursor + 1.0e-12 >= next_keyframe_t or is_final_step
+                )
+                if need_log or need_kf:
+                    _, front_r_cur = compute_dry_out_front(film_cur.wet_mask, grid)
+                    if need_log:
+                        ts_time.append(t_cursor)
+                        ts_rpm.append(kin_cur.rpm)
+                        ts_wet_pct.append(film_cur.wet_coverage_pct)
+                        ts_front_r.append(front_r_cur)
+                        ts_mean_um.append(_mean_wafer_thickness_um(film_cur, grid))
+                        while next_log_t <= t_cursor + 1.0e-12:
+                            next_log_t += float(sim_config.report_log_interval_s)
+                    if need_kf:
+                        keyframes.append(_make_keyframe(kin_cur, film_cur, front_r_cur))
+                        while next_keyframe_t <= t_cursor + 1.0e-12:
+                            next_keyframe_t += keyframe_interval
 
-            if on_progress is not None and total_t > 0.0:
-                frac = max(0.0, min(1.0, t_cursor / total_t))
-                if frac - last_prog_frac >= 0.02 or is_final_step:
-                    on_progress(frac)
-                    last_prog_frac = frac
+                if on_progress is not None and total_t > 0.0:
+                    frac = max(0.0, min(1.0, t_cursor / total_t))
+                    if frac - last_prog_frac >= 0.02 or is_final_step:
+                        on_progress(frac)
+                        last_prog_frac = frac
+        if not cancelled:
+            os.replace(write_path, memmap_path)
+    finally:
+        if write_path.exists():
+            try:
+                write_path.unlink()
+            except OSError:
+                pass
 
     if on_progress is not None:
         on_progress(1.0)

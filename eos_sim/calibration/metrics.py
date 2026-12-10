@@ -9,13 +9,29 @@ import numpy as np
 from numpy.typing import NDArray
 
 from eos_sim.calibration.models import (
+    BoundaryHitWarning,
+    DEFAULT_SPATIAL_WEIGHTING_MODE,
     DatasetSplit,
     EntryCalibrationEvaluation,
     NormalizationMode,
+    ResolvedParameterSpec,
+    SpatialWeightingMode,
+    VALID_SPATIAL_WEIGHTING_MODES,
+    ZoneErrorMetric,
+    ZoneName,
 )
 from eos_sim.physics.radial import RadialProfile
 
 _ZERO_EPS = 1.0e-12
+_SQ_ZERO_EPS = 1.0e-30
+
+
+def _validate_positive_finite(value: float, name: str) -> float:
+    """Validate that a numeric parameter is finite and strictly positive."""
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0, got {value}")
+    return val
 
 
 def should_use_log_scale(low: float, high: float, meta_log_scale: bool = False) -> bool:
@@ -79,22 +95,199 @@ def normalize_curve(values: NDArray[np.float64], mode: NormalizationMode) -> NDA
     raise ValueError(f"Unsupported normalization mode: {mode!r}")
 
 
+def compute_spatial_weights(
+    r_mm: NDArray[np.float64],
+    mode: SpatialWeightingMode = DEFAULT_SPATIAL_WEIGHTING_MODE,
+) -> NDArray[np.float64]:
+    """Compute normalized radial weights for 'area' (annular r dr) or 'uniform' mode."""
+    if mode not in VALID_SPATIAL_WEIGHTING_MODES:
+        raise ValueError(f"Unsupported spatial weighting mode: {mode!r}")
+    r_arr = np.asarray(r_mm, dtype=np.float64)
+    if r_arr.ndim != 1 or r_arr.size == 0:
+        raise ValueError(f"r_mm must be a non-empty 1D array, got shape {r_arr.shape}")
+    n = r_arr.size
+    if mode == "uniform" or n == 1:
+        return np.full(n, 1.0 / float(n), dtype=np.float64)
+
+    uniq_r, inv_idx, counts = np.unique(r_arr, return_inverse=True, return_counts=True)
+    if uniq_r.size == 1:
+        return np.full(n, 1.0 / float(n), dtype=np.float64)
+
+    mids = 0.5 * (uniq_r[:-1] + uniq_r[1:])
+    r_left = np.empty(uniq_r.size, dtype=np.float64)
+    r_left[0] = max(0.0, uniq_r[0] - 0.5 * (uniq_r[1] - uniq_r[0]))
+    r_left[1:] = mids
+    r_right = np.empty(uniq_r.size, dtype=np.float64)
+    r_right[:-1] = mids
+    r_right[-1] = uniq_r[-1] + 0.5 * (uniq_r[-1] - uniq_r[-2])
+    w_uniq = np.maximum(0.0, r_right * r_right - r_left * r_left)
+    total = float(np.sum(w_uniq))
+    if not math.isfinite(total) or total <= _ZERO_EPS:
+        return np.full(n, 1.0 / float(n), dtype=np.float64)
+    w_uniq /= total
+    return (w_uniq / counts.astype(np.float64))[inv_idx]
+
+
+def compute_wiwnu_pct(values: NDArray[np.float64]) -> float:
+    """Compute Within-Wafer Non-Uniformity (%) as (max - min) / (2 * |mean|) * 100."""
+    arr = np.asarray(values, dtype=np.float64)
+    vals = arr[np.isfinite(arr)]
+    if vals.size == 0:
+        return math.nan
+    mean_val = float(np.mean(vals))
+    range_val = float(np.max(vals) - np.min(vals))
+    if range_val <= _ZERO_EPS:
+        return 0.0
+    if abs(mean_val) <= _ZERO_EPS:
+        return math.nan
+    return float((range_val / (2.0 * abs(mean_val))) * 100.0)
+
+
+def compute_zone_error_metrics(
+    r_mm: NDArray[np.float64],
+    residuals: NDArray[np.float64],
+    denom: float,
+    wafer_radius_mm: float,
+    edge_exclusion_mm: float,
+    normalization: NormalizationMode,
+    spatial_weights: NDArray[np.float64],
+) -> tuple[ZoneErrorMetric, ...]:
+    """Compute Center / Mid / Edge radial zone NRMSE and signed mean bias."""
+    valid_radius_mm = max(0.0, float(wafer_radius_mm) - float(edge_exclusion_mm))
+    r_third = valid_radius_mm / 3.0
+    zone_defs: tuple[tuple[ZoneName, float, float, NDArray[np.bool_]], ...] = (
+        ("center", 0.0, r_third, r_mm <= r_third + 1.0e-9),
+        ("mid", r_third, 2.0 * r_third, (r_mm > r_third + 1.0e-9) & (r_mm <= 2.0 * r_third + 1.0e-9)),
+        ("edge", 2.0 * r_third, valid_radius_mm, r_mm > 2.0 * r_third + 1.0e-9),
+    )
+    metrics: list[ZoneErrorMetric] = []
+    for zone_name, r_min, r_max, mask in zone_defs:
+        count = int(np.count_nonzero(mask))
+        if count == 0:
+            metrics.append(
+                ZoneErrorMetric(
+                    zone=zone_name,
+                    r_min_mm=r_min,
+                    r_max_mm=r_max,
+                    point_count=0,
+                    nrmse=math.nan,
+                    mean_bias=math.nan,
+                )
+            )
+            continue
+        res_z = residuals[mask]
+        sw_raw = spatial_weights[mask]
+        sw_sum = float(np.sum(sw_raw))
+        sw_z = sw_raw / sw_sum if sw_sum > _ZERO_EPS else np.full(count, 1.0 / float(count), dtype=np.float64)
+        zone_rmse = float(math.sqrt(float(np.sum(sw_z * (res_z * res_z)))))
+        zone_nrmse = zone_rmse if normalization in ("mean", "minmax") else zone_rmse / denom
+        mean_bias = float(np.sum(sw_z * res_z))
+        metrics.append(
+            ZoneErrorMetric(
+                zone=zone_name,
+                r_min_mm=r_min,
+                r_max_mm=r_max,
+                point_count=count,
+                nrmse=zone_nrmse,
+                mean_bias=mean_bias,
+            )
+        )
+    return tuple(metrics)
+
+
+def detect_boundary_hits(
+    resolved_parameters: Sequence[ResolvedParameterSpec],
+    best_params: dict[str, float],
+    *,
+    tolerance_frac: float = 0.02,
+) -> tuple[BoundaryHitWarning, ...]:
+    """Flag calibrated parameters lying within tolerance_frac of low or high search bounds."""
+    if tolerance_frac < 0.0 or tolerance_frac >= 0.5:
+        raise ValueError(f"tolerance_frac must be in [0, 0.5), got {tolerance_frac}")
+    warnings: list[BoundaryHitWarning] = []
+    for spec in resolved_parameters:
+        if spec.name not in best_params:
+            continue
+        val = float(best_params[spec.name])
+        if not math.isfinite(val):
+            continue
+        if spec.use_log_scale and spec.low > 0.0 and spec.high > spec.low and val > 0.0:
+            log_lo = math.log10(spec.low)
+            log_hi = math.log10(spec.high)
+            pos = (math.log10(val) - log_lo) / (log_hi - log_lo)
+        else:
+            pos = (val - spec.low) / (spec.high - spec.low)
+        dist_low = max(0.0, pos)
+        dist_high = max(0.0, 1.0 - pos)
+        if dist_low <= tolerance_frac:
+            warnings.append(
+                BoundaryHitWarning(
+                    parameter_name=spec.name,
+                    value=val,
+                    bound_side="low",
+                    bound_value=spec.low,
+                    relative_distance=float(dist_low),
+                )
+            )
+        elif dist_high <= tolerance_frac:
+            warnings.append(
+                BoundaryHitWarning(
+                    parameter_name=spec.name,
+                    value=val,
+                    bound_side="high",
+                    bound_value=spec.high,
+                    relative_distance=float(dist_high),
+                )
+            )
+    return tuple(warnings)
+
+
 def solve_global_scale_factor(
     pairs: Sequence[tuple[NDArray[np.float64], NDArray[np.float64], float]],
+    *,
+    spatial_weights: Sequence[NDArray[np.float64] | None] | None = None,
 ) -> float:
     """Solve shared least-squares scale factor K* across weighted (exp, pred, weight) entries."""
+    if spatial_weights is not None and len(spatial_weights) != len(pairs):
+        raise ValueError(
+            f"spatial_weights length ({len(spatial_weights)}) must match pairs ({len(pairs)})"
+        )
     numer = 0.0
     denom = 0.0
-    for exp_arr, pred_arr, weight in pairs:
-        w = float(weight)
+    for idx, (exp_arr, pred_arr, weight) in enumerate(pairs):
+        w = _validate_positive_finite(weight, "weight")
         exp_f = np.asarray(exp_arr, dtype=np.float64)
         pred_f = np.asarray(pred_arr, dtype=np.float64)
-        numer += w * float(np.mean(pred_f * exp_f))
-        denom += w * float(np.mean(pred_f * pred_f))
-    if denom <= _ZERO_EPS:
+        if exp_f.ndim != 1 or pred_f.ndim != 1 or exp_f.shape != pred_f.shape or exp_f.size == 0:
+            raise ValueError(
+                f"exp and pred must be non-empty 1D arrays of matching shape, "
+                f"got {exp_f.shape} and {pred_f.shape}"
+            )
+        finite = np.isfinite(exp_f) & np.isfinite(pred_f)
+        if not np.any(finite):
+            continue
+        exp_valid = exp_f[finite]
+        pred_valid = pred_f[finite]
+        sw_entry = spatial_weights[idx] if spatial_weights is not None else None
+        if sw_entry is not None:
+            sw_arr = np.asarray(sw_entry, dtype=np.float64)
+            if sw_arr.shape != exp_f.shape:
+                raise ValueError(
+                    f"spatial_weights[{idx}] shape {sw_arr.shape} does not match exp shape {exp_f.shape}"
+                )
+            sw_valid = np.maximum(0.0, sw_arr[finite])
+            sw_sum = float(np.sum(sw_valid))
+            if sw_sum > _ZERO_EPS:
+                sw_norm = sw_valid / sw_sum
+                numer += w * float(np.sum(sw_norm * pred_valid * exp_valid))
+                denom += w * float(np.sum(sw_norm * pred_valid * pred_valid))
+                continue
+        numer += w * float(np.mean(pred_valid * exp_valid))
+        denom += w * float(np.mean(pred_valid * pred_valid))
+    if denom <= _SQ_ZERO_EPS:
         return 1.0
     k_star = numer / denom
-    if not math.isfinite(k_star) or k_star <= _ZERO_EPS:
+    if not math.isfinite(k_star) or k_star <= 0.0:
         return 1.0
     return float(k_star)
 
@@ -139,6 +332,7 @@ def evaluate_radial_fit(
     split: DatasetSplit = "train",
     weight: float = 1.0,
     scale_factor: float | None = None,
+    spatial_weighting: SpatialWeightingMode = DEFAULT_SPATIAL_WEIGHTING_MODE,
 ) -> EntryCalibrationEvaluation:
     """Evaluate radial fit between an experimental curve and a simulated RadialProfile."""
     valid_r, exp_raw, pred_raw, excluded_count = prepare_radial_comparison(
@@ -148,12 +342,13 @@ def evaluate_radial_fit(
         wafer_radius_mm=wafer_radius_mm,
         edge_exclusion_mm=edge_exclusion_mm,
     )
+    sw = compute_spatial_weights(valid_r, mode=spatial_weighting)
 
     if normalization == "global_scale":
         eff_scale = (
-            solve_global_scale_factor([(exp_raw, pred_raw, weight)])
+            solve_global_scale_factor([(exp_raw, pred_raw, weight)], spatial_weights=[sw])
             if scale_factor is None
-            else float(scale_factor)
+            else _validate_positive_finite(scale_factor, "scale_factor")
         )
         exp_eval = exp_raw.copy()
         pred_eval = pred_raw * eff_scale
@@ -162,22 +357,44 @@ def evaluate_radial_fit(
         pred_eval = normalize_curve(pred_raw, normalization)
 
     residuals = pred_eval - exp_eval
-    rmse = float(math.sqrt(float(np.mean(residuals * residuals))))
-    mae = float(np.mean(np.abs(residuals)))
+    rmse = float(math.sqrt(float(np.sum(sw * (residuals * residuals)))))
+    mae = float(np.sum(sw * np.abs(residuals)))
 
     if normalization in ("mean", "minmax"):
+        denom = 1.0
         nrmse = rmse
     else:
-        denom = max(float(np.mean(np.abs(exp_raw))), float(np.std(exp_raw)), _ZERO_EPS)
+        w_abs_mean = float(np.sum(sw * np.abs(exp_raw)))
+        w_mean_raw = float(np.sum(sw * exp_raw))
+        w_std = float(math.sqrt(max(0.0, float(np.sum(sw * ((exp_raw - w_mean_raw) ** 2))))))
+        denom = max(w_abs_mean, w_std, _ZERO_EPS)
         nrmse = rmse / denom
 
-    ss_res = float(np.sum(residuals * residuals))
-    exp_centered = exp_eval - float(np.mean(exp_eval))
-    ss_tot = float(np.sum(exp_centered * exp_centered))
+    ss_res = float(np.sum(sw * (residuals * residuals)))
+    exp_w_mean = float(np.sum(sw * exp_eval))
+    exp_centered = exp_eval - exp_w_mean
+    ss_tot = float(np.sum(sw * (exp_centered * exp_centered)))
     if ss_tot <= _ZERO_EPS:
         r2 = 1.0 if ss_res <= _ZERO_EPS else 0.0
     else:
         r2 = 1.0 - (ss_res / ss_tot)
+
+    exp_wiwnu_pct = compute_wiwnu_pct(exp_raw)
+    pred_wiwnu_pct = compute_wiwnu_pct(pred_raw)
+    wiwnu_delta_pct = (
+        pred_wiwnu_pct - exp_wiwnu_pct
+        if math.isfinite(exp_wiwnu_pct) and math.isfinite(pred_wiwnu_pct)
+        else math.nan
+    )
+    zone_metrics = compute_zone_error_metrics(
+        valid_r,
+        residuals,
+        denom,
+        wafer_radius_mm=wafer_radius_mm,
+        edge_exclusion_mm=edge_exclusion_mm,
+        normalization=normalization,
+        spatial_weights=sw,
+    )
 
     return EntryCalibrationEvaluation(
         entry_name=entry_name,
@@ -194,6 +411,11 @@ def evaluate_radial_fit(
         mae=mae,
         r2=r2,
         excluded_point_count=excluded_count,
+        spatial_weighting=spatial_weighting,
+        exp_wiwnu_pct=exp_wiwnu_pct,
+        pred_wiwnu_pct=pred_wiwnu_pct,
+        wiwnu_delta_pct=wiwnu_delta_pct,
+        zone_metrics=zone_metrics,
     )
 
 

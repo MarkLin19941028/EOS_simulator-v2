@@ -62,6 +62,7 @@ Canonical vocabulary, definitions, and unit conventions for `eos_sim` (v2). All 
 ### Calibration & Optimization
 
 - **DOE Calibration (AutoTuner v2)**: Multi-recipe parameter estimation workflow fitting physical parameters simultaneously against multiple experimental datasets (split into Train and Validation recipes).
+- **Global Scale-Invariant Calibration (`global_scale` / $K^*$)**: Default DOE normalization mode solving a single shared least-squares scale factor $K^*$ across all `train` entries to preserve cross-recipe amplitude ratios while analytically folding $K^*$ back into the target's physical scale parameter (`etching_global_scale` or `kpfm_capacitance`).
 - **Log-scale Search Space**: Optuna sampling with `log=True` for parameters spanning multiple orders of magnitude (e.g., conductivity, capacitance).
 - **Normalized RMSE / $R^2$**: Scale-invariant goodness-of-fit metrics over the valid wafer radius (excluding Edge Exclusion).
 
