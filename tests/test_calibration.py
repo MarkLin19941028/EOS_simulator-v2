@@ -1503,8 +1503,8 @@ def test_bin_count_weighting_suppresses_center_pre_step_noise(
         dt_macro_s=0.1,
         seed=7,
     )
-    # Call order: baseline (False), 2 trials (True, True), final best (False)
-    assert recorded_flags == [False, True, True, False]
+    # Call order: 2 trials (True, True), baseline (False), final best (False)
+    assert recorded_flags == [True, True, False, False]
 
     recorded_flags.clear()
     run_sensitivity_analysis(
@@ -1817,3 +1817,586 @@ def test_cli_calibrate_report_includes_identifiability_and_underdetermined(tmp_p
         assert item["status"] == "insufficient_trials"
         assert item["normalized_range"] is None
         assert item["normalized_iqr"] is None
+
+
+def test_calibration_dataset_entry_optional_target() -> None:
+    recipe = _make_calibration_recipe("opt_target", rpm=400.0)
+    r_mm = np.array([10.0, 50.0, 100.0], dtype=np.float64)
+    vals = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+
+    e_none = CalibrationDatasetEntry(
+        name="e_none", recipe=recipe, exp_radius_mm=r_mm, exp_values=vals
+    )
+    assert e_none.target is None
+
+    for tgt in ("etching", "pre", "charging"):
+        e_tgt = CalibrationDatasetEntry(
+            name=f"e_{tgt}",
+            recipe=recipe,
+            exp_radius_mm=r_mm,
+            exp_values=vals,
+            target=tgt,  # type: ignore[arg-type]
+        )
+        assert e_tgt.target == tgt
+
+    with pytest.raises(ValueError, match="target"):
+        CalibrationDatasetEntry(
+            name="e_bad",
+            recipe=recipe,
+            exp_radius_mm=r_mm,
+            exp_values=vals,
+            target="invalid",  # type: ignore[arg-type]
+        )
+
+    from eos_sim.calibration import build_synthetic_dataset_entry
+
+    syn = build_synthetic_dataset_entry(
+        name="syn_etch",
+        target="etching",
+        recipe=recipe,
+        machine_config=MachineConfig.eos(),
+        sim_config=SimConfig(grid_resolution=24),
+        grid_resolution=24,
+    )
+    assert syn.target == "etching"
+
+
+def test_upstream_thin_film_parameter_group_and_hierarchical_calibration() -> None:
+    from eos_sim.calibration import (
+        UPSTREAM_THIN_FILM_PARAMETERS,
+        upstream_tuning_parameters,
+    )
+
+    assert UPSTREAM_THIN_FILM_PARAMETERS == (
+        "nozzle_impact_radius_mm",
+        "critical_dewetting_thickness_um",
+        "leveling_coeff",
+        "rpm_evap_coeff",
+    )
+    up_specs = upstream_tuning_parameters()
+    assert [s.name for s in up_specs] == list(UPSTREAM_THIN_FILM_PARAMETERS)
+
+    with_up = default_tuning_parameters("etching", include_upstream=True)
+    with_up_names = [s.name for s in with_up]
+    assert len(with_up_names) == len(set(with_up_names))
+    for name in UPSTREAM_THIN_FILM_PARAMETERS:
+        assert name in with_up_names
+
+    recipe = _make_calibration_recipe("hier_etch", rpm=400.0)
+    machine = MachineConfig.eos()
+    cfg = SimConfig(grid_resolution=24, edge_exclusion_mm=3.0)
+    sim = run_simulation(
+        recipe,
+        machine,
+        cfg,
+        modules=[EtchingModule(record_keyframes=False)],
+        dt_macro_s=0.1,
+        record_keyframes=False,
+    )
+    prof = sim.module_outputs["etching"].radial_etch_amount
+    valid = np.isfinite(prof.mean)
+    entry = CalibrationDatasetEntry(
+        name="hier_etch",
+        recipe=recipe,
+        exp_radius_mm=prof.r_centers_mm[valid],
+        exp_values=prof.mean[valid],
+        split="train",
+        machine_config=machine,
+    )
+
+    params = [
+        TuningParameterSpec("nozzle_impact_radius_mm", low=2.0, high=12.0),
+        TuningParameterSpec("etching_impingement_bonus", low=1.0, high=8.0),
+    ]
+    res = run_calibration(
+        [entry],
+        cfg,
+        target="etching",
+        parameters=params,
+        hierarchical=True,
+        n_trials=4,
+        n_workers=1,
+        calibration_grid_resolution=24,
+        dt_macro_s=0.1,
+        seed=42,
+    )
+    assert res.used_hierarchical is True
+    assert res.stage1_param_names == ("nozzle_impact_radius_mm",)
+    assert res.stage2_param_names == ("etching_impingement_bonus",)
+    assert res.used_liquid_cache is True
+    assert res.n_trials_completed == 4
+    stages = [rec.stage for rec in res.trial_history]
+    assert "upstream" in stages
+    assert "downstream" in stages
+
+    # Graceful fallback when hierarchical=True but only downstream parameters are given
+    res_fallback = run_calibration(
+        [entry],
+        cfg,
+        target="etching",
+        parameters=[TuningParameterSpec("etching_impingement_bonus", low=1.0, high=8.0)],
+        hierarchical=True,
+        n_trials=2,
+        n_workers=1,
+        calibration_grid_resolution=24,
+        dt_macro_s=0.1,
+        seed=42,
+    )
+    assert res_fallback.used_hierarchical is False
+    assert res_fallback.used_liquid_cache is True
+
+
+def test_multi_fidelity_coarse_to_fine_verification_and_drift_warning() -> None:
+    recipe = _make_calibration_recipe("mf_etch", rpm=400.0)
+    machine = MachineConfig.eos()
+    fine_cfg = SimConfig(grid_resolution=36, edge_exclusion_mm=3.0)
+    sim = run_simulation(
+        recipe,
+        machine,
+        fine_cfg,
+        modules=[EtchingModule(record_keyframes=False)],
+        dt_macro_s=0.1,
+        record_keyframes=False,
+    )
+    prof = sim.module_outputs["etching"].radial_etch_amount
+    valid = np.isfinite(prof.mean)
+    entry = CalibrationDatasetEntry(
+        name="mf_etch",
+        recipe=recipe,
+        exp_radius_mm=prof.r_centers_mm[valid],
+        exp_values=prof.mean[valid],
+        split="train",
+        machine_config=machine,
+    )
+    params = [TuningParameterSpec("etching_impingement_bonus", low=1.0, high=8.0)]
+
+    # Threshold 0.0 -> guarantees drift warning when coarse != fine
+    res_warn = run_calibration(
+        [entry],
+        fine_cfg,
+        target="etching",
+        parameters=params,
+        n_trials=4,
+        n_workers=1,
+        calibration_grid_resolution=24,
+        verify_top_k=3,
+        drift_warning_threshold=0.0,
+        dt_macro_s=0.1,
+        seed=42,
+    )
+    mf = res_warn.multi_fidelity
+    assert mf is not None
+    assert mf.coarse_grid_resolution == 24
+    assert mf.fine_grid_resolution == 36
+    assert 1 <= len(mf.candidates) <= 3
+    assert res_warn.best_train_nrmse == pytest.approx(mf.fine_nrmse)
+    assert mf.drift_warning is not None and len(mf.drift_warning) > 0
+
+    # Generous threshold -> no drift warning
+    res_ok = run_calibration(
+        [entry],
+        fine_cfg,
+        target="etching",
+        parameters=params,
+        n_trials=4,
+        n_workers=1,
+        calibration_grid_resolution=24,
+        verify_top_k=3,
+        drift_warning_threshold=10.0,
+        dt_macro_s=0.1,
+        seed=42,
+    )
+    assert res_ok.multi_fidelity is not None
+    assert res_ok.multi_fidelity.drift_warning is None
+
+    # verify_top_k=0 disables verification
+    res_disabled = run_calibration(
+        [entry],
+        fine_cfg,
+        target="etching",
+        parameters=params,
+        n_trials=2,
+        n_workers=1,
+        calibration_grid_resolution=24,
+        verify_top_k=0,
+        dt_macro_s=0.1,
+        seed=42,
+    )
+    assert res_disabled.multi_fidelity is None
+
+    # Same grid resolution skips verification
+    res_same_grid = run_calibration(
+        [entry],
+        fine_cfg,
+        target="etching",
+        parameters=params,
+        n_trials=2,
+        n_workers=1,
+        calibration_grid_resolution=36,
+        verify_top_k=3,
+        dt_macro_s=0.1,
+        seed=42,
+    )
+    assert res_same_grid.multi_fidelity is None
+
+    # Local refinement at high resolution
+    res_refine = run_calibration(
+        [entry],
+        fine_cfg,
+        target="etching",
+        parameters=params,
+        n_trials=3,
+        n_workers=1,
+        calibration_grid_resolution=24,
+        verify_top_k=2,
+        verify_local_refinement_trials=2,
+        drift_warning_threshold=10.0,
+        dt_macro_s=0.1,
+        seed=42,
+    )
+    assert res_refine.multi_fidelity is not None
+    assert res_refine.multi_fidelity.local_refinement_trials == 2
+
+
+def test_cli_calibrate_hierarchical_and_multi_fidelity(tmp_path) -> None:
+    import json
+    from eos_sim.cli import main as cli_main
+    from eos_sim.core.recipe_io import save_recipe_json
+
+    recipe = _make_calibration_recipe("cli_mf_rec", rpm=400.0)
+    rec_path = tmp_path / "rec.json"
+    save_recipe_json(rec_path, recipe)
+
+    fine_cfg = SimConfig(grid_resolution=32, etching_tau_s=0.08, etching_impingement_bonus=4.0)
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(json.dumps(fine_cfg.to_dict()), encoding="utf-8")
+
+    sim = run_simulation(
+        recipe,
+        MachineConfig.eos(),
+        fine_cfg,
+        modules=[EtchingModule(record_keyframes=False)],
+        dt_macro_s=0.1,
+        record_keyframes=False,
+    )
+    prof = sim.module_outputs["etching"].radial_etch_amount
+    valid = np.isfinite(prof.mean)
+    csv_lines = ["radius_mm,value"] + [
+        f"{r},{v}" for r, v in zip(prof.r_centers_mm[valid], prof.mean[valid])
+    ]
+    csv_path = tmp_path / "exp.csv"
+    csv_path.write_text("\n".join(csv_lines), encoding="utf-8")
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            [
+                {
+                    "name": "cli_mf_entry",
+                    "recipe": str(rec_path),
+                    "exp_csv": str(csv_path),
+                    "split": "train",
+                    "target": "etching",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    report_path = tmp_path / "report_mf.json"
+
+    rc = cli_main(
+        [
+            "calibrate",
+            "--manifest",
+            str(manifest_path),
+            "--target",
+            "etching",
+            "--config",
+            str(cfg_path),
+            "--include-upstream",
+            "--hierarchical",
+            "--upstream-trials",
+            "2",
+            "--trials",
+            "2",
+            "--workers",
+            "1",
+            "--grid",
+            "24",
+            "--verify-top-k",
+            "2",
+            "--drift-warning-threshold",
+            "0.0",
+            "--output-report",
+            str(report_path),
+        ]
+    )
+    assert rc == 0
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    from eos_sim.calibration import UPSTREAM_THIN_FILM_PARAMETERS
+
+    assert report["used_hierarchical"] is True
+    assert set(UPSTREAM_THIN_FILM_PARAMETERS).issubset(set(report["stage1_param_names"]))
+    assert len(report["stage2_param_names"]) >= 1
+    mf = report["multi_fidelity"]
+    assert mf is not None
+    assert mf["coarse_grid_resolution"] == 24
+    assert mf["fine_grid_resolution"] == 32
+    assert 1 <= len(mf["candidates"]) <= 2
+    assert "relative_drift" in mf
+    assert mf["drift_warning"] is not None
+
+
+def test_hierarchical_identifiability_evaluates_each_stage_independently() -> None:
+    recipe = _make_calibration_recipe("hier_ident", rpm=400.0)
+    machine = MachineConfig.eos()
+    cfg = SimConfig(grid_resolution=24, edge_exclusion_mm=3.0)
+    sim = run_simulation(
+        recipe,
+        machine,
+        cfg,
+        modules=[EtchingModule(record_keyframes=False)],
+        dt_macro_s=0.1,
+        record_keyframes=False,
+    )
+    prof = sim.module_outputs["etching"].radial_etch_amount
+    valid = np.isfinite(prof.mean)
+    entry = CalibrationDatasetEntry(
+        name="hier_ident",
+        recipe=recipe,
+        exp_radius_mm=prof.r_centers_mm[valid],
+        exp_values=prof.mean[valid],
+        split="train",
+        machine_config=machine,
+    )
+    params = [
+        TuningParameterSpec("nozzle_impact_radius_mm", low=2.0, high=12.0),
+        TuningParameterSpec("etching_impingement_bonus", low=1.0, high=8.0),
+    ]
+    res = run_calibration(
+        [entry],
+        cfg,
+        target="etching",
+        parameters=params,
+        hierarchical=True,
+        upstream_trials=4,
+        n_trials=4,
+        n_workers=1,
+        calibration_grid_resolution=24,
+        dt_macro_s=0.1,
+        seed=42,
+    )
+    ident_map = {item.parameter_name: item for item in res.parameter_identifiability}
+    # Stage 1 has 4 trials with varying upstream params; it must NOT collapse to 0.0 from Stage 2
+    s1_ident = ident_map["nozzle_impact_radius_mm"]
+    assert s1_ident.normalized_range > 0.0
+    assert s1_ident.top_trial_count >= 2
+    # Stage 2 also has 4 trials with varying downstream params
+    s2_ident = ident_map["etching_impingement_bonus"]
+    assert s2_ident.normalized_range > 0.0
+    assert s2_ident.top_trial_count >= 2
+
+
+def test_multi_fidelity_verification_handles_non_finite_and_cancel_and_local_drift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import eos_sim.calibration.engine as engine_mod
+    from eos_sim.calibration.models import TrialRecord
+
+    recipe = _make_calibration_recipe("mf_edge", rpm=400.0)
+    machine = MachineConfig.eos()
+    cfg = SimConfig(grid_resolution=32, edge_exclusion_mm=3.0)
+    r_mm = np.array([10.0, 50.0, 100.0], dtype=np.float64)
+    vals = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    entry = CalibrationDatasetEntry(
+        name="mf_edge",
+        recipe=recipe,
+        exp_radius_mm=r_mm,
+        exp_values=vals,
+        split="train",
+        machine_config=machine,
+    )
+    ctx = engine_mod._resolve_run_context(
+        target="etching",
+        base_config=cfg,
+        parameters=[TuningParameterSpec("etching_impingement_bonus", low=1.0, high=8.0)],
+        normalization="global_scale",
+        edge_exclusion_mm=None,
+        default_machine=machine,
+        pre_seed=None,
+    )
+
+    # 1. All non-finite trial losses -> returns None without IndexError
+    nan_history = [
+        TrialRecord(
+            trial_number=0,
+            params={"etching_impingement_bonus": 2.0},
+            train_loss=float("nan"),
+            best_so_far=float("inf"),
+        )
+    ]
+    assert (
+        engine_mod._run_multi_fidelity_verification(
+            trial_history=nan_history,
+            train_entries=[entry],
+            base_config=cfg,
+            ctx=ctx,
+            target="etching",
+            normalization="global_scale",
+            spatial_weighting="area",
+            coarse_grid_resolution=24,
+            dt_macro_s=0.1,
+            initial_film_thickness_um=0.0,
+            verify_top_k=3,
+            drift_warning_threshold=0.15,
+            verify_local_refinement_trials=0,
+            n_workers=1,
+            seed=42,
+            fine_cached_trajs=None,
+            coarse_cached_trajs=None,
+            cancel_event=None,
+        )
+        is None
+    )
+
+    # 2. Pre-set cancel_event -> returns None cleanly
+    valid_history = [
+        TrialRecord(
+            trial_number=0,
+            params={"etching_impingement_bonus": 2.0},
+            train_loss=0.10,
+            best_so_far=0.10,
+        )
+    ]
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    assert (
+        engine_mod._run_multi_fidelity_verification(
+            trial_history=valid_history,
+            train_entries=[entry],
+            base_config=cfg,
+            ctx=ctx,
+            target="etching",
+            normalization="global_scale",
+            spatial_weighting="area",
+            coarse_grid_resolution=24,
+            dt_macro_s=0.1,
+            initial_film_thickness_um=0.0,
+            verify_top_k=3,
+            drift_warning_threshold=0.15,
+            verify_local_refinement_trials=0,
+            n_workers=1,
+            seed=42,
+            fine_cached_trajs=None,
+            coarse_cached_trajs=None,
+            cancel_event=cancel_ev,
+        )
+        is None
+    )
+
+    # 3. Local refinement improvement does NOT inflate mesh convergence drift
+    eval_calls = {"n": 0}
+
+    def _fake_eval(*args, **kwargs):  # type: ignore[no-untyped-def]
+        eval_calls["n"] += 1
+        # Call 1: Top-1 fine evaluation -> 0.10 (matches coarse 0.10 -> 0% mesh drift)
+        # Call 2: Refined fine evaluation -> 0.02 (improved by local refinement)
+        nrmse = 0.10 if eval_calls["n"] == 1 else 0.02
+        return nrmse, [], 1.0
+
+    def _fake_stage(**kwargs):  # type: ignore[no-untyped-def]
+        return {"etching_impingement_bonus": 3.5}, [], 0.02
+
+    monkeypatch.setattr(engine_mod, "_evaluate_dataset_worker", _fake_eval)
+    monkeypatch.setattr(engine_mod, "_run_optuna_stage", _fake_stage)
+
+    outcome = engine_mod._run_multi_fidelity_verification(
+        trial_history=valid_history,
+        train_entries=[entry],
+        base_config=cfg,
+        ctx=ctx,
+        target="etching",
+        normalization="global_scale",
+        spatial_weighting="area",
+        coarse_grid_resolution=24,
+        dt_macro_s=0.1,
+        initial_film_thickness_um=0.0,
+        verify_top_k=1,
+        drift_warning_threshold=0.15,
+        verify_local_refinement_trials=2,
+        n_workers=1,
+        seed=42,
+        fine_cached_trajs=None,
+        coarse_cached_trajs=None,
+        cancel_event=None,
+    )
+    assert outcome is not None
+    report, _, best_fine_nrmse, _, _ = outcome
+    assert report.local_refinement_improved is True
+    assert best_fine_nrmse == pytest.approx(0.02)
+    assert report.fine_nrmse == pytest.approx(0.02)
+    # Mesh drift must reflect chosen candidate's coarse (0.10) vs fine (0.10) = 0%
+    assert report.relative_drift == pytest.approx(0.0)
+    assert report.drift_warning is None
+
+
+def test_cli_calibrate_params_and_include_upstream_combined(tmp_path) -> None:
+    import json
+    from eos_sim.calibration import UPSTREAM_THIN_FILM_PARAMETERS
+    from eos_sim.cli import main as cli_main
+    from eos_sim.core.recipe_io import save_recipe_json
+
+    recipe = _make_calibration_recipe("cli_combo", rpm=400.0)
+    rec_path = tmp_path / "rec.json"
+    save_recipe_json(rec_path, recipe)
+
+    cfg = SimConfig(grid_resolution=24)
+    sim = run_simulation(
+        recipe,
+        MachineConfig.eos(),
+        cfg,
+        modules=[EtchingModule(record_keyframes=False)],
+        dt_macro_s=0.1,
+        record_keyframes=False,
+    )
+    prof = sim.module_outputs["etching"].radial_etch_amount
+    valid = np.isfinite(prof.mean)
+    csv_path = tmp_path / "exp.csv"
+    csv_path.write_text(
+        "\n".join(
+            ["radius_mm,value"]
+            + [f"{r},{v}" for r, v in zip(prof.r_centers_mm[valid], prof.mean[valid])]
+        ),
+        encoding="utf-8",
+    )
+    report_path = tmp_path / "report_combo.json"
+    rc = cli_main(
+        [
+            "calibrate",
+            "--recipe",
+            str(rec_path),
+            "--exp-csv",
+            str(csv_path),
+            "--target",
+            "etching",
+            "--params",
+            "etching_impingement_bonus",
+            "--include-upstream",
+            "--trials",
+            "2",
+            "--workers",
+            "1",
+            "--grid",
+            "24",
+            "--verify-top-k",
+            "0",
+            "--output-report",
+            str(report_path),
+        ]
+    )
+    assert rc == 0
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    tuned_names = set(report["best_params"].keys())
+    assert "etching_impingement_bonus" in tuned_names
+    assert set(UPSTREAM_THIN_FILM_PARAMETERS).issubset(tuned_names)

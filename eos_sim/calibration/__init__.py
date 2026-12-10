@@ -2,6 +2,7 @@
 
 from eos_sim.calibration.engine import (
     CORE_PARAMETERS_BY_TARGET,
+    UPSTREAM_THIN_FILM_PARAMETERS,
     build_synthetic_dataset_entry,
     compute_pre_radial_pct_profile,
     default_tuning_parameters,
@@ -9,6 +10,7 @@ from eos_sim.calibration.engine import (
     resolve_parameter_space,
     run_calibration,
     run_sensitivity_analysis,
+    upstream_tuning_parameters,
 )
 from eos_sim.calibration.jobs import (
     CalibrationJobKind,
@@ -42,6 +44,8 @@ from eos_sim.calibration.models import (
     DatasetSplit,
     EntryCalibrationEvaluation,
     IdentifiabilityStatus,
+    MultiFidelityCandidate,
+    MultiFidelityReport,
     NormalizationMode,
     ParameterIdentifiability,
     ParameterSensitivity,
@@ -60,6 +64,7 @@ __all__ = [
     "BoundaryHitWarning",
     "BoundarySide",
     "CORE_PARAMETERS_BY_TARGET",
+    "UPSTREAM_THIN_FILM_PARAMETERS",
     "CalibrationDatasetEntry",
     "CalibrationJobKind",
     "CalibrationJobManager",
@@ -72,6 +77,8 @@ __all__ = [
     "DatasetSplit",
     "EntryCalibrationEvaluation",
     "IdentifiabilityStatus",
+    "MultiFidelityCandidate",
+    "MultiFidelityReport",
     "NormalizationMode",
     "ParameterIdentifiability",
     "ParameterSensitivity",
@@ -104,4 +111,5 @@ __all__ = [
     "run_sensitivity_analysis",
     "should_use_log_scale",
     "solve_global_scale_factor",
+    "upstream_tuning_parameters",
 ]

@@ -507,9 +507,13 @@ class TestPlotlyFigures:
         at.session_state["cal_dataset"] = [entry]
         at.session_state["cal_sensitivity_report"] = oat
         at.session_state["cal_result"] = cal_res
-        at.sidebar.radio[0].set_value("AutoTuner v2 (DOE Calibration)（待完成）").run()
+        at.sidebar.radio[0].set_value("AutoTuner v2 (DOE Calibration)").run()
         assert not at.exception
         assert len(at.header) >= 1 and "AutoTuner v2" in at.header[0].value
+        assert "待完成" not in at.header[0].value
+        checkbox_labels = [c.label for c in at.checkbox]
+        assert any("Upstream" in lbl for lbl in checkbox_labels)
+        assert any("Hierarchical" in lbl for lbl in checkbox_labels)
 
         apply_btn = next(
             b for b in at.button if b.label == "Apply Best Parameters to Active Config"
@@ -518,6 +522,46 @@ class TestPlotlyFigures:
         assert not at.exception
         updated_cfg: SimConfig = at.session_state["sim_config"]
         assert updated_cfg.etching_tau_s == pytest.approx(cal_res.best_params["etching_tau_s"])
+
+        # Render with Multi-Fidelity + Hierarchical diagnostics populated
+        from dataclasses import replace as dc_replace
+        from eos_sim.calibration import MultiFidelityCandidate, MultiFidelityReport
+
+        mf_report = MultiFidelityReport(
+            coarse_grid_resolution=30,
+            fine_grid_resolution=150,
+            top_k_requested=3,
+            candidates=(
+                MultiFidelityCandidate(
+                    rank_coarse=1,
+                    trial_number=0,
+                    params=dict(cal_res.best_params),
+                    coarse_nrmse=0.05,
+                    fine_nrmse=0.08,
+                    abs_drift=0.03,
+                    relative_drift=0.60,
+                    global_scale_factor=1.0,
+                ),
+            ),
+            selected_rank_coarse=1,
+            selected_trial_number=0,
+            coarse_nrmse=0.05,
+            fine_nrmse=0.08,
+            abs_drift=0.03,
+            relative_drift=0.60,
+            drift_threshold=0.15,
+            drift_warning="Coarse-to-fine mesh drift 60.0% exceeds threshold 15.0%.",
+        )
+        at.session_state["cal_result"] = dc_replace(
+            cal_res,
+            used_hierarchical=True,
+            stage1_param_names=("nozzle_impact_radius_mm",),
+            stage2_param_names=("etching_tau_s",),
+            multi_fidelity=mf_report,
+        )
+        at.run()
+        assert not at.exception
+        assert any("mesh drift" in w.value.lower() for w in at.warning)
 
 
     def test_batch_export_console_streamlit_page(self, tmp_path: Path) -> None:

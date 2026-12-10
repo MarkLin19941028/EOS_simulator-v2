@@ -111,9 +111,14 @@ class TestPhysicsExplorerConfigBinding:
             assert "Refresh Preview" in btn_labels
 
         sidebar_opts = list(at.sidebar.radio[0].options)
+        assert "AutoTuner v2 (DOE Calibration)" in sidebar_opts
+        at.sidebar.radio[0].set_value("AutoTuner v2 (DOE Calibration)")
+        at.run()
+        assert not at.exception
+        assert all("待完成" not in h.value for h in at.header)
+
         for wip_label in (
             "POR Comparison & 2D Diff（待完成）",
-            "AutoTuner v2 (DOE Calibration)（待完成）",
             "Batch Export Console（待完成）",
         ):
             assert wip_label in sidebar_opts

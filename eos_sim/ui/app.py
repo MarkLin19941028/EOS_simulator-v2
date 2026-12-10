@@ -20,6 +20,7 @@ import streamlit as st
 
 from eos_sim.calibration import (
     CORE_PARAMETERS_BY_TARGET,
+    UPSTREAM_THIN_FILM_PARAMETERS,
     CalibrationDatasetEntry,
     CalibrationJobManager,
     CalibrationJobStatus,
@@ -1510,11 +1511,11 @@ def _render_por_comparison_page() -> None:
 
 
 def _render_autotuner_page() -> None:
-    st.header("AutoTuner v2 — DOE & Normalized Shape Calibration :gray[（待完成）]")
+    st.header("AutoTuner v2 — DOE & Normalized Shape Calibration")
     st.caption(
         "Calibrate core physical parameters across multiple Train/Validation recipes using "
-        "scale-invariant Normalized Shape Calibration, automatic log-scale search spaces, "
-        "Edge Exclusion masking, and multi-worker Optuna."
+        "Global Scale-Invariant (K*) or Normalized Shape Calibration, automatic log-scale search spaces, "
+        "hierarchical upstream/downstream tuning, multi-fidelity Top-K verification, and multi-worker Optuna."
     )
 
     cfg: SimConfig = st.session_state.sim_config
@@ -1587,6 +1588,56 @@ def _render_autotuner_page() -> None:
         else:
             st.text_input("PRE Seed", value="N/A (Etching/Charging)", disabled=True)
             fixed_pre_seed = None
+
+    mf1, mf2, mf3, mf4, mf5 = st.columns(5)
+    with mf1:
+        include_upstream = st.checkbox(
+            "Include Upstream Thin Film Parameters",
+            value=False,
+            key=f"cal_include_upstream_{target}",
+            help="Expose nozzle/fluid Thin Film parameters for joint or hierarchical calibration.",
+        )
+    with mf2:
+        hierarchical_mode = st.checkbox(
+            "Two-Stage Hierarchical Mode",
+            value=False,
+            disabled=not include_upstream,
+            key="cal_hierarchical_mode",
+            help="Stage 1 tunes upstream fluid/nozzle params; Stage 2 replays cached liquid trajectories for downstream kinetics.",
+        )
+    with mf3:
+        verify_top_k = int(
+            st.number_input(
+                "Multi-Fidelity Top-K Verification",
+                min_value=0,
+                max_value=10,
+                value=3,
+                step=1,
+                help="Re-evaluate Top-K coarse candidates at target grid_resolution (0 disables).",
+            )
+        )
+    with mf4:
+        drift_threshold_pct = float(
+            st.number_input(
+                "Mesh Drift Warning Threshold (%)",
+                min_value=0.0,
+                max_value=200.0,
+                value=15.0,
+                step=5.0,
+                help="Emit a mesh convergence warning when coarse-to-fine NRMSE drift exceeds this percentage.",
+            )
+        )
+    with mf5:
+        verify_local_refinement_trials = int(
+            st.number_input(
+                "Local Refinement Trials",
+                min_value=0,
+                max_value=50,
+                value=0,
+                step=1,
+                help="Optional high-resolution local refinement trials around the best Top-K candidate (0 disables).",
+            )
+        )
 
     st.divider()
 
@@ -1706,8 +1757,15 @@ def _render_autotuner_page() -> None:
     # 3. Core Physics Parameters & Bounds
     st.subheader("2. Core Shape Parameters & Search Space")
     candidate_names = list(CORE_PARAMETERS_BY_TARGET[target])
+    if include_upstream:
+        for up_name in UPSTREAM_THIN_FILM_PARAMETERS:
+            if up_name not in candidate_names:
+                candidate_names.append(up_name)
     default_enabled_names = {
-        spec.name for spec in default_tuning_parameters(target, normalization=normalization)
+        spec.name
+        for spec in default_tuning_parameters(
+            target, normalization=normalization, include_upstream=include_upstream
+        )
     }
     selected_specs: list[TuningParameterSpec] = []
     for pname in candidate_names:
@@ -1798,6 +1856,10 @@ def _render_autotuner_page() -> None:
                 initial_film_thickness_um=initial_film_um,
                 seed=optuna_seed,
                 pre_seed=fixed_pre_seed,
+                hierarchical=bool(include_upstream and hierarchical_mode),
+                verify_top_k=verify_top_k,
+                drift_warning_threshold=drift_threshold_pct / 100.0,
+                verify_local_refinement_trials=verify_local_refinement_trials,
             )
             st.rerun()
 
@@ -1889,6 +1951,17 @@ def _render_autotuner_page() -> None:
 
         if cal_result.is_underdetermined and cal_result.underdetermined_warning:
             st.warning(cal_result.underdetermined_warning)
+
+        if cal_result.used_hierarchical:
+            st.info(
+                f"Hierarchical two-stage calibration: Stage 1 (upstream) = "
+                f"{', '.join(cal_result.stage1_param_names) or 'none'}; "
+                f"Stage 2 (cached downstream) = "
+                f"{', '.join(cal_result.stage2_param_names) or 'none'}."
+            )
+
+        if cal_result.multi_fidelity is not None and cal_result.multi_fidelity.drift_warning:
+            st.warning(cal_result.multi_fidelity.drift_warning)
 
         if cal_result.boundary_warnings:
             for bw in cal_result.boundary_warnings:
@@ -1987,6 +2060,27 @@ def _render_autotuner_page() -> None:
         if zone_rows:
             st.markdown("**Center / Mid / Edge Zone Error Breakdown**")
             st.dataframe(pd.DataFrame(zone_rows), use_container_width=True, hide_index=True)
+
+        if cal_result.multi_fidelity is not None:
+            mf = cal_result.multi_fidelity
+            st.markdown(
+                f"**Multi-Fidelity Coarse-to-Fine Verification** "
+                f"(Grid `{mf.coarse_grid_resolution}` → `{mf.fine_grid_resolution}`, "
+                f"Selected Coarse Rank #{mf.selected_rank_coarse} / Trial #{mf.selected_trial_number}, "
+                f"Drift = `{mf.relative_drift * 100.0:.2f}%`)"
+            )
+            mf_rows = [
+                {
+                    "Coarse Rank": c.rank_coarse,
+                    "Trial #": c.trial_number,
+                    "Coarse NRMSE": c.coarse_nrmse,
+                    "Fine NRMSE": c.fine_nrmse,
+                    "Abs Drift": c.abs_drift,
+                    "Rel Drift (%)": c.relative_drift * 100.0,
+                }
+                for c in mf.candidates
+            ]
+            st.dataframe(pd.DataFrame(mf_rows), use_container_width=True, hide_index=True)
 
         t_fit, t_res, t_hist = st.tabs(
             ["Radial Fit (Exp vs Pred)", "Residual Diagnostics", "Optimization History"]
@@ -2300,7 +2394,7 @@ def main() -> None:
             "PRE & Defect Map Explorer",
             "Charging (KPFM) Explorer",
             "POR Comparison & 2D Diff（待完成）",
-            "AutoTuner v2 (DOE Calibration)（待完成）",
+            "AutoTuner v2 (DOE Calibration)",
             "Batch Export Console（待完成）",
         ],
         index=0,

@@ -1,0 +1,30 @@
+[
+  {
+    "name": "doe_200rpm_1200ml",
+    "recipe": "recipes/doe_200rpm_1200ml.json",
+    "exp_csv": "exp_data/doe_200rpm_1200ml_etching.csv",
+    "split": "train",
+    "weight": 1.0
+  },
+  {
+    "name": "doe_300rpm_1500ml_por",
+    "recipe": "recipes/doe_300rpm_1500ml_por.json",
+    "exp_csv": "exp_data/doe_300rpm_1500ml_por_etching.csv",
+    "split": "train",
+    "weight": 1.0
+  },
+  {
+    "name": "doe_800rpm_2000ml",
+    "recipe": "recipes/doe_800rpm_2000ml.json",
+    "exp_csv": "exp_data/doe_800rpm_2000ml_etching.csv",
+    "split": "train",
+    "weight": 1.0
+  },
+  {
+    "name": "doe_500rpm_1600ml_val",
+    "recipe": "recipes/doe_500rpm_1600ml_val.json",
+    "exp_csv": "exp_data/doe_500rpm_1600ml_val_etching.csv",
+    "split": "validation",
+    "weight": 1.0
+  }
+]

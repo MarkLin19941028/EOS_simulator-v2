@@ -185,3 +185,52 @@ class TestCalibrationJobManager:
             cancel_event=cancel_ev,
         )
         assert res.n_trials_completed == 1
+
+    def test_submit_calibration_forwards_hierarchical_and_multi_fidelity(self) -> None:
+        from eos_sim.calibration.models import TuningParameterSpec
+
+        dataset, cfg = _calibration_fixture()
+        seen_kwargs: dict[str, object] = {}
+
+        mgr = CalibrationJobManager()
+        import eos_sim.calibration.jobs as jobs_mod
+
+        orig_run = jobs_mod.run_calibration
+
+        def _fake_run_calibration(ds, base_cfg, **kwargs):  # type: ignore[no-untyped-def]
+            seen_kwargs.update(kwargs)
+            kwargs["verify_top_k"] = 0
+            kwargs["hierarchical"] = False
+            return orig_run(ds, base_cfg, **kwargs)
+
+        jobs_mod.run_calibration = _fake_run_calibration  # type: ignore[assignment]
+        try:
+            job_id = mgr.submit_calibration(
+                dataset,
+                cfg,
+                target="etching",
+                parameters=[TuningParameterSpec("etching_global_scale", low=0.2, high=4.0)],
+                n_trials=2,
+                n_workers=1,
+                calibration_grid_resolution=32,
+                dt_macro_s=0.1,
+                hierarchical=True,
+                upstream_trials=3,
+                verify_top_k=2,
+                drift_warning_threshold=0.2,
+                verify_local_refinement_trials=1,
+            )
+            deadline = time.monotonic() + 30.0
+            snap = mgr.get_snapshot(job_id)
+            while snap.status in (CalibrationJobStatus.PENDING, CalibrationJobStatus.RUNNING) and time.monotonic() < deadline:
+                time.sleep(0.05)
+                snap = mgr.get_snapshot(job_id)
+            assert snap.status == CalibrationJobStatus.COMPLETED
+        finally:
+            jobs_mod.run_calibration = orig_run  # type: ignore[assignment]
+
+        assert seen_kwargs["hierarchical"] is True
+        assert seen_kwargs["upstream_trials"] == 3
+        assert seen_kwargs["verify_top_k"] == 2
+        assert seen_kwargs["drift_warning_threshold"] == pytest.approx(0.2)
+        assert seen_kwargs["verify_local_refinement_trials"] == 1

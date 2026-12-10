@@ -7,7 +7,11 @@ from enum import Enum
 import threading
 from typing import Callable, Literal, Sequence
 
-from eos_sim.calibration.engine import run_calibration, run_sensitivity_analysis
+from eos_sim.calibration.engine import (
+    default_tuning_parameters,
+    run_calibration,
+    run_sensitivity_analysis,
+)
 from eos_sim.calibration.models import (
     CalibrationDatasetEntry,
     CalibrationResult,
@@ -22,6 +26,7 @@ from eos_sim.calibration.models import (
 from eos_sim.core.config import SimConfig
 from eos_sim.core.jobs import JobLauncher, ThreadJobRecord, ThreadJobStore
 from eos_sim.core.models import MachineConfig
+from eos_sim.physics.liquid_cache import LIQUID_CONFIG_FIELDS
 
 CalibrationJobKind = Literal["calibration", "sensitivity"]
 
@@ -88,11 +93,34 @@ class CalibrationJobManager:
         initial_film_thickness_um: float = 0.0,
         seed: int = 42,
         pre_seed: int | None = None,
+        hierarchical: bool = False,
+        upstream_trials: int | None = None,
+        verify_top_k: int = 3,
+        drift_warning_threshold: float = 0.15,
+        verify_local_refinement_trials: int = 0,
     ) -> str:
         """Start an asynchronous Optuna calibration job and return its job_id."""
         dataset_copy = list(dataset)
         params_copy = list(parameters) if parameters is not None else None
-        meta = _CalibrationJobMeta(job_kind="calibration", total_trials=n_trials)
+        effective_params = (
+            params_copy
+            if params_copy is not None
+            else default_tuning_parameters(target, normalization=normalization)
+        )
+        has_stage1 = any(
+            p.name in LIQUID_CONFIG_FIELDS or p.name == "grid_resolution"
+            for p in effective_params
+        )
+        has_stage2 = any(
+            p.name not in LIQUID_CONFIG_FIELDS and p.name != "grid_resolution"
+            for p in effective_params
+        )
+        planned_total = (
+            (int(upstream_trials) + int(n_trials))
+            if (hierarchical and upstream_trials is not None and has_stage1 and has_stage2)
+            else int(n_trials)
+        )
+        meta = _CalibrationJobMeta(job_kind="calibration", total_trials=planned_total)
 
         def _run(
             record: ThreadJobRecord[_CalibrationJobMeta, _CalibrationResultPayload],
@@ -120,6 +148,11 @@ class CalibrationJobManager:
                 initial_film_thickness_um=initial_film_thickness_um,
                 seed=seed,
                 pre_seed=pre_seed,
+                hierarchical=hierarchical,
+                upstream_trials=upstream_trials,
+                verify_top_k=verify_top_k,
+                drift_warning_threshold=drift_warning_threshold,
+                verify_local_refinement_trials=verify_local_refinement_trials,
                 progress_callback=_progress,
                 cancel_event=record.cancel_event,
             )

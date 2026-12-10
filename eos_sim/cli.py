@@ -10,15 +10,18 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from eos_sim.calibration import (
+    UPSTREAM_THIN_FILM_PARAMETERS,
     CalibrationDatasetEntry,
     CalibrationTarget,
     DEFAULT_NORMALIZATION_MODE,
     DEFAULT_SPATIAL_WEIGHTING_MODE,
     EntryCalibrationEvaluation,
+    MultiFidelityReport,
     NormalizationMode,
     ParameterIdentifiability,
     SpatialWeightingMode,
     TuningParameterSpec,
+    default_tuning_parameters,
     parse_experimental_curve_csv,
     run_calibration,
     run_sensitivity_analysis,
@@ -205,6 +208,7 @@ def _load_calibration_dataset(
                     split=item.get("split", "train"),
                     weight=float(item.get("weight", 1.0)),
                     machine_config=machine_override or rec_machine,
+                    target=item.get("target"),
                 )
             )
     elif args.recipe is not None and args.exp_csv is not None:
@@ -268,6 +272,43 @@ def _identifiability_dict(item: ParameterIdentifiability) -> dict[str, Any]:
     }
 
 
+def _multi_fidelity_dict(mf: MultiFidelityReport | None) -> dict[str, Any] | None:
+    if mf is None:
+        return None
+    return {
+        "coarse_grid_resolution": mf.coarse_grid_resolution,
+        "fine_grid_resolution": mf.fine_grid_resolution,
+        "top_k_requested": mf.top_k_requested,
+        "selected_rank_coarse": mf.selected_rank_coarse,
+        "selected_trial_number": mf.selected_trial_number,
+        "coarse_nrmse": _sanitize_json_float(mf.coarse_nrmse),
+        "fine_nrmse": _sanitize_json_float(mf.fine_nrmse),
+        "abs_drift": _sanitize_json_float(mf.abs_drift),
+        "relative_drift": _sanitize_json_float(mf.relative_drift),
+        "drift_threshold": _sanitize_json_float(mf.drift_threshold),
+        "drift_warning": mf.drift_warning,
+        "local_refinement_trials": mf.local_refinement_trials,
+        "local_refinement_improved": mf.local_refinement_improved,
+        "candidates": [
+            {
+                "rank_coarse": c.rank_coarse,
+                "trial_number": c.trial_number,
+                "params": c.params,
+                "coarse_nrmse": _sanitize_json_float(c.coarse_nrmse),
+                "fine_nrmse": _sanitize_json_float(c.fine_nrmse),
+                "abs_drift": _sanitize_json_float(c.abs_drift),
+                "relative_drift": _sanitize_json_float(c.relative_drift),
+                "global_scale_factor": (
+                    _sanitize_json_float(c.global_scale_factor)
+                    if c.global_scale_factor is not None
+                    else None
+                ),
+            }
+            for c in mf.candidates
+        ],
+    }
+
+
 def _cmd_calibrate(args: argparse.Namespace) -> int:
     machine_override = _resolve_machine_override(args.machine)
     entries, default_machine, base_cfg = _load_calibration_dataset(args, machine_override)
@@ -282,6 +323,15 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
             for p in args.params.split(",")
             if p.strip()
         ]
+        if getattr(args, "include_upstream", False):
+            existing = {p.name for p in params}
+            for up_name in UPSTREAM_THIN_FILM_PARAMETERS:
+                if up_name not in existing:
+                    params.append(TuningParameterSpec(name=up_name))
+    elif getattr(args, "include_upstream", False):
+        params = default_tuning_parameters(
+            target, normalization=normalization, include_upstream=True
+        )
 
     sensitivity_items: list[dict[str, Any]] = []
     if args.sensitivity:
@@ -314,6 +364,13 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         calibration_grid_resolution=args.grid,
         seed=int(args.seed),
         pre_seed=args.pre_seed,
+        hierarchical=bool(getattr(args, "hierarchical", False)),
+        upstream_trials=getattr(args, "upstream_trials", None),
+        verify_top_k=int(getattr(args, "verify_top_k", 3)),
+        drift_warning_threshold=float(getattr(args, "drift_warning_threshold", 0.15)),
+        verify_local_refinement_trials=int(
+            getattr(args, "verify_local_refinement_trials", 0)
+        ),
     )
 
     if args.output_config is not None:
@@ -340,6 +397,11 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         "parameter_identifiability": [
             _identifiability_dict(item) for item in result.parameter_identifiability
         ],
+        "used_liquid_cache": result.used_liquid_cache,
+        "used_hierarchical": result.used_hierarchical,
+        "stage1_param_names": list(result.stage1_param_names),
+        "stage2_param_names": list(result.stage2_param_names),
+        "multi_fidelity": _multi_fidelity_dict(result.multi_fidelity),
         "train_diagnostics": [_entry_diagnostic_dict(ev) for ev in result.train_evaluations],
         "validation_diagnostics": [
             _entry_diagnostic_dict(ev) for ev in result.validation_evaluations
@@ -398,6 +460,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cal.add_argument("--edge-exclusion-mm", type=float, default=None)
     p_cal.add_argument("--params", type=str, default=None, help="Comma-separated tuning parameter names")
+    p_cal.add_argument(
+        "--include-upstream",
+        action="store_true",
+        help="Include upstream Thin Film parameters alongside core target parameters",
+    )
+    p_cal.add_argument(
+        "--hierarchical",
+        action="store_true",
+        help="Enable two-stage hierarchical calibration (upstream fluid -> cached downstream)",
+    )
+    p_cal.add_argument("--upstream-trials", type=int, default=None, help="Stage 1 upstream Optuna trials")
+    p_cal.add_argument(
+        "--verify-top-k",
+        type=int,
+        default=3,
+        help="Top-K coarse candidates to re-evaluate at target grid resolution (0 disables)",
+    )
+    p_cal.add_argument(
+        "--drift-warning-threshold",
+        type=float,
+        default=0.15,
+        help="Relative coarse-to-fine NRMSE drift threshold for mesh convergence warning",
+    )
+    p_cal.add_argument(
+        "--verify-local-refinement-trials",
+        type=int,
+        default=0,
+        help="Optional high-resolution local refinement trials around best Top-K candidate",
+    )
     p_cal.add_argument("--trials", type=int, default=20)
     p_cal.add_argument("--workers", type=int, default=1)
     p_cal.add_argument("--grid", type=int, default=None)

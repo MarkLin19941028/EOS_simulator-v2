@@ -1,0 +1,15 @@
+{
+  "etching_tau_s": 0.8,
+  "etching_saturation_thickness_um": 6.0,
+  "etching_impingement_bonus": 2.5,
+  "etching_shear_coeff": 0.002,
+  "etching_global_scale": 1.35,
+  "pre_alpha": 0.004,
+  "pre_beta": 1.2,
+  "pre_gamma_base": 0.003,
+  "pre_redep_coeff": 0.005,
+  "charging_efficiency": -0.00012,
+  "charging_rpm_factor": 12.0,
+  "surface_diffusion_coeff": 0.4,
+  "charging_base_spin_decay_per_s": 1.0
+}

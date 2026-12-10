@@ -29,6 +29,8 @@ from eos_sim.calibration.models import (
     DEFAULT_SPATIAL_WEIGHTING_MODE,
     DatasetSplit,
     EntryCalibrationEvaluation,
+    MultiFidelityCandidate,
+    MultiFidelityReport,
     NormalizationMode,
     ParameterSensitivity,
     ResolvedParameterSpec,
@@ -84,6 +86,18 @@ _PURE_SCALE_PARAMS_BY_TARGET: dict[CalibrationTarget, frozenset[str]] = {
     "charging": frozenset({"kpfm_capacitance", "charging_efficiency"}),
 }
 
+UPSTREAM_THIN_FILM_PARAMETERS: tuple[str, ...] = (
+    "nozzle_impact_radius_mm",
+    "critical_dewetting_thickness_um",
+    "leveling_coeff",
+    "rpm_evap_coeff",
+)
+
+
+def upstream_tuning_parameters() -> list[TuningParameterSpec]:
+    """Return TuningParameterSpec entries for the optional upstream Thin Film group."""
+    return [TuningParameterSpec(name=name) for name in UPSTREAM_THIN_FILM_PARAMETERS]
+
 
 @dataclass(frozen=True)
 class _ResolvedRunContext:
@@ -97,14 +111,19 @@ class _ResolvedRunContext:
 def default_tuning_parameters(
     target: CalibrationTarget,
     normalization: NormalizationMode = DEFAULT_NORMALIZATION_MODE,
+    include_upstream: bool = False,
 ) -> list[TuningParameterSpec]:
     """Return the focused set of physically meaningful parameters for a target module."""
     if normalization not in VALID_NORMALIZATION_MODES:
         raise ValueError(f"Unsupported normalization mode: {normalization!r}")
-    names = CORE_PARAMETERS_BY_TARGET[target]
+    names = list(CORE_PARAMETERS_BY_TARGET[target])
     if normalization != "none":
         excluded = _PURE_SCALE_PARAMS_BY_TARGET[target]
-        names = tuple(n for n in names if n not in excluded)
+        names = [n for n in names if n not in excluded]
+    if include_upstream:
+        for up_name in UPSTREAM_THIN_FILM_PARAMETERS:
+            if up_name not in names:
+                names.append(up_name)
     return [TuningParameterSpec(name=name) for name in names]
 
 
@@ -375,6 +394,7 @@ def build_synthetic_dataset_entry(
         split=split,
         weight=weight,
         machine_config=machine_config,
+        target=target,
     )
 
 
@@ -792,6 +812,414 @@ def _suggest_params(
     return params
 
 
+def _run_optuna_stage(
+    *,
+    stage_specs: Sequence[ResolvedParameterSpec],
+    fixed_params: dict[str, float],
+    initial_stage_params: dict[str, float],
+    train_entries: Sequence[CalibrationDatasetEntry],
+    base_config: SimConfig,
+    ctx: _ResolvedRunContext,
+    target: CalibrationTarget,
+    normalization: NormalizationMode,
+    spatial_weighting: SpatialWeightingMode,
+    grid_resolution: int | None,
+    dt_macro_s: float | None,
+    initial_film_thickness_um: float,
+    n_trials: int,
+    n_workers: int,
+    seed: int,
+    cached_trajs: dict[str, LiquidTrajectory] | None,
+    bin_count_weighting: bool,
+    stage_label: str | None,
+    trial_number_offset: int,
+    total_trials_planned: int,
+    best_so_far_in: float,
+    progress_callback: Callable[[int, int, float], None] | None,
+    cancel_event: threading.Event | None,
+) -> tuple[dict[str, float], list[TrialRecord], float]:
+    """Run one Optuna TPE optimization stage and return (best_stage_params, records, best_so_far)."""
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    sampler = optuna.samplers.TPESampler(seed=seed, multivariate=True)
+    study = optuna.create_study(direction="minimize", sampler=sampler)
+    study.enqueue_trial(
+        {
+            spec.name: (
+                int(round(initial_stage_params[spec.name]))
+                if spec.param_type == "int"
+                else float(initial_stage_params[spec.name])
+            )
+            for spec in stage_specs
+        }
+    )
+
+    records: list[TrialRecord] = []
+    best_so_far = best_so_far_in
+
+    def _ask_trial_config() -> tuple[optuna.trial.Trial, dict[str, float], SimConfig]:
+        trial = study.ask()
+        stage_p = _suggest_params(trial, stage_specs)
+        merged = dict(fixed_params)
+        merged.update(stage_p)
+        trial_cfg = _make_trial_config(base_config, merged, ctx, grid_resolution)
+        return trial, merged, trial_cfg
+
+    def _record_trial(
+        trial: optuna.trial.Trial, merged_params: dict[str, float], loss: float
+    ) -> None:
+        nonlocal best_so_far
+        study.tell(trial, loss)
+        best_so_far = min(best_so_far, loss)
+        records.append(
+            TrialRecord(
+                trial_number=trial_number_offset + trial.number,
+                params=merged_params,
+                train_loss=loss,
+                best_so_far=best_so_far,
+                stage=stage_label,
+            )
+        )
+        if progress_callback is not None:
+            progress_callback(
+                trial_number_offset + len(records), total_trials_planned, best_so_far
+            )
+
+    if n_workers == 1:
+        for _ in range(n_trials):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            trial, merged, trial_cfg = _ask_trial_config()
+            loss, _, _ = _evaluate_dataset_worker(
+                train_entries,
+                trial_cfg,
+                ctx.machine,
+                target,
+                normalization,
+                ctx.edge_exclusion_mm,
+                dt_macro_s,
+                initial_film_thickness_um,
+                spatial_weighting=spatial_weighting,
+                cached_trajectories=cached_trajs,
+                bin_count_weighting=bin_count_weighting,
+            )
+            _record_trial(trial, merged, loss)
+    else:
+        in_flight: dict[
+            Future[tuple[float, list[EntryCalibrationEvaluation], float | None]],
+            tuple[optuna.trial.Trial, dict[str, float]],
+        ] = {}
+        submitted = 0
+
+        def _submit_next(pool: ProcessPoolExecutor) -> None:
+            nonlocal submitted
+            trial, merged, trial_cfg = _ask_trial_config()
+            fut = pool.submit(
+                _evaluate_dataset_worker,
+                train_entries,
+                trial_cfg,
+                ctx.machine,
+                target,
+                normalization,
+                ctx.edge_exclusion_mm,
+                dt_macro_s,
+                initial_film_thickness_um,
+                None,
+                spatial_weighting,
+                None,
+                bin_count_weighting,
+            )
+            in_flight[fut] = (trial, merged)
+            submitted += 1
+
+        ref_cfg = _make_trial_config(base_config, fixed_params, ctx, grid_resolution)
+        train_cached_trajs = _filter_cached_trajectories(
+            train_entries,
+            cached_trajs,
+            ref_cfg,
+            ctx.machine,
+            initial_film_thickness_um=initial_film_thickness_um,
+            dt_macro_s=dt_macro_s,
+        )
+        with ProcessPoolExecutor(
+            max_workers=n_workers,
+            initializer=_init_worker_liquid_cache,
+            initargs=(train_cached_trajs,),
+        ) as pool:
+            while submitted < n_trials and len(in_flight) < n_workers:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                _submit_next(pool)
+            while in_flight:
+                if cancel_event is not None and cancel_event.is_set():
+                    for fut in list(in_flight):
+                        if fut.cancel():
+                            in_flight.pop(fut, None)
+                    if not in_flight:
+                        break
+                done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                for fut in done:
+                    trial, merged = in_flight.pop(fut)
+                    loss, _, _ = fut.result()
+                    _record_trial(trial, merged, loss)
+                    if submitted < n_trials and not (
+                        cancel_event is not None and cancel_event.is_set()
+                    ):
+                        _submit_next(pool)
+
+    if records:
+        best_stage = {spec.name: float(study.best_params[spec.name]) for spec in stage_specs}
+    else:
+        best_stage = {spec.name: float(initial_stage_params[spec.name]) for spec in stage_specs}
+    return best_stage, records, best_so_far
+
+
+def _narrowed_local_specs(
+    resolved_params: Sequence[ResolvedParameterSpec],
+    center_params: dict[str, float],
+    half_fraction: float = 0.15,
+) -> tuple[ResolvedParameterSpec, ...]:
+    """Narrow search bounds around center_params for local high-resolution refinement."""
+    narrowed: list[ResolvedParameterSpec] = []
+    for spec in resolved_params:
+        center = float(center_params[spec.name])
+        if spec.use_log_scale:
+            log_lo = math.log10(spec.low)
+            log_hi = math.log10(spec.high)
+            log_c = math.log10(max(spec.low, min(spec.high, center)))
+            half = half_fraction * (log_hi - log_lo)
+            lo = 10.0 ** max(log_lo, log_c - half)
+            hi = 10.0 ** min(log_hi, log_c + half)
+        else:
+            half = half_fraction * (spec.high - spec.low)
+            lo = max(spec.low, center - half)
+            hi = min(spec.high, center + half)
+        if lo >= hi:
+            lo, hi = spec.low, spec.high
+        narrowed.append(
+            ResolvedParameterSpec(
+                name=spec.name,
+                label=spec.label,
+                unit=spec.unit,
+                param_type=spec.param_type,
+                low=lo,
+                high=hi,
+                use_log_scale=spec.use_log_scale,
+                baseline_value=min(max(center, lo), hi),
+            )
+        )
+    return tuple(narrowed)
+
+
+def _select_top_k_candidates(
+    trial_history: Sequence[TrialRecord],
+    k: int,
+) -> list[TrialRecord]:
+    """Return up to k distinct parameter-set trials ordered by lowest train_loss."""
+    ordered = sorted(
+        (rec for rec in trial_history if math.isfinite(rec.train_loss)),
+        key=lambda rec: rec.train_loss,
+    )
+    selected: list[TrialRecord] = []
+    seen_keys: set[tuple[tuple[str, float], ...]] = set()
+    for rec in ordered:
+        key = tuple((name, float(rec.params[name])) for name in sorted(rec.params))
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        selected.append(rec)
+        if len(selected) >= k:
+            break
+    return selected
+
+
+def _run_multi_fidelity_verification(
+    *,
+    trial_history: Sequence[TrialRecord],
+    train_entries: Sequence[CalibrationDatasetEntry],
+    base_config: SimConfig,
+    ctx: _ResolvedRunContext,
+    target: CalibrationTarget,
+    normalization: NormalizationMode,
+    spatial_weighting: SpatialWeightingMode,
+    coarse_grid_resolution: int,
+    dt_macro_s: float | None,
+    initial_film_thickness_um: float,
+    verify_top_k: int,
+    drift_warning_threshold: float,
+    verify_local_refinement_trials: int,
+    n_workers: int,
+    seed: int,
+    fine_cached_trajs: dict[str, LiquidTrajectory] | None,
+    coarse_cached_trajs: dict[str, LiquidTrajectory] | None,
+    cancel_event: threading.Event | None,
+) -> (
+    tuple[
+        MultiFidelityReport,
+        dict[str, float],
+        float,
+        list[EntryCalibrationEvaluation],
+        float | None,
+    ]
+    | None
+):
+    """Re-evaluate Top-K coarse candidates at base_config.grid_resolution and select the best."""
+    top_records = _select_top_k_candidates(trial_history, verify_top_k)
+    if not top_records:
+        return None
+    candidates: list[MultiFidelityCandidate] = []
+    best_idx = 0
+    best_fine_nrmse = float("inf")
+    best_evals: list[EntryCalibrationEvaluation] = []
+    best_k_star: float | None = None
+
+    for rank_idx, rec in enumerate(top_records, start=1):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        coarse_nrmse = float(rec.train_loss)
+        if target == "pre":
+            coarse_cfg = _make_trial_config(
+                base_config, rec.params, ctx, coarse_grid_resolution
+            )
+            coarse_nrmse, _, _ = _evaluate_dataset_worker(
+                train_entries,
+                coarse_cfg,
+                ctx.machine,
+                target,
+                normalization,
+                ctx.edge_exclusion_mm,
+                dt_macro_s,
+                initial_film_thickness_um,
+                spatial_weighting=spatial_weighting,
+                cached_trajectories=coarse_cached_trajs,
+                bin_count_weighting=False,
+            )
+
+        fine_cfg = _make_trial_config(base_config, rec.params, ctx, None)
+        fine_nrmse, fine_evals, fine_k_star = _evaluate_dataset_worker(
+            train_entries,
+            fine_cfg,
+            ctx.machine,
+            target,
+            normalization,
+            ctx.edge_exclusion_mm,
+            dt_macro_s,
+            initial_film_thickness_um,
+            spatial_weighting=spatial_weighting,
+            cached_trajectories=fine_cached_trajs,
+            bin_count_weighting=False,
+        )
+        abs_drift = abs(fine_nrmse - coarse_nrmse)
+        rel_drift = abs_drift / max(abs(coarse_nrmse), 1e-12)
+        cand = MultiFidelityCandidate(
+            rank_coarse=rank_idx,
+            trial_number=rec.trial_number,
+            params=dict(rec.params),
+            coarse_nrmse=coarse_nrmse,
+            fine_nrmse=fine_nrmse,
+            abs_drift=abs_drift,
+            relative_drift=rel_drift,
+            global_scale_factor=fine_k_star,
+        )
+        candidates.append(cand)
+        is_better = not best_evals or (
+            math.isfinite(fine_nrmse)
+            and (not math.isfinite(best_fine_nrmse) or fine_nrmse < best_fine_nrmse)
+        )
+        if is_better:
+            best_fine_nrmse = fine_nrmse
+            best_idx = len(candidates) - 1
+            best_evals = fine_evals
+            best_k_star = fine_k_star
+
+    if not candidates:
+        return None
+
+    chosen = candidates[best_idx]
+    chosen_params = dict(chosen.params)
+    local_improved = False
+    if verify_local_refinement_trials > 0 and not (
+        cancel_event is not None and cancel_event.is_set()
+    ):
+        local_specs = _narrowed_local_specs(ctx.resolved_params, chosen_params)
+        local_best_params, _, _ = _run_optuna_stage(
+            stage_specs=local_specs,
+            fixed_params=chosen_params,
+            initial_stage_params=chosen_params,
+            train_entries=train_entries,
+            base_config=base_config,
+            ctx=ctx,
+            target=target,
+            normalization=normalization,
+            spatial_weighting=spatial_weighting,
+            grid_resolution=None,
+            dt_macro_s=dt_macro_s,
+            initial_film_thickness_um=initial_film_thickness_um,
+            n_trials=verify_local_refinement_trials,
+            n_workers=n_workers,
+            seed=seed + 997,
+            cached_trajs=fine_cached_trajs,
+            bin_count_weighting=False,
+            stage_label=None,
+            trial_number_offset=0,
+            total_trials_planned=verify_local_refinement_trials,
+            best_so_far_in=best_fine_nrmse,
+            progress_callback=None,
+            cancel_event=cancel_event,
+        )
+        refined_params = dict(chosen_params)
+        refined_params.update(local_best_params)
+        refined_cfg = _make_trial_config(base_config, refined_params, ctx, None)
+        ref_nrmse, ref_evals, ref_k_star = _evaluate_dataset_worker(
+            train_entries,
+            refined_cfg,
+            ctx.machine,
+            target,
+            normalization,
+            ctx.edge_exclusion_mm,
+            dt_macro_s,
+            initial_film_thickness_um,
+            spatial_weighting=spatial_weighting,
+            cached_trajectories=fine_cached_trajs,
+            bin_count_weighting=False,
+        )
+        if math.isfinite(ref_nrmse) and (
+            not math.isfinite(best_fine_nrmse) or ref_nrmse < best_fine_nrmse
+        ):
+            best_fine_nrmse = ref_nrmse
+            chosen_params = refined_params
+            best_evals = ref_evals
+            best_k_star = ref_k_star
+            local_improved = True
+
+    mesh_abs_drift = chosen.abs_drift
+    mesh_rel_drift = chosen.relative_drift
+    drift_warning = (
+        f"Coarse-to-fine mesh drift {mesh_rel_drift * 100.0:.1f}% "
+        f"(grid {coarse_grid_resolution} -> {base_config.grid_resolution}: "
+        f"NRMSE {chosen.coarse_nrmse:.4f} -> {chosen.fine_nrmse:.4f}) exceeds "
+        f"threshold {drift_warning_threshold * 100.0:.1f}%."
+        if mesh_rel_drift > drift_warning_threshold
+        else None
+    )
+    report = MultiFidelityReport(
+        coarse_grid_resolution=coarse_grid_resolution,
+        fine_grid_resolution=int(base_config.grid_resolution),
+        top_k_requested=verify_top_k,
+        candidates=tuple(candidates),
+        selected_rank_coarse=chosen.rank_coarse,
+        selected_trial_number=chosen.trial_number,
+        coarse_nrmse=chosen.coarse_nrmse,
+        fine_nrmse=best_fine_nrmse,
+        abs_drift=mesh_abs_drift,
+        relative_drift=mesh_rel_drift,
+        drift_threshold=drift_warning_threshold,
+        drift_warning=drift_warning,
+        local_refinement_trials=verify_local_refinement_trials,
+        local_refinement_improved=local_improved,
+    )
+    return report, chosen_params, best_fine_nrmse, best_evals, best_k_star
+
+
 def run_calibration(
     dataset: Sequence[CalibrationDatasetEntry],
     base_config: SimConfig,
@@ -810,6 +1238,11 @@ def run_calibration(
     seed: int = 42,
     pre_seed: int | None = None,
     use_liquid_cache: bool = True,
+    hierarchical: bool = False,
+    upstream_trials: int | None = None,
+    verify_top_k: int = 3,
+    drift_warning_threshold: float = 0.15,
+    verify_local_refinement_trials: int = 0,
     progress_callback: Callable[[int, int, float], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> CalibrationResult:
@@ -820,6 +1253,18 @@ def run_calibration(
         raise ValueError(f"n_workers must be >= 1, got {n_workers}")
     if spatial_weighting not in VALID_SPATIAL_WEIGHTING_MODES:
         raise ValueError(f"Unsupported spatial weighting mode: {spatial_weighting!r}")
+    if verify_top_k < 0:
+        raise ValueError(f"verify_top_k must be >= 0, got {verify_top_k}")
+    if drift_warning_threshold < 0.0:
+        raise ValueError(
+            f"drift_warning_threshold must be >= 0, got {drift_warning_threshold}"
+        )
+    if verify_local_refinement_trials < 0:
+        raise ValueError(
+            f"verify_local_refinement_trials must be >= 0, got {verify_local_refinement_trials}"
+        )
+    if upstream_trials is not None and upstream_trials < 1:
+        raise ValueError(f"upstream_trials must be >= 1, got {upstream_trials}")
 
     train_entries = [e for e in dataset if e.split == "train"]
     val_entries = [e for e in dataset if e.split == "validation"]
@@ -839,9 +1284,25 @@ def run_calibration(
         base_config, ctx.baseline_params, ctx, calibration_grid_resolution
     )
 
+    stage1_specs = [
+        s
+        for s in ctx.resolved_params
+        if s.name in LIQUID_CONFIG_FIELDS or s.name == "grid_resolution"
+    ]
+    stage2_specs = [
+        s
+        for s in ctx.resolved_params
+        if s.name not in LIQUID_CONFIG_FIELDS and s.name != "grid_resolution"
+    ]
+    use_hierarchical = bool(hierarchical and stage1_specs and stage2_specs)
+
     liquid_cache: LiquidTrajectoryCache | None = None
     cached_trajs: dict[str, LiquidTrajectory] | None = None
-    if use_liquid_cache and is_downstream_only_parameter_set(ctx.resolved_params):
+    fine_liquid_cache: LiquidTrajectoryCache | None = None
+    fine_cached_trajs: dict[str, LiquidTrajectory] | None = None
+    if not use_hierarchical and use_liquid_cache and is_downstream_only_parameter_set(
+        ctx.resolved_params
+    ):
         liquid_cache, cached_trajs = _prepopulate_liquid_trajectories(
             train_entries + val_entries,
             base_eval_cfg,
@@ -852,21 +1313,237 @@ def run_calibration(
         )
 
     try:
-        baseline_train_nrmse, baseline_train_evals, baseline_k_star = _evaluate_dataset_worker(
-            train_entries,
-            base_eval_cfg,
-            ctx.machine,
-            target,
-            normalization,
-            ctx.edge_exclusion_mm,
-            dt_macro_s,
-            initial_film_thickness_um,
-            spatial_weighting=spatial_weighting,
-            cached_trajectories=cached_trajs,
+        search_bin_count_weighting = target == "pre"
+        trial_history: list[TrialRecord] = []
+        best_so_far = float("inf")
+
+        if use_hierarchical:
+            s1_trials = (
+                int(upstream_trials)
+                if upstream_trials is not None
+                else max(1, n_trials // 2)
+            )
+            s2_trials = (
+                int(n_trials)
+                if upstream_trials is not None
+                else max(1, n_trials - s1_trials)
+            )
+            total_planned = s1_trials + s2_trials
+            s1_best, s1_records, best_so_far = _run_optuna_stage(
+                stage_specs=stage1_specs,
+                fixed_params=ctx.baseline_params,
+                initial_stage_params=ctx.baseline_params,
+                train_entries=train_entries,
+                base_config=base_config,
+                ctx=ctx,
+                target=target,
+                normalization=normalization,
+                spatial_weighting=spatial_weighting,
+                grid_resolution=calibration_grid_resolution,
+                dt_macro_s=dt_macro_s,
+                initial_film_thickness_um=initial_film_thickness_um,
+                n_trials=s1_trials,
+                n_workers=n_workers,
+                seed=seed,
+                cached_trajs=None,
+                bin_count_weighting=search_bin_count_weighting,
+                stage_label="upstream",
+                trial_number_offset=0,
+                total_trials_planned=total_planned,
+                best_so_far_in=best_so_far,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
+            )
+            trial_history.extend(s1_records)
+
+            fixed_for_s2 = dict(ctx.baseline_params)
+            fixed_for_s2.update(s1_best)
+            if use_liquid_cache and not (cancel_event is not None and cancel_event.is_set()):
+                s2_ref_cfg = _make_trial_config(
+                    base_config, fixed_for_s2, ctx, calibration_grid_resolution
+                )
+                liquid_cache, cached_trajs = _prepopulate_liquid_trajectories(
+                    train_entries + val_entries,
+                    s2_ref_cfg,
+                    ctx.machine,
+                    initial_film_thickness_um=initial_film_thickness_um,
+                    dt_macro_s=dt_macro_s,
+                    cancel_event=cancel_event,
+                )
+
+            s2_best, s2_records, best_so_far = _run_optuna_stage(
+                stage_specs=stage2_specs,
+                fixed_params=fixed_for_s2,
+                initial_stage_params=ctx.baseline_params,
+                train_entries=train_entries,
+                base_config=base_config,
+                ctx=ctx,
+                target=target,
+                normalization=normalization,
+                spatial_weighting=spatial_weighting,
+                grid_resolution=calibration_grid_resolution,
+                dt_macro_s=dt_macro_s,
+                initial_film_thickness_um=initial_film_thickness_um,
+                n_trials=s2_trials,
+                n_workers=n_workers,
+                seed=seed + 1,
+                cached_trajs=cached_trajs,
+                bin_count_weighting=search_bin_count_weighting,
+                stage_label="downstream",
+                trial_number_offset=len(s1_records),
+                total_trials_planned=total_planned,
+                best_so_far_in=best_so_far,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
+            )
+            trial_history.extend(s2_records)
+            best_params = dict(fixed_for_s2)
+            best_params.update(s2_best)
+        else:
+            best_stage_params, single_records, best_so_far = _run_optuna_stage(
+                stage_specs=ctx.resolved_params,
+                fixed_params=ctx.baseline_params,
+                initial_stage_params=ctx.baseline_params,
+                train_entries=train_entries,
+                base_config=base_config,
+                ctx=ctx,
+                target=target,
+                normalization=normalization,
+                spatial_weighting=spatial_weighting,
+                grid_resolution=calibration_grid_resolution,
+                dt_macro_s=dt_macro_s,
+                initial_film_thickness_um=initial_film_thickness_um,
+                n_trials=n_trials,
+                n_workers=n_workers,
+                seed=seed,
+                cached_trajs=cached_trajs,
+                bin_count_weighting=search_bin_count_weighting,
+                stage_label=None,
+                trial_number_offset=0,
+                total_trials_planned=n_trials,
+                best_so_far_in=best_so_far,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
+            )
+            trial_history.extend(single_records)
+            best_params = (
+                dict(best_stage_params)
+                if trial_history
+                else dict(ctx.baseline_params)
+            )
+
+        multi_fidelity_report: MultiFidelityReport | None = None
+        mf_outcome: (
+            tuple[
+                MultiFidelityReport,
+                dict[str, float],
+                float,
+                list[EntryCalibrationEvaluation],
+                float | None,
+            ]
+            | None
+        ) = None
+        should_verify_mf = (
+            calibration_grid_resolution is not None
+            and int(calibration_grid_resolution) < int(base_config.grid_resolution)
+            and verify_top_k > 0
+            and any(math.isfinite(rec.train_loss) for rec in trial_history)
+            and not (cancel_event is not None and cancel_event.is_set())
         )
-        if val_entries:
-            baseline_val_nrmse_val, baseline_val_evals, _ = _evaluate_dataset_worker(
-                val_entries,
+        if should_verify_mf:
+            assert calibration_grid_resolution is not None
+            if use_liquid_cache and is_downstream_only_parameter_set(ctx.resolved_params):
+                fine_base_cfg = _make_trial_config(
+                    base_config, ctx.baseline_params, ctx, None
+                )
+                fine_liquid_cache, fine_cached_trajs = _prepopulate_liquid_trajectories(
+                    train_entries + val_entries,
+                    fine_base_cfg,
+                    ctx.machine,
+                    initial_film_thickness_um=initial_film_thickness_um,
+                    dt_macro_s=dt_macro_s,
+                    cancel_event=cancel_event,
+                )
+            mf_outcome = _run_multi_fidelity_verification(
+                trial_history=trial_history,
+                train_entries=train_entries,
+                base_config=base_config,
+                ctx=ctx,
+                target=target,
+                normalization=normalization,
+                spatial_weighting=spatial_weighting,
+                coarse_grid_resolution=int(calibration_grid_resolution),
+                dt_macro_s=dt_macro_s,
+                initial_film_thickness_um=initial_film_thickness_um,
+                verify_top_k=verify_top_k,
+                drift_warning_threshold=drift_warning_threshold,
+                verify_local_refinement_trials=verify_local_refinement_trials,
+                n_workers=n_workers,
+                seed=seed,
+                fine_cached_trajs=fine_cached_trajs,
+                coarse_cached_trajs=cached_trajs,
+                cancel_event=cancel_event,
+            )
+
+        if mf_outcome is not None:
+            (
+                multi_fidelity_report,
+                best_params,
+                best_train_nrmse,
+                best_train_evals,
+                best_k_star,
+            ) = mf_outcome
+            fine_baseline_cfg = _make_trial_config(
+                base_config, ctx.baseline_params, ctx, None
+            )
+            (
+                baseline_train_nrmse,
+                baseline_train_evals,
+                baseline_k_star,
+            ) = _evaluate_dataset_worker(
+                train_entries,
+                fine_baseline_cfg,
+                ctx.machine,
+                target,
+                normalization,
+                ctx.edge_exclusion_mm,
+                dt_macro_s,
+                initial_film_thickness_um,
+                spatial_weighting=spatial_weighting,
+                cached_trajectories=fine_cached_trajs,
+            )
+            if val_entries:
+                (
+                    baseline_val_nrmse_val,
+                    baseline_val_evals,
+                    _,
+                ) = _evaluate_dataset_worker(
+                    val_entries,
+                    fine_baseline_cfg,
+                    ctx.machine,
+                    target,
+                    normalization,
+                    ctx.edge_exclusion_mm,
+                    dt_macro_s,
+                    initial_film_thickness_um,
+                    fixed_scale_factor=baseline_k_star,
+                    spatial_weighting=spatial_weighting,
+                    cached_trajectories=fine_cached_trajs,
+                )
+                baseline_val_nrmse: float | None = baseline_val_nrmse_val
+            else:
+                baseline_val_nrmse = None
+                baseline_val_evals = []
+
+            val_eval_cfg = _make_trial_config(base_config, best_params, ctx, None)
+            val_cached_trajs = fine_cached_trajs
+        else:
+            (
+                baseline_train_nrmse,
+                baseline_train_evals,
+                baseline_k_star,
+            ) = _evaluate_dataset_worker(
+                train_entries,
                 base_eval_cfg,
                 ctx.machine,
                 target,
@@ -874,163 +1551,54 @@ def run_calibration(
                 ctx.edge_exclusion_mm,
                 dt_macro_s,
                 initial_film_thickness_um,
-                fixed_scale_factor=baseline_k_star,
                 spatial_weighting=spatial_weighting,
                 cached_trajectories=cached_trajs,
             )
-            baseline_val_nrmse: float | None = baseline_val_nrmse_val
-        else:
-            baseline_val_nrmse = None
-            baseline_val_evals = []
-
-        optuna.logging.set_verbosity(optuna.logging.WARNING)
-        sampler = optuna.samplers.TPESampler(seed=seed, multivariate=True)
-        study = optuna.create_study(direction="minimize", sampler=sampler)
-        study.enqueue_trial(
-            {
-                spec.name: (
-                    int(round(spec.baseline_value))
-                    if spec.param_type == "int"
-                    else spec.baseline_value
-                )
-                for spec in ctx.resolved_params
-            }
-        )
-
-        search_bin_count_weighting = target == "pre"
-
-        trial_history: list[TrialRecord] = []
-        best_so_far = float("inf")
-
-        def _ask_trial_config() -> tuple[optuna.trial.Trial, dict[str, float], SimConfig]:
-            trial = study.ask()
-            params = _suggest_params(trial, ctx.resolved_params)
-            trial_cfg = _make_trial_config(base_config, params, ctx, calibration_grid_resolution)
-            return trial, params, trial_cfg
-
-        def _record_trial(
-            trial: optuna.trial.Trial, params: dict[str, float], loss: float
-        ) -> None:
-            nonlocal best_so_far
-            study.tell(trial, loss)
-            best_so_far = min(best_so_far, loss)
-            trial_history.append(
-                TrialRecord(
-                    trial_number=trial.number,
-                    params=params,
-                    train_loss=loss,
-                    best_so_far=best_so_far,
-                )
-            )
-            if progress_callback is not None:
-                progress_callback(len(trial_history), n_trials, best_so_far)
-
-        if n_workers == 1:
-            for _ in range(n_trials):
-                if cancel_event is not None and cancel_event.is_set():
-                    break
-                trial, params, trial_cfg = _ask_trial_config()
-                loss, _, _ = _evaluate_dataset_worker(
-                    train_entries,
-                    trial_cfg,
+            if val_entries:
+                (
+                    baseline_val_nrmse_val,
+                    baseline_val_evals,
+                    _,
+                ) = _evaluate_dataset_worker(
+                    val_entries,
+                    base_eval_cfg,
                     ctx.machine,
                     target,
                     normalization,
                     ctx.edge_exclusion_mm,
                     dt_macro_s,
                     initial_film_thickness_um,
+                    fixed_scale_factor=baseline_k_star,
                     spatial_weighting=spatial_weighting,
                     cached_trajectories=cached_trajs,
-                    bin_count_weighting=search_bin_count_weighting,
                 )
-                _record_trial(trial, params, loss)
-        else:
-            in_flight: dict[
-                Future[tuple[float, list[EntryCalibrationEvaluation], float | None]],
-                tuple[optuna.trial.Trial, dict[str, float]],
-            ] = {}
-            submitted = 0
+                baseline_val_nrmse = baseline_val_nrmse_val
+            else:
+                baseline_val_nrmse = None
+                baseline_val_evals = []
 
-            def _submit_next(pool: ProcessPoolExecutor) -> None:
-                nonlocal submitted
-                trial, params, trial_cfg = _ask_trial_config()
-                fut = pool.submit(
-                    _evaluate_dataset_worker,
-                    train_entries,
-                    trial_cfg,
-                    ctx.machine,
-                    target,
-                    normalization,
-                    ctx.edge_exclusion_mm,
-                    dt_macro_s,
-                    initial_film_thickness_um,
-                    None,
-                    spatial_weighting,
-                    None,
-                    search_bin_count_weighting,
-                )
-                in_flight[fut] = (trial, params)
-                submitted += 1
-
-            train_cached_trajs = _filter_cached_trajectories(
-                train_entries,
-                cached_trajs,
-                base_eval_cfg,
-                ctx.machine,
-                initial_film_thickness_um=initial_film_thickness_um,
-                dt_macro_s=dt_macro_s,
+            best_eval_cfg = _make_trial_config(
+                base_config, best_params, ctx, calibration_grid_resolution
             )
-            with ProcessPoolExecutor(
-                max_workers=n_workers,
-                initializer=_init_worker_liquid_cache,
-                initargs=(train_cached_trajs,),
-            ) as pool:
-                while submitted < n_trials and len(in_flight) < n_workers:
-                    if cancel_event is not None and cancel_event.is_set():
-                        break
-                    _submit_next(pool)
-                while in_flight:
-                    if cancel_event is not None and cancel_event.is_set():
-                        for fut in list(in_flight):
-                            if fut.cancel():
-                                in_flight.pop(fut, None)
-                        if not in_flight:
-                            break
-                    done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
-                    for fut in done:
-                        trial, params = in_flight.pop(fut)
-                        loss, _, _ = fut.result()
-                        _record_trial(trial, params, loss)
-                        if submitted < n_trials and not (
-                            cancel_event is not None and cancel_event.is_set()
-                        ):
-                            _submit_next(pool)
-
-        best_params: dict[str, float] = (
-            {spec.name: float(study.best_params[spec.name]) for spec in ctx.resolved_params}
-            if trial_history
-            else dict(ctx.baseline_params)
-        )
-        best_eval_cfg = _make_trial_config(
-            base_config, best_params, ctx, calibration_grid_resolution
-        )
-        best_train_nrmse, best_train_evals, best_k_star = _evaluate_dataset_worker(
-            train_entries,
-            best_eval_cfg,
-            ctx.machine,
-            target,
-            normalization,
-            ctx.edge_exclusion_mm,
-            dt_macro_s,
-            initial_film_thickness_um,
-            spatial_weighting=spatial_weighting,
-            cached_trajectories=cached_trajs,
-        )
+            best_train_nrmse, best_train_evals, best_k_star = _evaluate_dataset_worker(
+                train_entries,
+                best_eval_cfg,
+                ctx.machine,
+                target,
+                normalization,
+                ctx.edge_exclusion_mm,
+                dt_macro_s,
+                initial_film_thickness_um,
+                spatial_weighting=spatial_weighting,
+                cached_trajectories=cached_trajs,
+            )
+            val_eval_cfg = best_eval_cfg
+            val_cached_trajs = cached_trajs
 
         if val_entries:
             best_val_nrmse_val, best_val_evals, _ = _evaluate_dataset_worker(
                 val_entries,
-                best_eval_cfg,
+                val_eval_cfg,
                 ctx.machine,
                 target,
                 normalization,
@@ -1039,7 +1607,7 @@ def run_calibration(
                 initial_film_thickness_um,
                 fixed_scale_factor=best_k_star,
                 spatial_weighting=spatial_weighting,
-                cached_trajectories=cached_trajs,
+                cached_trajectories=val_cached_trajs,
             )
             best_val_nrmse: float | None = best_val_nrmse_val
         else:
@@ -1048,6 +1616,8 @@ def run_calibration(
     finally:
         if liquid_cache is not None:
             liquid_cache.clear()
+        if fine_liquid_cache is not None:
+            fine_liquid_cache.clear()
 
     best_config_user_res = fold_global_scale_into_config(
         _make_trial_config(base_config, best_params, ctx, None),
@@ -1064,9 +1634,23 @@ def run_calibration(
         if is_underdetermined
         else None
     )
-    parameter_identifiability = compute_parameter_identifiability(
-        ctx.resolved_params, sorted_history
-    )
+    if use_hierarchical:
+        s1_ident = compute_parameter_identifiability(
+            stage1_specs, [rec for rec in sorted_history if rec.stage == "upstream"]
+        )
+        s2_ident = compute_parameter_identifiability(
+            stage2_specs, [rec for rec in sorted_history if rec.stage == "downstream"]
+        )
+        ident_by_name = {
+            item.parameter_name: item for item in (*s1_ident, *s2_ident)
+        }
+        parameter_identifiability = tuple(
+            ident_by_name[spec.name] for spec in ctx.resolved_params
+        )
+    else:
+        parameter_identifiability = compute_parameter_identifiability(
+            ctx.resolved_params, sorted_history
+        )
 
     return CalibrationResult(
         target=target,
@@ -1091,8 +1675,12 @@ def run_calibration(
         global_scale_factor=best_k_star,
         spatial_weighting=spatial_weighting,
         boundary_warnings=boundary_warnings,
-        used_liquid_cache=bool(cached_trajs),
+        used_liquid_cache=bool(cached_trajs or fine_cached_trajs),
         is_underdetermined=is_underdetermined,
         underdetermined_warning=underdetermined_warning,
         parameter_identifiability=parameter_identifiability,
+        used_hierarchical=use_hierarchical,
+        stage1_param_names=tuple(s.name for s in stage1_specs) if use_hierarchical else (),
+        stage2_param_names=tuple(s.name for s in stage2_specs) if use_hierarchical else (),
+        multi_fidelity=multi_fidelity_report,
     )

@@ -113,6 +113,7 @@ class CalibrationDatasetEntry:
     split: DatasetSplit = "train"
     weight: float = 1.0
     machine_config: MachineConfig | None = None
+    target: CalibrationTarget | None = None
 
     def __post_init__(self) -> None:
         r_arr = np.asarray(self.exp_radius_mm, dtype=np.float64)
@@ -127,6 +128,8 @@ class CalibrationDatasetEntry:
             raise ValueError("CalibrationDatasetEntry requires at least 2 radial data points")
         if self.weight <= 0.0:
             raise ValueError(f"weight must be > 0, got {self.weight}")
+        if self.target is not None and self.target not in ("etching", "pre", "charging"):
+            raise ValueError(f"Unsupported calibration target: {self.target!r}")
         object.__setattr__(self, "exp_radius_mm", r_arr)
         object.__setattr__(self, "exp_values", v_arr)
 
@@ -198,6 +201,41 @@ class TrialRecord:
     params: dict[str, float]
     train_loss: float
     best_so_far: float
+    stage: str | None = None
+
+
+@dataclass(frozen=True)
+class MultiFidelityCandidate:
+    """Coarse-to-fine re-evaluation record for one Top-K candidate."""
+
+    rank_coarse: int
+    trial_number: int
+    params: dict[str, float]
+    coarse_nrmse: float
+    fine_nrmse: float
+    abs_drift: float
+    relative_drift: float
+    global_scale_factor: float | None = None
+
+
+@dataclass(frozen=True)
+class MultiFidelityReport:
+    """Summary of coarse-to-fine Top-K verification and mesh convergence drift."""
+
+    coarse_grid_resolution: int
+    fine_grid_resolution: int
+    top_k_requested: int
+    candidates: tuple[MultiFidelityCandidate, ...]
+    selected_rank_coarse: int
+    selected_trial_number: int
+    coarse_nrmse: float
+    fine_nrmse: float
+    abs_drift: float
+    relative_drift: float
+    drift_threshold: float
+    drift_warning: str | None = None
+    local_refinement_trials: int = 0
+    local_refinement_improved: bool = False
 
 
 @dataclass(frozen=True)
@@ -260,6 +298,10 @@ class CalibrationResult:
     is_underdetermined: bool = False
     underdetermined_warning: str | None = None
     parameter_identifiability: tuple[ParameterIdentifiability, ...] = ()
+    used_hierarchical: bool = False
+    stage1_param_names: tuple[str, ...] = ()
+    stage2_param_names: tuple[str, ...] = ()
+    multi_fidelity: MultiFidelityReport | None = None
 
     def apply_to_config(self, config: SimConfig) -> SimConfig:
         """Return a copy of config with calibrated best_params and folded global scale applied."""

@@ -1,0 +1,171 @@
+{
+  "schema_version": 2,
+  "recipe": {
+    "name": "doe_300rpm_1500ml_por",
+    "spin_dir": "ccw",
+    "processes": [
+      {
+        "arm_id": 1,
+        "flow_rate_ml_min": 1500.0,
+        "total_duration_s": 10.0,
+        "spin_params": {
+          "mode": "Simple",
+          "rpm": 300.0,
+          "start_rpm": 0.0,
+          "end_rpm": 300.0
+        },
+        "start_from_center": false,
+        "steps": [
+          {
+            "pos": -85.0,
+            "speed": 0.0
+          },
+          {
+            "pos": -75.0,
+            "speed": 20.0
+          },
+          {
+            "pos": -65.0,
+            "speed": 80.0
+          },
+          {
+            "pos": -10.0,
+            "speed": 80.0
+          },
+          {
+            "pos": 0.0,
+            "speed": 20.0
+          },
+          {
+            "pos": 10.0,
+            "speed": 0.0
+          }
+        ],
+        "fluid": {
+          "name": "DIW",
+          "density_kg_m3": 998.0,
+          "viscosity_mpa_s": 1.0,
+          "surface_tension_mn_m": 72.8,
+          "evaporation_rate_um_s": 0.3,
+          "conductivity_s_m": 5e-09,
+          "relative_permittivity": 80.0
+        }
+      }
+    ]
+  },
+  "machine_config": {
+    "name": "EOS",
+    "max_nozzle_speed_mms": 250.0,
+    "wafer": {
+      "diameter_mm": 300.0,
+      "notch_depth_mm": 15.0,
+      "notch_half_width_mm": 7.5
+    },
+    "nozzle_radius_mm": 2.0,
+    "nozzle_z_height_mm": 15.0,
+    "arms": {
+      "1": {
+        "arm_id": 1,
+        "pivot_mm": [
+          -278.0,
+          -220.5
+        ],
+        "home_mm": [
+          -248.309,
+          133.086
+        ],
+        "arm_length_mm": 354.83,
+        "p_start_mm": [
+          -115.948,
+          95.163
+        ],
+        "p_end_mm": [
+          66.267,
+          -134.568
+        ]
+      },
+      "2": {
+        "arm_id": 2,
+        "pivot_mm": [
+          278.0,
+          -220.5
+        ],
+        "home_mm": [
+          248.926,
+          133.137
+        ],
+        "arm_length_mm": 354.83,
+        "p_start_mm": [
+          115.948,
+          95.163
+        ],
+        "p_end_mm": [
+          -66.267,
+          -134.568
+        ]
+      },
+      "3": {
+        "arm_id": 3,
+        "pivot_mm": [
+          185.3,
+          -326.0
+        ],
+        "home_mm": [
+          -150.0,
+          -158.075
+        ],
+        "arm_length_mm": 375.0,
+        "p_start_mm": [
+          -112.95720518685695,
+          -98.69483165989139
+        ],
+        "p_end_mm": [
+          142.59091432950606,
+          46.55997369710882
+        ]
+      }
+    }
+  },
+  "sim_config": {
+    "grid_resolution": 128,
+    "cfl_max": 0.25,
+    "output_fps": 30.0,
+    "keyframe_fps": 10.0,
+    "report_interval_mm": 2.0,
+    "report_log_interval_s": 0.01,
+    "edge_exclusion_mm": 3.0,
+    "transition_arm_speed_ratio": 0.8,
+    "arm_change_pause_s": 1.0,
+    "center_pause_s": 0.8,
+    "critical_dewetting_thickness_um": 3.0,
+    "nozzle_impact_radius_mm": 5.0,
+    "leveling_coeff": 1.0,
+    "rpm_evap_coeff": 0.005,
+    "dry_out_threshold_pct": 1.0,
+    "etching_global_scale": 1.0,
+    "etching_tau_s": 0.3,
+    "etching_saturation_thickness_um": 2.0,
+    "etching_base_spin_decay_per_s": 2.0,
+    "etching_impingement_bonus": 1.2,
+    "etching_geo_smoothing": 0.1,
+    "etching_saturation_threshold": 0.0,
+    "etching_shear_coeff": 0.0001,
+    "pre_alpha": 0.001,
+    "pre_beta": 0.5,
+    "pre_grid_size_mm": 5.0,
+    "pre_q_ref_ml_min": 1000.0,
+    "pre_gamma_base": 0.001,
+    "pre_defect_count": 10000,
+    "pre_defect_cali": 5.0,
+    "pre_trans_sensitivity": 100.0,
+    "pre_redep_coeff": 0.01,
+    "pre_seed": 42,
+    "charging_efficiency": -5e-05,
+    "charging_rpm_factor": 5.0,
+    "surface_diffusion_coeff": 0.1,
+    "charging_diffusion_stability_limit": 0.25,
+    "charging_spray_radius_mm": 2.0,
+    "charging_base_spin_decay_per_s": 2.0,
+    "kpfm_capacitance": 1e-10
+  }
+}
