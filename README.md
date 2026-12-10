@@ -296,7 +296,7 @@ eos-sim batch \
     "name": "DOE_HighRPM",
     "recipe": "recipes/high_rpm.json",
     "exp_csv": "exp_data/high_rpm_etch.csv",
-    "split": "val",
+    "split": "validation",
     "weight": 1.0
   }
 ]
@@ -308,7 +308,7 @@ eos-sim batch \
 eos-sim calibrate \
   --manifest manifest.json \
   --target etching \
-  --normalization mean \
+  --normalization global_scale \
   --edge-exclusion-mm 3.0 \
   --sensitivity \
   --trials 40 \
@@ -317,7 +317,7 @@ eos-sim calibrate \
   --output-report ./calibration_report.json
 ```
 - `--target`：可選 `etching`、`pre` 或 `charging`。
-- `--normalization`：可選 `mean`（平均值正規化，適合比較形狀分佈）、`minmax` 或 `none`。
+- `--normalization`：可選 `global_scale`（預設，跨配方共享全域最佳比例係數 $K^*$，保留轉速/流量/時間跨配方尺度關係並自動回寫實體比例參數）、`mean`（單一配方平均值正規化）、`minmax` 或 `none`。
 - `--sensitivity`：在 Optuna 最佳化前先執行 OAT（One-at-a-Time）單因子敏感度篩選。
 
 ---

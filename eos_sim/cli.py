@@ -278,6 +278,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     payload: dict[str, Any] = {
         "target": result.target,
         "normalization": result.normalization,
+        "global_scale_factor": result.global_scale_factor,
         "edge_exclusion_mm": result.edge_exclusion_mm,
         "used_pre_seed": result.used_pre_seed,
         "baseline_train_nrmse": result.baseline_train_nrmse,
@@ -327,7 +328,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--recipe", type=Path, default=None, help="Single recipe path (with --exp-csv)")
     p_cal.add_argument("--exp-csv", type=Path, default=None, help="Experimental radial CSV path")
     p_cal.add_argument("--target", choices=["etching", "pre", "charging"], required=True)
-    p_cal.add_argument("--normalization", choices=["mean", "minmax", "none"], default="mean")
+    p_cal.add_argument(
+        "--normalization",
+        choices=["global_scale", "mean", "minmax", "none"],
+        default="global_scale",
+    )
     p_cal.add_argument("--edge-exclusion-mm", type=float, default=None)
     p_cal.add_argument("--params", type=str, default=None, help="Comma-separated tuning parameter names")
     p_cal.add_argument("--trials", type=int, default=20)

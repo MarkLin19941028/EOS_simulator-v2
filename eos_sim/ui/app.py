@@ -1533,6 +1533,7 @@ def _render_autotuner_page() -> None:
         target = target_labels[target_label]
     with c2:
         norm_labels: dict[str, NormalizationMode] = {
+            "Global Scale-Invariant (K*)": "global_scale",
             "Normalized Shape (Mean)": "mean",
             "Normalized Shape (Min-Max)": "minmax",
             "Absolute Values (None)": "none",

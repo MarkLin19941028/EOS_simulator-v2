@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import math
 from typing import Any, Literal
 
 import numpy as np
@@ -12,7 +13,7 @@ from eos_sim.core.config import PARAMETER_REGISTRY, ParamType, SimConfig
 from eos_sim.core.models import MachineConfig, Recipe
 
 CalibrationTarget = Literal["etching", "pre", "charging"]
-NormalizationMode = Literal["mean", "minmax", "none"]
+NormalizationMode = Literal["global_scale", "mean", "minmax", "none"]
 DatasetSplit = Literal["train", "validation"]
 
 
@@ -27,6 +28,26 @@ def apply_params_to_sim_config(
         meta = PARAMETER_REGISTRY[name]
         updates[name] = int(round(val)) if meta.param_type == "int" else float(val)
     return replace(config, **updates)
+
+
+def fold_global_scale_into_config(
+    config: SimConfig,
+    target: CalibrationTarget,
+    global_scale_factor: float | None,
+) -> SimConfig:
+    """Analytically fold global K* scale factor into the target's physical scale parameter."""
+    if (
+        global_scale_factor is None
+        or not math.isfinite(global_scale_factor)
+        or global_scale_factor <= 0.0
+    ):
+        return config
+    k_star = float(global_scale_factor)
+    if target == "etching":
+        return replace(config, etching_global_scale=float(config.etching_global_scale) * k_star)
+    if target == "charging":
+        return replace(config, kpfm_capacitance=float(config.kpfm_capacitance) / k_star)
+    return config
 
 
 @dataclass(frozen=True)
@@ -171,7 +192,16 @@ class CalibrationResult:
     trial_history: tuple[TrialRecord, ...]
     n_trials_completed: int
     n_workers: int
+    global_scale_factor: float | None = None
 
     def apply_to_config(self, config: SimConfig) -> SimConfig:
-        """Return a copy of config with calibrated best_params applied."""
-        return apply_params_to_sim_config(config, self.best_params)
+        """Return a copy of config with calibrated best_params and folded global scale applied."""
+        updated = apply_params_to_sim_config(config, self.best_params)
+        if self.normalization == "global_scale" and self.global_scale_factor is not None:
+            if self.target == "etching":
+                updated = replace(
+                    updated, etching_global_scale=float(self.best_config.etching_global_scale)
+                )
+            elif self.target == "charging":
+                updated = replace(updated, kpfm_capacitance=float(self.best_config.kpfm_capacitance))
+        return updated

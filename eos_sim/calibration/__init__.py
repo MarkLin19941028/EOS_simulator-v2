@@ -20,7 +20,9 @@ from eos_sim.calibration.metrics import (
     evaluate_radial_fit,
     normalize_curve,
     parse_experimental_curve_csv,
+    prepare_radial_comparison,
     should_use_log_scale,
+    solve_global_scale_factor,
 )
 from eos_sim.calibration.models import (
     CalibrationDatasetEntry,
@@ -35,6 +37,7 @@ from eos_sim.calibration.models import (
     TrialRecord,
     TuningParameterSpec,
     apply_params_to_sim_config,
+    fold_global_scale_into_config,
 )
 
 __all__ = [
@@ -60,10 +63,13 @@ __all__ = [
     "compute_pre_radial_pct_profile",
     "default_tuning_parameters",
     "evaluate_radial_fit",
+    "fold_global_scale_into_config",
     "normalize_curve",
     "parse_experimental_curve_csv",
+    "prepare_radial_comparison",
     "resolve_parameter_space",
     "run_calibration",
     "run_sensitivity_analysis",
     "should_use_log_scale",
+    "solve_global_scale_factor",
 ]

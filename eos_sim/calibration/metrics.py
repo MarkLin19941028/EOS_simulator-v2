@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import Sequence
 
 import numpy as np
 from numpy.typing import NDArray
@@ -61,7 +62,7 @@ def apply_edge_exclusion_mask(
 def normalize_curve(values: NDArray[np.float64], mode: NormalizationMode) -> NDArray[np.float64]:
     """Normalize a 1D radial curve for scale-invariant shape comparison."""
     arr = np.asarray(values, dtype=np.float64)
-    if mode == "none":
+    if mode in ("none", "global_scale"):
         return arr.copy()
     if mode == "mean":
         scale = float(np.mean(np.abs(arr)))
@@ -78,19 +79,34 @@ def normalize_curve(values: NDArray[np.float64], mode: NormalizationMode) -> NDA
     raise ValueError(f"Unsupported normalization mode: {mode!r}")
 
 
-def evaluate_radial_fit(
+def solve_global_scale_factor(
+    pairs: Sequence[tuple[NDArray[np.float64], NDArray[np.float64], float]],
+) -> float:
+    """Solve shared least-squares scale factor K* across weighted (exp, pred, weight) entries."""
+    numer = 0.0
+    denom = 0.0
+    for exp_arr, pred_arr, weight in pairs:
+        w = float(weight)
+        exp_f = np.asarray(exp_arr, dtype=np.float64)
+        pred_f = np.asarray(pred_arr, dtype=np.float64)
+        numer += w * float(np.mean(pred_f * exp_f))
+        denom += w * float(np.mean(pred_f * pred_f))
+    if denom <= _ZERO_EPS:
+        return 1.0
+    k_star = numer / denom
+    if not math.isfinite(k_star) or k_star <= _ZERO_EPS:
+        return 1.0
+    return float(k_star)
+
+
+def prepare_radial_comparison(
     r_exp_mm: NDArray[np.float64],
     y_exp_raw: NDArray[np.float64],
     sim_profile: RadialProfile,
     wafer_radius_mm: float,
     edge_exclusion_mm: float,
-    normalization: NormalizationMode,
-    *,
-    entry_name: str = "entry",
-    split: DatasetSplit = "train",
-    weight: float = 1.0,
-) -> EntryCalibrationEvaluation:
-    """Evaluate radial fit between an experimental curve and a simulated RadialProfile."""
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], int]:
+    """Apply edge exclusion to experimental data and interpolate simulated profile onto valid radii."""
     valid_r, exp_raw, excluded_count = apply_edge_exclusion_mask(
         np.asarray(r_exp_mm, dtype=np.float64),
         np.asarray(y_exp_raw, dtype=np.float64),
@@ -108,9 +124,42 @@ def evaluate_radial_fit(
     sim_r_sorted = sim_r[sim_finite][order]
     sim_m_sorted = sim_m[sim_finite][order]
     pred_raw = np.asarray(np.interp(valid_r, sim_r_sorted, sim_m_sorted), dtype=np.float64)
+    return valid_r, exp_raw, pred_raw, excluded_count
 
-    exp_eval = normalize_curve(exp_raw, normalization)
-    pred_eval = normalize_curve(pred_raw, normalization)
+
+def evaluate_radial_fit(
+    r_exp_mm: NDArray[np.float64],
+    y_exp_raw: NDArray[np.float64],
+    sim_profile: RadialProfile,
+    wafer_radius_mm: float,
+    edge_exclusion_mm: float,
+    normalization: NormalizationMode,
+    *,
+    entry_name: str = "entry",
+    split: DatasetSplit = "train",
+    weight: float = 1.0,
+    scale_factor: float | None = None,
+) -> EntryCalibrationEvaluation:
+    """Evaluate radial fit between an experimental curve and a simulated RadialProfile."""
+    valid_r, exp_raw, pred_raw, excluded_count = prepare_radial_comparison(
+        r_exp_mm=r_exp_mm,
+        y_exp_raw=y_exp_raw,
+        sim_profile=sim_profile,
+        wafer_radius_mm=wafer_radius_mm,
+        edge_exclusion_mm=edge_exclusion_mm,
+    )
+
+    if normalization == "global_scale":
+        eff_scale = (
+            solve_global_scale_factor([(exp_raw, pred_raw, weight)])
+            if scale_factor is None
+            else float(scale_factor)
+        )
+        exp_eval = exp_raw.copy()
+        pred_eval = pred_raw * eff_scale
+    else:
+        exp_eval = normalize_curve(exp_raw, normalization)
+        pred_eval = normalize_curve(pred_raw, normalization)
 
     residuals = pred_eval - exp_eval
     rmse = float(math.sqrt(float(np.mean(residuals * residuals))))

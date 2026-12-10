@@ -300,6 +300,37 @@ def test_cli_run_batch_and_calibrate_end_to_end(tmp_path: Path) -> None:
     assert rep_data["best_train_nrmse"] <= rep_data["baseline_train_nrmse"]
     assert len(rep_data["sensitivity"]) >= 1
 
+    # 3b. Default CLI calibrate uses global_scale and folds global_scale_factor into output config
+    cal_cfg_gs = tmp_path / "calibrated_gs_config.json"
+    cal_rep_gs = tmp_path / "calibration_gs_report.json"
+    rc_gs = cli_main(
+        [
+            "calibrate",
+            "--recipe",
+            str(cal_rec_path),
+            "--exp-csv",
+            str(exp_csv),
+            "--target",
+            "etching",
+            "--trials",
+            "3",
+            "--workers",
+            "1",
+            "--grid",
+            "32",
+            "--output-config",
+            str(cal_cfg_gs),
+            "--output-report",
+            str(cal_rep_gs),
+        ]
+    )
+    assert rc_gs == 0
+    rep_gs = json.loads(cal_rep_gs.read_text(encoding="utf-8"))
+    cfg_gs = json.loads(cal_cfg_gs.read_text(encoding="utf-8"))
+    assert rep_gs["normalization"] == "global_scale"
+    assert rep_gs["global_scale_factor"] > 1.0
+    assert cfg_gs["etching_global_scale"] == pytest.approx(rep_gs["global_scale_factor"], rel=1e-6)
+
     # 4. Module entrypoint `--help` check
     proc = subprocess.run(
         [sys.executable, "-m", "eos_sim.cli", "--help"],

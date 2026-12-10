@@ -11,7 +11,12 @@ from typing import Callable, Sequence
 import numpy as np
 import optuna
 
-from eos_sim.calibration.metrics import evaluate_radial_fit, should_use_log_scale
+from eos_sim.calibration.metrics import (
+    evaluate_radial_fit,
+    prepare_radial_comparison,
+    should_use_log_scale,
+    solve_global_scale_factor,
+)
 from eos_sim.calibration.models import (
     CalibrationDatasetEntry,
     CalibrationResult,
@@ -25,6 +30,7 @@ from eos_sim.calibration.models import (
     TrialRecord,
     TuningParameterSpec,
     apply_params_to_sim_config,
+    fold_global_scale_into_config,
 )
 from eos_sim.core.config import PARAMETER_REGISTRY, SimConfig
 from eos_sim.core.models import MachineConfig, Recipe
@@ -45,7 +51,6 @@ CORE_PARAMETERS_BY_TARGET: dict[CalibrationTarget, tuple[str, ...]] = {
         "pre_alpha",
         "pre_beta",
         "pre_gamma_base",
-        "pre_defect_cali",
         "pre_redep_coeff",
     ),
     "charging": (
@@ -75,7 +80,7 @@ class _ResolvedRunContext:
 
 def default_tuning_parameters(
     target: CalibrationTarget,
-    normalization: NormalizationMode = "mean",
+    normalization: NormalizationMode = "global_scale",
 ) -> list[TuningParameterSpec]:
     """Return the focused set of physically meaningful parameters for a target module."""
     names = CORE_PARAMETERS_BY_TARGET[target]
@@ -297,9 +302,10 @@ def _evaluate_dataset_worker(
     edge_exclusion_mm: float,
     dt_macro_s: float | None,
     initial_film_thickness_um: float,
-) -> tuple[float, list[EntryCalibrationEvaluation]]:
+    fixed_scale_factor: float | None = None,
+) -> tuple[float, list[EntryCalibrationEvaluation], float | None]:
     """Top-level picklable worker evaluating a parameter set across DOE entries."""
-    evals: list[EntryCalibrationEvaluation] = []
+    profiles: list[tuple[CalibrationDatasetEntry, RadialProfile, float]] = []
     for entry in entries:
         machine = entry.machine_config if entry.machine_config is not None else default_machine
         profile, wafer_radius_mm = _run_target_radial_profile(
@@ -310,6 +316,27 @@ def _evaluate_dataset_worker(
             dt_macro_s=dt_macro_s,
             initial_film_thickness_um=initial_film_thickness_um,
         )
+        profiles.append((entry, profile, wafer_radius_mm))
+
+    scale_factor: float | None = None
+    if normalization == "global_scale":
+        if fixed_scale_factor is None:
+            pairs = []
+            for entry, profile, wafer_radius_mm in profiles:
+                _, exp_raw, pred_raw, _ = prepare_radial_comparison(
+                    r_exp_mm=entry.exp_radius_mm,
+                    y_exp_raw=entry.exp_values,
+                    sim_profile=profile,
+                    wafer_radius_mm=wafer_radius_mm,
+                    edge_exclusion_mm=edge_exclusion_mm,
+                )
+                pairs.append((exp_raw, pred_raw, entry.weight))
+            scale_factor = solve_global_scale_factor(pairs)
+        else:
+            scale_factor = float(fixed_scale_factor)
+
+    evals: list[EntryCalibrationEvaluation] = []
+    for entry, profile, wafer_radius_mm in profiles:
         ev = evaluate_radial_fit(
             r_exp_mm=entry.exp_radius_mm,
             y_exp_raw=entry.exp_values,
@@ -320,9 +347,10 @@ def _evaluate_dataset_worker(
             entry_name=entry.name,
             split=entry.split,
             weight=entry.weight,
+            scale_factor=scale_factor,
         )
         evals.append(ev)
-    return _weighted_mean_nrmse(evals), evals
+    return _weighted_mean_nrmse(evals), evals, scale_factor
 
 
 def _oat_perturbation_values(spec: ResolvedParameterSpec) -> tuple[float, float]:
@@ -365,7 +393,7 @@ def run_sensitivity_analysis(
     *,
     target: CalibrationTarget = "etching",
     parameters: Sequence[TuningParameterSpec] | None = None,
-    normalization: NormalizationMode = "mean",
+    normalization: NormalizationMode = "global_scale",
     edge_exclusion_mm: float | None = None,
     default_machine: MachineConfig | None = None,
     n_workers: int = 1,
@@ -395,7 +423,7 @@ def run_sensitivity_analysis(
         base_config, ctx.baseline_params, ctx, calibration_grid_resolution
     )
 
-    base_loss, base_evals = _evaluate_dataset_worker(
+    base_loss, base_evals, _ = _evaluate_dataset_worker(
         train_entries,
         base_cfg,
         ctx.machine,
@@ -420,8 +448,8 @@ def run_sensitivity_analysis(
 
     probe_results: list[
         tuple[
-            tuple[float, list[EntryCalibrationEvaluation]],
-            tuple[float, list[EntryCalibrationEvaluation]],
+            tuple[float, list[EntryCalibrationEvaluation], float | None],
+            tuple[float, list[EntryCalibrationEvaluation], float | None],
         ]
     ] = []
 
@@ -490,7 +518,7 @@ def run_sensitivity_analysis(
                 probe_results.append((f_lo.result(), f_hi.result()))
 
     raw_items: list[ParameterSensitivity] = []
-    for (spec, val_lo, val_hi, _, _), ((loss_lo, evals_lo), (loss_hi, evals_hi)) in zip(
+    for (spec, val_lo, val_hi, _, _), ((loss_lo, evals_lo, _), (loss_hi, evals_hi, _)) in zip(
         probe_jobs, probe_results
     ):
         delta_loss = max(abs(loss_lo - base_loss), abs(loss_hi - base_loss))
@@ -559,7 +587,7 @@ def run_calibration(
     *,
     target: CalibrationTarget = "etching",
     parameters: Sequence[TuningParameterSpec] | None = None,
-    normalization: NormalizationMode = "mean",
+    normalization: NormalizationMode = "global_scale",
     edge_exclusion_mm: float | None = None,
     default_machine: MachineConfig | None = None,
     n_trials: int = 20,
@@ -595,7 +623,7 @@ def run_calibration(
     base_eval_cfg = _make_trial_config(
         base_config, ctx.baseline_params, ctx, calibration_grid_resolution
     )
-    baseline_train_nrmse, baseline_train_evals = _evaluate_dataset_worker(
+    baseline_train_nrmse, baseline_train_evals, baseline_k_star = _evaluate_dataset_worker(
         train_entries,
         base_eval_cfg,
         ctx.machine,
@@ -606,7 +634,7 @@ def run_calibration(
         initial_film_thickness_um,
     )
     if val_entries:
-        baseline_val_nrmse_val, baseline_val_evals = _evaluate_dataset_worker(
+        baseline_val_nrmse_val, baseline_val_evals, _ = _evaluate_dataset_worker(
             val_entries,
             base_eval_cfg,
             ctx.machine,
@@ -615,6 +643,7 @@ def run_calibration(
             ctx.edge_exclusion_mm,
             dt_macro_s,
             initial_film_thickness_um,
+            fixed_scale_factor=baseline_k_star,
         )
         baseline_val_nrmse: float | None = baseline_val_nrmse_val
     else:
@@ -666,7 +695,7 @@ def run_calibration(
             if cancel_event is not None and cancel_event.is_set():
                 break
             trial, params, trial_cfg = _ask_trial_config()
-            loss, _ = _evaluate_dataset_worker(
+            loss, _, _ = _evaluate_dataset_worker(
                 train_entries,
                 trial_cfg,
                 ctx.machine,
@@ -679,7 +708,7 @@ def run_calibration(
             _record_trial(trial, params, loss)
     else:
         in_flight: dict[
-            Future[tuple[float, list[EntryCalibrationEvaluation]]],
+            Future[tuple[float, list[EntryCalibrationEvaluation], float | None]],
             tuple[optuna.trial.Trial, dict[str, float]],
         ] = {}
         submitted = 0
@@ -716,7 +745,7 @@ def run_calibration(
                 done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
                 for fut in done:
                     trial, params = in_flight.pop(fut)
-                    loss, _ = fut.result()
+                    loss, _, _ = fut.result()
                     _record_trial(trial, params, loss)
                     if submitted < n_trials and not (
                         cancel_event is not None and cancel_event.is_set()
@@ -731,7 +760,7 @@ def run_calibration(
     best_eval_cfg = _make_trial_config(
         base_config, best_params, ctx, calibration_grid_resolution
     )
-    best_train_nrmse, best_train_evals = _evaluate_dataset_worker(
+    best_train_nrmse, best_train_evals, best_k_star = _evaluate_dataset_worker(
         train_entries,
         best_eval_cfg,
         ctx.machine,
@@ -743,7 +772,7 @@ def run_calibration(
     )
 
     if val_entries:
-        best_val_nrmse_val, best_val_evals = _evaluate_dataset_worker(
+        best_val_nrmse_val, best_val_evals, _ = _evaluate_dataset_worker(
             val_entries,
             best_eval_cfg,
             ctx.machine,
@@ -752,13 +781,18 @@ def run_calibration(
             ctx.edge_exclusion_mm,
             dt_macro_s,
             initial_film_thickness_um,
+            fixed_scale_factor=best_k_star,
         )
         best_val_nrmse: float | None = best_val_nrmse_val
     else:
         best_val_nrmse = None
         best_val_evals = []
 
-    best_config_user_res = _make_trial_config(base_config, best_params, ctx, None)
+    best_config_user_res = fold_global_scale_into_config(
+        _make_trial_config(base_config, best_params, ctx, None),
+        target,
+        best_k_star,
+    )
 
     return CalibrationResult(
         target=target,
@@ -780,4 +814,5 @@ def run_calibration(
         trial_history=tuple(sorted(trial_history, key=lambda rec: rec.trial_number)),
         n_trials_completed=len(trial_history),
         n_workers=n_workers,
+        global_scale_factor=best_k_star,
     )

@@ -15,9 +15,11 @@ from eos_sim.calibration import (
     run_calibration,
     run_sensitivity_analysis,
     should_use_log_scale,
+    solve_global_scale_factor,
 )
 from eos_sim.core.config import SimConfig
 from eos_sim.core.models import FluidProperties, MachineConfig, Process, Recipe, SpinParams, Step
+from eos_sim.physics.charging import ChargingModule
 from eos_sim.physics.etching import EtchingModule
 from eos_sim.physics.pre import PREModule
 from eos_sim.physics.radial import RadialProfile
@@ -420,3 +422,277 @@ def test_calibration_headless_no_gui_imports() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_global_scale_factor_solver_and_radial_fit() -> None:
+    # 1. Exact K* across weighted positive curves
+    r_grid = np.array([10.0, 50.0, 100.0, 140.0], dtype=np.float64)
+    pred1 = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+    pred2 = np.array([2.0, 4.0, 6.0, 8.0], dtype=np.float64)
+    exp1 = pred1 * 5.0
+    exp2 = pred2 * 5.0
+    k_pos = solve_global_scale_factor([(exp1, pred1, 1.0), (exp2, pred2, 2.0)])
+    assert k_pos == pytest.approx(5.0, rel=1e-12)
+
+    # 2. Negative curves (e.g. KPFM charging potentials): both < 0 -> positive K*
+    k_neg = solve_global_scale_factor([(-exp1, -pred1, 1.0), (-exp2, -pred2, 1.0)])
+    assert k_neg == pytest.approx(5.0, rel=1e-12)
+
+    # 3. Zero or opposite-sign predictions safely fall back to 1.0
+    zeros = np.zeros_like(pred1)
+    assert solve_global_scale_factor([(exp1, zeros, 1.0)]) == 1.0
+    assert solve_global_scale_factor([(exp1, -pred1, 1.0)]) == 1.0
+
+    # 4. evaluate_radial_fit with normalization="global_scale" and shared K*
+    prof1 = RadialProfile(
+        r_centers_mm=r_grid,
+        mean=pred1,
+        std=np.zeros_like(pred1),
+        min=pred1,
+        max=pred1,
+        counts=np.ones(len(r_grid), dtype=np.int64),
+    )
+    prof2 = RadialProfile(
+        r_centers_mm=r_grid,
+        mean=pred2,
+        std=np.zeros_like(pred2),
+        min=pred2,
+        max=pred2,
+        counts=np.ones(len(r_grid), dtype=np.int64),
+    )
+    fit1 = evaluate_radial_fit(
+        r_grid,
+        exp1,
+        prof1,
+        wafer_radius_mm=150.0,
+        edge_exclusion_mm=3.0,
+        normalization="global_scale",
+        scale_factor=k_pos,
+    )
+    assert fit1.exp_eval.tolist() == pytest.approx(exp1.tolist())
+    assert fit1.pred_eval.tolist() == pytest.approx(exp1.tolist())
+    assert fit1.nrmse == pytest.approx(0.0, abs=1e-12)
+    assert fit1.r2 == pytest.approx(1.0, abs=1e-12)
+
+    # Cross-recipe ratio mismatch: curve 2 scaled by 10x instead of 5x cannot both be zero-error
+    exp2_mismatch = pred2 * 10.0
+    k_mix = solve_global_scale_factor([(exp1, pred1, 1.0), (exp2_mismatch, pred2, 1.0)])
+    fit_mismatch_1 = evaluate_radial_fit(
+        r_grid,
+        exp1,
+        prof1,
+        wafer_radius_mm=150.0,
+        edge_exclusion_mm=3.0,
+        normalization="global_scale",
+        scale_factor=k_mix,
+    )
+    fit_mismatch_2 = evaluate_radial_fit(
+        r_grid,
+        exp2_mismatch,
+        prof2,
+        wafer_radius_mm=150.0,
+        edge_exclusion_mm=3.0,
+        normalization="global_scale",
+        scale_factor=k_mix,
+    )
+    assert fit_mismatch_1.nrmse > 0.1
+    assert fit_mismatch_2.nrmse > 0.1
+
+
+def test_default_tuning_parameters_identifiability() -> None:
+    # PRE: pre_defect_cali is removed alongside pre_alpha/pre_beta across all modes
+    for mode in ("global_scale", "mean", "minmax", "none"):
+        pre_names = [s.name for s in default_tuning_parameters("pre", normalization=mode)]  # type: ignore[arg-type]
+        assert "pre_defect_cali" not in pre_names
+        assert {"pre_alpha", "pre_beta", "pre_gamma_base", "pre_redep_coeff"}.issubset(pre_names)
+
+    # Default normalization for default_tuning_parameters("pre") also excludes pre_defect_cali
+    assert "pre_defect_cali" not in [s.name for s in default_tuning_parameters("pre")]
+
+    # Etching & Charging: pure global scale excluded for normalized/global_scale, included for none
+    for mode in ("global_scale", "mean", "minmax"):
+        etch_names = [s.name for s in default_tuning_parameters("etching", normalization=mode)]  # type: ignore[arg-type]
+        assert "etching_global_scale" not in etch_names
+        chg_names = [s.name for s in default_tuning_parameters("charging", normalization=mode)]  # type: ignore[arg-type]
+        assert "kpfm_capacitance" not in chg_names
+        assert "charging_rpm_factor" in chg_names
+
+    assert "etching_global_scale" in [
+        s.name for s in default_tuning_parameters("etching", normalization="none")
+    ]
+    assert "kpfm_capacitance" in [
+        s.name for s in default_tuning_parameters("charging", normalization="none")
+    ]
+
+
+def test_multi_rpm_charging_global_scale_recovery_and_capacitance_fold() -> None:
+    machine = MachineConfig.eos()
+    train_low = _make_calibration_recipe("chg_300", rpm=300.0)
+    train_high = _make_calibration_recipe("chg_1000", rpm=1000.0)
+    val_mid = _make_calibration_recipe("chg_650", rpm=650.0)
+
+    true_cfg = SimConfig(
+        grid_resolution=32,
+        charging_rpm_factor=8.0,
+        kpfm_capacitance=2.0e-11,  # 5x smaller than default 1.0e-10 -> K* = 5.0
+        edge_exclusion_mm=3.0,
+    )
+    entries: list[CalibrationDatasetEntry] = []
+    for name, rec, split in (
+        ("chg_300", train_low, "train"),
+        ("chg_1000", train_high, "train"),
+        ("chg_650", val_mid, "validation"),
+    ):
+        sim = run_simulation(
+            rec,
+            machine,
+            true_cfg,
+            modules=[ChargingModule(record_keyframes=False)],
+            dt_macro_s=0.1,
+            record_keyframes=False,
+        )
+        prof = sim.module_outputs["charging"].radial_surface_potential_v
+        valid = np.isfinite(prof.mean)
+        entries.append(
+            CalibrationDatasetEntry(
+                name=name,
+                recipe=rec,
+                exp_radius_mm=prof.r_centers_mm[valid],
+                exp_values=prof.mean[valid],
+                split=split,  # type: ignore[arg-type]
+                machine_config=machine,
+            )
+        )
+
+    base_cfg = SimConfig(
+        grid_resolution=32,
+        charging_rpm_factor=1.0,
+        kpfm_capacitance=1.0e-10,
+        edge_exclusion_mm=3.0,
+    )
+    result = run_calibration(
+        entries,
+        base_cfg,
+        target="charging",
+        parameters=[TuningParameterSpec("charging_rpm_factor", low=0.0, high=20.0)],
+        normalization="global_scale",
+        edge_exclusion_mm=3.0,
+        n_trials=12,
+        n_workers=1,
+        calibration_grid_resolution=32,
+        dt_macro_s=0.1,
+        seed=42,
+    )
+
+    assert result.normalization == "global_scale"
+    assert result.global_scale_factor is not None
+    assert result.global_scale_factor == pytest.approx(5.0, rel=0.15)
+    assert result.best_params["charging_rpm_factor"] == pytest.approx(8.0, rel=0.15)
+    assert result.best_config.kpfm_capacitance == pytest.approx(2.0e-11, rel=0.15)
+    assert result.best_train_nrmse < 0.05
+    assert result.best_val_nrmse is not None and result.best_val_nrmse < 0.05
+
+    # Re-simulating with best_config matches raw experimental curves directly (normalization="none")
+    for entry in entries:
+        re_sim = run_simulation(
+            entry.recipe,
+            machine,
+            result.best_config,
+            modules=[ChargingModule(record_keyframes=False)],
+            dt_macro_s=0.1,
+            record_keyframes=False,
+        )
+        re_fit = evaluate_radial_fit(
+            entry.exp_radius_mm,
+            entry.exp_values,
+            re_sim.module_outputs["charging"].radial_surface_potential_v,
+            wafer_radius_mm=150.0,
+            edge_exclusion_mm=3.0,
+            normalization="none",
+        )
+        assert re_fit.nrmse < 0.05
+
+    # apply_to_config is idempotent and preserves untuned grid_resolution
+    applied_1 = result.apply_to_config(SimConfig(grid_resolution=150))
+    applied_2 = result.apply_to_config(applied_1)
+    assert applied_1.grid_resolution == 150
+    assert applied_1.kpfm_capacitance == pytest.approx(result.best_config.kpfm_capacitance)
+    assert applied_2.kpfm_capacitance == pytest.approx(applied_1.kpfm_capacitance)
+
+
+def test_etching_global_scale_analytical_fold() -> None:
+    machine = MachineConfig.eos()
+    rec_low = _make_calibration_recipe("etch_300", rpm=300.0)
+    rec_high = _make_calibration_recipe("etch_800", rpm=800.0)
+
+    true_cfg = SimConfig(
+        grid_resolution=32,
+        etching_tau_s=0.08,
+        etching_global_scale=12.5,
+        edge_exclusion_mm=3.0,
+    )
+    entries: list[CalibrationDatasetEntry] = []
+    for name, rec in (("etch_300", rec_low), ("etch_800", rec_high)):
+        sim = run_simulation(
+            rec,
+            machine,
+            true_cfg,
+            modules=[EtchingModule(record_keyframes=False)],
+            dt_macro_s=0.1,
+            record_keyframes=False,
+        )
+        prof = sim.module_outputs["etching"].radial_etch_amount
+        valid = np.isfinite(prof.mean)
+        entries.append(
+            CalibrationDatasetEntry(
+                name=name,
+                recipe=rec,
+                exp_radius_mm=prof.r_centers_mm[valid],
+                exp_values=prof.mean[valid],
+                split="train",
+                machine_config=machine,
+            )
+        )
+
+    base_cfg = SimConfig(
+        grid_resolution=32,
+        etching_tau_s=1.0,
+        etching_global_scale=1.0,
+        edge_exclusion_mm=3.0,
+    )
+    result = run_calibration(
+        entries,
+        base_cfg,
+        target="etching",
+        parameters=[TuningParameterSpec("etching_tau_s", low=0.02, high=2.5)],
+        normalization="global_scale",
+        edge_exclusion_mm=3.0,
+        n_trials=24,
+        n_workers=1,
+        calibration_grid_resolution=32,
+        dt_macro_s=0.1,
+        seed=42,
+    )
+
+    assert result.global_scale_factor is not None
+    assert result.global_scale_factor == pytest.approx(12.5, rel=0.15)
+    assert result.best_config.etching_global_scale == pytest.approx(12.5, rel=0.15)
+    assert result.best_train_nrmse < 0.08
+
+    re_sim = run_simulation(
+        rec_low,
+        machine,
+        result.best_config,
+        modules=[EtchingModule(record_keyframes=False)],
+        dt_macro_s=0.1,
+        record_keyframes=False,
+    )
+    re_fit = evaluate_radial_fit(
+        entries[0].exp_radius_mm,
+        entries[0].exp_values,
+        re_sim.module_outputs["etching"].radial_etch_amount,
+        wafer_radius_mm=150.0,
+        edge_exclusion_mm=3.0,
+        normalization="none",
+    )
+    assert re_fit.nrmse < 0.08
