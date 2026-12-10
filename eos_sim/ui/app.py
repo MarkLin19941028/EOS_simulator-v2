@@ -1887,6 +1887,9 @@ def _render_autotuner_page() -> None:
         mean_r2 = float(np.mean([ev.r2 for ev in cal_result.train_evaluations]))
         k4.metric("Train Mean R²", f"{mean_r2:.4f}")
 
+        if cal_result.is_underdetermined and cal_result.underdetermined_warning:
+            st.warning(cal_result.underdetermined_warning)
+
         if cal_result.boundary_warnings:
             for bw in cal_result.boundary_warnings:
                 st.warning(
@@ -1895,22 +1898,59 @@ def _render_autotuner_page() -> None:
                     f"distance={bw.relative_distance * 100.0:.2f}%)."
                 )
 
+        ident_map = {
+            item.parameter_name: item for item in cal_result.parameter_identifiability
+        }
+        loose_params = [
+            item.parameter_name
+            for item in cal_result.parameter_identifiability
+            if item.status == "loosely_determined"
+        ]
+        if loose_params:
+            st.warning(
+                "Loosely determined parameter(s) across Top-10% trials (DOE may not "
+                f"constrain them tightly): {', '.join(f'`{p}`' for p in loose_params)}."
+            )
+
         if st.button("Apply Best Parameters to Active Config", type="primary"):
             st.session_state.sim_config = cal_result.apply_to_config(st.session_state.sim_config)
             st.success("Applied calibrated best parameters to active SimConfig!")
 
-        param_rows = [
-            {
-                "Parameter": spec.name,
-                "Label": spec.label,
-                "Unit": spec.unit,
-                "Sampling": "log=True" if spec.use_log_scale else "linear",
-                "Baseline": cal_result.baseline_params[spec.name],
-                "Calibrated": cal_result.best_params[spec.name],
-                "Bounds": f"[{spec.low:.4g}, {spec.high:.4g}]",
-            }
-            for spec in cal_result.resolved_parameters
-        ]
+        _ident_labels = {
+            "tightly_constrained": "Tightly Constrained",
+            "moderately_constrained": "Moderately Constrained",
+            "loosely_determined": "Loosely Determined",
+            "insufficient_trials": "Insufficient Trials",
+        }
+        param_rows = []
+        for spec in cal_result.resolved_parameters:
+            ident = ident_map.get(spec.name)
+            param_rows.append(
+                {
+                    "Parameter": spec.name,
+                    "Label": spec.label,
+                    "Unit": spec.unit,
+                    "Sampling": "log=True" if spec.use_log_scale else "linear",
+                    "Baseline": cal_result.baseline_params[spec.name],
+                    "Calibrated": cal_result.best_params[spec.name],
+                    "Bounds": f"[{spec.low:.4g}, {spec.high:.4g}]",
+                    "Top-10% Range": (
+                        f"{ident.normalized_range * 100.0:.1f}%"
+                        if ident is not None and np.isfinite(ident.normalized_range)
+                        else "N/A"
+                    ),
+                    "Top-10% IQR": (
+                        f"{ident.normalized_iqr * 100.0:.1f}%"
+                        if ident is not None and np.isfinite(ident.normalized_iqr)
+                        else "N/A"
+                    ),
+                    "Identifiability": (
+                        _ident_labels.get(ident.status, ident.status)
+                        if ident is not None
+                        else "N/A"
+                    ),
+                }
+            )
         st.dataframe(pd.DataFrame(param_rows), use_container_width=True, hide_index=True)
 
         all_evals = list(cal_result.train_evaluations) + list(cal_result.validation_evaluations)

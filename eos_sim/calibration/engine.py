@@ -12,6 +12,8 @@ import numpy as np
 import optuna
 
 from eos_sim.calibration.metrics import (
+    apply_bin_count_weighting,
+    compute_parameter_identifiability,
     compute_spatial_weights,
     detect_boundary_hits,
     evaluate_radial_fit,
@@ -433,6 +435,7 @@ def _evaluate_dataset_worker(
     fixed_scale_factor: float | None = None,
     spatial_weighting: SpatialWeightingMode = DEFAULT_SPATIAL_WEIGHTING_MODE,
     cached_trajectories: dict[str, LiquidTrajectory] | None = None,
+    bin_count_weighting: bool = False,
 ) -> tuple[float, list[EntryCalibrationEvaluation], float | None]:
     """Top-level picklable worker evaluating a parameter set across DOE entries."""
     eff_cached = (
@@ -477,7 +480,12 @@ def _evaluate_dataset_worker(
                     edge_exclusion_mm=edge_exclusion_mm,
                 )
                 pairs.append((exp_raw, pred_raw, entry.weight))
-                sw_list.append(compute_spatial_weights(valid_r, mode=spatial_weighting))
+                sw = compute_spatial_weights(valid_r, mode=spatial_weighting)
+                if bin_count_weighting:
+                    sw = apply_bin_count_weighting(
+                        sw, valid_r, profile, spatial_weighting=spatial_weighting
+                    )
+                sw_list.append(sw)
             scale_factor = solve_global_scale_factor(pairs, spatial_weights=sw_list)
         else:
             scale_factor = float(fixed_scale_factor)
@@ -496,6 +504,7 @@ def _evaluate_dataset_worker(
             weight=entry.weight,
             scale_factor=scale_factor,
             spatial_weighting=spatial_weighting,
+            bin_count_weighting=bin_count_weighting,
         )
         evals.append(ev)
     return _weighted_mean_nrmse(evals), evals, scale_factor
@@ -588,6 +597,8 @@ def run_sensitivity_analysis(
             cancel_event=cancel_event,
         )
 
+    use_bin_count_weights = target == "pre"
+
     try:
         base_loss, base_evals, _ = _evaluate_dataset_worker(
             train_entries,
@@ -600,6 +611,7 @@ def run_sensitivity_analysis(
             initial_film_thickness_um,
             spatial_weighting=spatial_weighting,
             cached_trajectories=cached_trajs,
+            bin_count_weighting=use_bin_count_weights,
         )
 
         probe_jobs: list[tuple[ResolvedParameterSpec, float, float, SimConfig, SimConfig]] = []
@@ -636,6 +648,7 @@ def run_sensitivity_analysis(
                     initial_film_thickness_um,
                     spatial_weighting=spatial_weighting,
                     cached_trajectories=cached_trajs,
+                    bin_count_weighting=use_bin_count_weights,
                 )
                 res_hi = _evaluate_dataset_worker(
                     train_entries,
@@ -648,6 +661,7 @@ def run_sensitivity_analysis(
                     initial_film_thickness_um,
                     spatial_weighting=spatial_weighting,
                     cached_trajectories=cached_trajs,
+                    bin_count_weighting=use_bin_count_weights,
                 )
                 probe_results.append((res_lo, res_hi))
         else:
@@ -683,6 +697,7 @@ def run_sensitivity_analysis(
                                 None,
                                 spatial_weighting,
                                 None,
+                                use_bin_count_weights,
                             ),
                             pool.submit(
                                 _evaluate_dataset_worker,
@@ -697,6 +712,7 @@ def run_sensitivity_analysis(
                                 None,
                                 spatial_weighting,
                                 None,
+                                use_bin_count_weights,
                             ),
                         )
                     )
@@ -868,7 +884,7 @@ def run_calibration(
             baseline_val_evals = []
 
         optuna.logging.set_verbosity(optuna.logging.WARNING)
-        sampler = optuna.samplers.TPESampler(seed=seed)
+        sampler = optuna.samplers.TPESampler(seed=seed, multivariate=True)
         study = optuna.create_study(direction="minimize", sampler=sampler)
         study.enqueue_trial(
             {
@@ -880,6 +896,8 @@ def run_calibration(
                 for spec in ctx.resolved_params
             }
         )
+
+        search_bin_count_weighting = target == "pre"
 
         trial_history: list[TrialRecord] = []
         best_so_far = float("inf")
@@ -923,6 +941,7 @@ def run_calibration(
                     initial_film_thickness_um,
                     spatial_weighting=spatial_weighting,
                     cached_trajectories=cached_trajs,
+                    bin_count_weighting=search_bin_count_weighting,
                 )
                 _record_trial(trial, params, loss)
         else:
@@ -948,6 +967,7 @@ def run_calibration(
                     None,
                     spatial_weighting,
                     None,
+                    search_bin_count_weighting,
                 )
                 in_flight[fut] = (trial, params)
                 submitted += 1
@@ -1035,6 +1055,18 @@ def run_calibration(
         best_k_star,
     )
     boundary_warnings = detect_boundary_hits(ctx.resolved_params, best_params)
+    sorted_history = tuple(sorted(trial_history, key=lambda rec: rec.trial_number))
+    is_underdetermined = len(train_entries) < len(ctx.resolved_params)
+    underdetermined_warning = (
+        f"Underdetermined calibration problem: {len(train_entries)} training DOE curve(s) "
+        f"for {len(ctx.resolved_params)} tuned parameter(s). Add more DOE recipes or reduce "
+        f"the parameter space to improve identifiability."
+        if is_underdetermined
+        else None
+    )
+    parameter_identifiability = compute_parameter_identifiability(
+        ctx.resolved_params, sorted_history
+    )
 
     return CalibrationResult(
         target=target,
@@ -1053,11 +1085,14 @@ def run_calibration(
         validation_evaluations=tuple(best_val_evals),
         baseline_train_evaluations=tuple(baseline_train_evals),
         baseline_validation_evaluations=tuple(baseline_val_evals),
-        trial_history=tuple(sorted(trial_history, key=lambda rec: rec.trial_number)),
+        trial_history=sorted_history,
         n_trials_completed=len(trial_history),
         n_workers=n_workers,
         global_scale_factor=best_k_star,
         spatial_weighting=spatial_weighting,
         boundary_warnings=boundary_warnings,
         used_liquid_cache=bool(cached_trajs),
+        is_underdetermined=is_underdetermined,
+        underdetermined_warning=underdetermined_warning,
+        parameter_identifiability=parameter_identifiability,
     )

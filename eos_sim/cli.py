@@ -16,6 +16,7 @@ from eos_sim.calibration import (
     DEFAULT_SPATIAL_WEIGHTING_MODE,
     EntryCalibrationEvaluation,
     NormalizationMode,
+    ParameterIdentifiability,
     SpatialWeightingMode,
     TuningParameterSpec,
     parse_experimental_curve_csv,
@@ -257,6 +258,16 @@ def _entry_diagnostic_dict(ev: EntryCalibrationEvaluation) -> dict[str, Any]:
     }
 
 
+def _identifiability_dict(item: ParameterIdentifiability) -> dict[str, Any]:
+    return {
+        "parameter_name": item.parameter_name,
+        "top_trial_count": item.top_trial_count,
+        "normalized_range": _sanitize_json_float(item.normalized_range),
+        "normalized_iqr": _sanitize_json_float(item.normalized_iqr),
+        "status": item.status,
+    }
+
+
 def _cmd_calibrate(args: argparse.Namespace) -> int:
     machine_override = _resolve_machine_override(args.machine)
     entries, default_machine, base_cfg = _load_calibration_dataset(args, machine_override)
@@ -324,6 +335,11 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         "best_val_nrmse": result.best_val_nrmse,
         "best_params": result.best_params,
         "boundary_warnings": [asdict(w) for w in result.boundary_warnings],
+        "is_underdetermined": result.is_underdetermined,
+        "underdetermined_warning": result.underdetermined_warning,
+        "parameter_identifiability": [
+            _identifiability_dict(item) for item in result.parameter_identifiability
+        ],
         "train_diagnostics": [_entry_diagnostic_dict(ev) for ev in result.train_evaluations],
         "validation_diagnostics": [
             _entry_diagnostic_dict(ev) for ev in result.validation_evaluations

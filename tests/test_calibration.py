@@ -1340,3 +1340,480 @@ def test_mean_profile_shift_respects_spatial_weighting() -> None:
 
     assert s_outer_area > s_inner_area
     assert s_outer_unif == pytest.approx(s_inner_unif, rel=1e-12)
+
+
+def test_bin_count_weighting_suppresses_center_pre_step_noise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from eos_sim.calibration import apply_bin_count_weighting
+    import eos_sim.calibration.engine as cal_engine
+
+    r_grid = np.array([1.0, 50.0, 100.0, 140.0], dtype=np.float64)
+    y_exp = np.array([80.0, 80.0, 80.0, 80.0], dtype=np.float64)
+
+    # Uniform counts -> weights remain unchanged
+    prof_uniform = RadialProfile(
+        r_centers_mm=r_grid,
+        mean=y_exp.copy(),
+        std=np.zeros_like(y_exp),
+        min=y_exp.copy(),
+        max=y_exp.copy(),
+        counts=np.array([50, 50, 50, 50], dtype=np.int64),
+    )
+    base_w = np.array([0.25, 0.25, 0.25, 0.25], dtype=np.float64)
+    w_unif = apply_bin_count_weighting(base_w, r_grid, prof_uniform)
+    assert w_unif == pytest.approx(base_w, rel=1e-12)
+
+    # Low sample count in center bin (1 vs 100) drastically reduces center bin weight
+    prof_a = RadialProfile(
+        r_centers_mm=r_grid,
+        mean=np.array([0.0, 80.0, 80.0, 80.0], dtype=np.float64),
+        std=np.zeros_like(y_exp),
+        min=np.zeros_like(y_exp),
+        max=np.zeros_like(y_exp),
+        counts=np.array([1, 100, 100, 100], dtype=np.int64),
+    )
+    prof_b = RadialProfile(
+        r_centers_mm=r_grid,
+        mean=np.array([100.0, 80.0, 80.0, 80.0], dtype=np.float64),
+        std=np.zeros_like(y_exp),
+        min=np.zeros_like(y_exp),
+        max=np.zeros_like(y_exp),
+        counts=np.array([1, 100, 100, 100], dtype=np.int64),
+    )
+    w_low_center = apply_bin_count_weighting(base_w, r_grid, prof_a)
+    assert w_low_center[0] < 0.01
+    assert float(np.sum(w_low_center)) == pytest.approx(1.0, abs=1e-12)
+
+    # Under spatial_weighting="area", saturating reliability avoids r^2 double area weighting
+    from eos_sim.calibration import compute_spatial_weights
+
+    w_area = compute_spatial_weights(r_grid, mode="area")
+    w_area_unif_counts = apply_bin_count_weighting(
+        w_area, r_grid, prof_uniform, spatial_weighting="area"
+    )
+    assert w_area_unif_counts == pytest.approx(w_area, rel=1e-12)
+
+    prof_linear_counts = RadialProfile(
+        r_centers_mm=r_grid,
+        mean=y_exp.copy(),
+        std=np.zeros_like(y_exp),
+        min=y_exp.copy(),
+        max=y_exp.copy(),
+        counts=np.array([1, 50, 100, 140], dtype=np.int64),
+    )
+    w_area_bc = apply_bin_count_weighting(
+        w_area, r_grid, prof_linear_counts, spatial_weighting="area"
+    )
+    assert float(np.sum(w_area_bc)) == pytest.approx(1.0, abs=1e-12)
+    assert w_area_bc[0] < w_area[0] * 0.25
+    assert (w_area_bc[3] / w_area_bc[1]) < 1.3 * (w_area[3] / w_area[1])
+
+    ev_a_weighted = evaluate_radial_fit(
+        r_grid,
+        y_exp,
+        prof_a,
+        wafer_radius_mm=150.0,
+        edge_exclusion_mm=0.0,
+        normalization="none",
+        spatial_weighting="uniform",
+        bin_count_weighting=True,
+    )
+    ev_a_unweighted = evaluate_radial_fit(
+        r_grid,
+        y_exp,
+        prof_a,
+        wafer_radius_mm=150.0,
+        edge_exclusion_mm=0.0,
+        normalization="none",
+        spatial_weighting="uniform",
+        bin_count_weighting=False,
+    )
+    ev_b_weighted = evaluate_radial_fit(
+        r_grid,
+        y_exp,
+        prof_b,
+        wafer_radius_mm=150.0,
+        edge_exclusion_mm=0.0,
+        normalization="none",
+        spatial_weighting="uniform",
+        bin_count_weighting=True,
+    )
+    ev_b_unweighted = evaluate_radial_fit(
+        r_grid,
+        y_exp,
+        prof_b,
+        wafer_radius_mm=150.0,
+        edge_exclusion_mm=0.0,
+        normalization="none",
+        spatial_weighting="uniform",
+        bin_count_weighting=False,
+    )
+    assert ev_a_weighted.rmse < ev_a_unweighted.rmse * 0.25
+    assert ev_b_weighted.rmse < ev_b_unweighted.rmse * 0.25
+
+    # Verify run_calibration & run_sensitivity_analysis use bin_count_weighting=True during search/OAT
+    # and bin_count_weighting=False for baseline and final best evaluations.
+    recorded_flags: list[bool] = []
+    real_worker = cal_engine._evaluate_dataset_worker
+
+    def _spy_worker(*args, **kwargs):  # type: ignore[no-untyped-def]
+        recorded_flags.append(bool(kwargs.get("bin_count_weighting", False)))
+        return real_worker(*args, **kwargs)
+
+    monkeypatch.setattr(cal_engine, "_evaluate_dataset_worker", _spy_worker)
+
+    recipe = _make_calibration_recipe("pre_noise_spy", rpm=400.0)
+    machine = MachineConfig.eos()
+    cfg = SimConfig(grid_resolution=24, pre_defect_count=200, edge_exclusion_mm=3.0)
+    sim = run_simulation(
+        recipe,
+        machine,
+        cfg,
+        modules=[PREModule(record_keyframes=False)],
+        dt_macro_s=0.1,
+        record_keyframes=False,
+    )
+    prof = compute_pre_radial_pct_profile(
+        sim.module_outputs["pre"],
+        wafer_radius_mm=150.0,
+        interval_mm=cfg.report_interval_mm,
+        edge_exclusion_mm=3.0,
+    )
+    valid = np.isfinite(prof.mean)
+    entry = CalibrationDatasetEntry(
+        name="pre_noise_spy",
+        recipe=recipe,
+        exp_radius_mm=prof.r_centers_mm[valid],
+        exp_values=prof.mean[valid],
+        split="train",
+        machine_config=machine,
+    )
+    params = [TuningParameterSpec("pre_alpha", low=1e-5, high=1e-2)]
+
+    run_calibration(
+        [entry],
+        cfg,
+        target="pre",
+        parameters=params,
+        normalization="mean",
+        n_trials=2,
+        n_workers=1,
+        calibration_grid_resolution=24,
+        dt_macro_s=0.1,
+        seed=7,
+    )
+    # Call order: baseline (False), 2 trials (True, True), final best (False)
+    assert recorded_flags == [False, True, True, False]
+
+    recorded_flags.clear()
+    run_sensitivity_analysis(
+        [entry],
+        cfg,
+        target="pre",
+        parameters=params,
+        normalization="mean",
+        n_workers=1,
+        calibration_grid_resolution=24,
+        dt_macro_s=0.1,
+    )
+    # OAT baseline + low + high all use True for target="pre"
+    assert recorded_flags == [True, True, True]
+
+
+def test_run_calibration_uses_multivariate_tpe_sampler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import optuna
+
+    captured: list[dict[str, object]] = []
+    real_tpe = optuna.samplers.TPESampler
+
+    class _SpyTPESampler(real_tpe):  # type: ignore[misc]
+        def __init__(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            captured.append(dict(kwargs))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(optuna.samplers, "TPESampler", _SpyTPESampler)
+
+    recipe = _make_calibration_recipe("tpe_spy", rpm=400.0)
+    machine = MachineConfig.eos()
+    cfg = SimConfig(grid_resolution=24, edge_exclusion_mm=3.0)
+    sim = run_simulation(
+        recipe,
+        machine,
+        cfg,
+        modules=[EtchingModule(record_keyframes=False)],
+        dt_macro_s=0.1,
+        record_keyframes=False,
+    )
+    prof = sim.module_outputs["etching"].radial_etch_amount
+    valid = np.isfinite(prof.mean)
+    entry = CalibrationDatasetEntry(
+        name="tpe_spy",
+        recipe=recipe,
+        exp_radius_mm=prof.r_centers_mm[valid],
+        exp_values=prof.mean[valid],
+        split="train",
+        machine_config=machine,
+    )
+    run_calibration(
+        [entry],
+        cfg,
+        target="etching",
+        parameters=[TuningParameterSpec("etching_impingement_bonus", low=1.0, high=8.0)],
+        n_trials=2,
+        n_workers=1,
+        calibration_grid_resolution=24,
+        dt_macro_s=0.1,
+        seed=123,
+    )
+    assert len(captured) == 1
+    assert captured[0].get("seed") == 123
+    assert captured[0].get("multivariate") is True
+
+
+def test_identifiability_spread_and_underdetermined_diagnostics() -> None:
+    import math
+    from eos_sim.calibration import (
+        ParameterIdentifiability,
+        ResolvedParameterSpec,
+        TrialRecord,
+        compute_parameter_identifiability,
+    )
+
+    specs = (
+        ResolvedParameterSpec("tight_lin", "Tight", "-", "float", 0.0, 10.0, False, 5.0),
+        ResolvedParameterSpec("mod_lin", "Mod", "-", "float", 0.0, 10.0, False, 5.0),
+        ResolvedParameterSpec("loose_lin", "Loose", "-", "float", 0.0, 10.0, False, 5.0),
+        ResolvedParameterSpec("tight_log", "TightLog", "-", "float", 1e-4, 1.0, True, 1e-2),
+    )
+
+    # 20 trials -> top 10% = 2 best trials (trials 0 and 1)
+    trials: list[TrialRecord] = [
+        TrialRecord(
+            trial_number=0,
+            params={"tight_lin": 5.0, "mod_lin": 4.0, "loose_lin": 1.0, "tight_log": 1e-2},
+            train_loss=0.01,
+            best_so_far=0.01,
+        ),
+        TrialRecord(
+            trial_number=1,
+            params={"tight_lin": 5.5, "mod_lin": 8.0, "loose_lin": 9.0, "tight_log": 1.2e-2},
+            train_loss=0.02,
+            best_so_far=0.01,
+        ),
+    ]
+    for i in range(2, 20):
+        trials.append(
+            TrialRecord(
+                trial_number=i,
+                params={"tight_lin": 1.0, "mod_lin": 1.0, "loose_lin": 5.0, "tight_log": 1e-4},
+                train_loss=0.5 + 0.01 * i,
+                best_so_far=0.01,
+            )
+        )
+
+    ident = compute_parameter_identifiability(specs, trials)
+    assert len(ident) == 4
+    by_name: dict[str, ParameterIdentifiability] = {item.parameter_name: item for item in ident}
+
+    assert by_name["tight_lin"].top_trial_count == 2
+    assert by_name["tight_lin"].normalized_range == pytest.approx(0.05, rel=1e-12)
+    assert by_name["tight_lin"].normalized_iqr == pytest.approx(0.025, rel=1e-12)
+    assert by_name["tight_lin"].status == "tightly_constrained"
+
+    assert by_name["mod_lin"].normalized_range == pytest.approx(0.40, rel=1e-12)
+    assert by_name["mod_lin"].normalized_iqr == pytest.approx(0.20, rel=1e-12)
+    assert by_name["mod_lin"].status == "moderately_constrained"
+
+    assert by_name["loose_lin"].normalized_range == pytest.approx(0.80, rel=1e-12)
+    assert by_name["loose_lin"].normalized_iqr == pytest.approx(0.40, rel=1e-12)
+    assert by_name["loose_lin"].status == "loosely_determined"
+
+    # Log-scale normalization in log10 space: (log10(1.2e-2) - log10(1e-2)) / 4
+    expected_log_range = (math.log10(1.2e-2) - math.log10(1e-2)) / 4.0
+    assert by_name["tight_log"].normalized_range == pytest.approx(expected_log_range, rel=1e-12)
+    assert by_name["tight_log"].status == "tightly_constrained"
+
+    # Edge case: < 2 finite trials -> insufficient_trials & NaN metrics
+    ident_empty = compute_parameter_identifiability(specs, [])
+    assert all(item.status == "insufficient_trials" for item in ident_empty)
+    assert all(math.isnan(item.normalized_range) and math.isnan(item.normalized_iqr) for item in ident_empty)
+
+    ident_one_finite = compute_parameter_identifiability(
+        specs,
+        [
+            TrialRecord(0, {"tight_lin": 5.0}, 0.1, 0.1),
+            TrialRecord(1, {"tight_lin": 6.0}, float("nan"), 0.1),
+        ],
+    )
+    assert all(item.status == "insufficient_trials" for item in ident_one_finite)
+    assert all(item.top_trial_count == 1 for item in ident_one_finite)
+
+    # Integration with run_calibration: underdetermined vs well-determined
+    r1 = _make_calibration_recipe("ident_r1", rpm=300.0)
+    r2 = _make_calibration_recipe("ident_r2", rpm=600.0)
+    machine = MachineConfig.eos()
+    cfg = SimConfig(grid_resolution=24, edge_exclusion_mm=3.0)
+
+    def _entry(rec: Recipe, name: str) -> CalibrationDatasetEntry:
+        sim = run_simulation(
+            rec,
+            machine,
+            cfg,
+            modules=[EtchingModule(record_keyframes=False)],
+            dt_macro_s=0.1,
+            record_keyframes=False,
+        )
+        prof = sim.module_outputs["etching"].radial_etch_amount
+        valid = np.isfinite(prof.mean)
+        return CalibrationDatasetEntry(
+            name=name,
+            recipe=rec,
+            exp_radius_mm=prof.r_centers_mm[valid],
+            exp_values=prof.mean[valid],
+            split="train",
+            machine_config=machine,
+        )
+
+    e1 = _entry(r1, "e1")
+    e2 = _entry(r2, "e2")
+
+    # 1 train entry, 2 params -> underdetermined
+    res_under = run_calibration(
+        [e1],
+        cfg,
+        target="etching",
+        parameters=[
+            TuningParameterSpec("etching_impingement_bonus", low=1.0, high=8.0),
+            TuningParameterSpec("etching_shear_coeff", low=0.005, high=0.1),
+        ],
+        n_trials=3,
+        n_workers=1,
+        calibration_grid_resolution=24,
+        dt_macro_s=0.1,
+        seed=11,
+    )
+    assert res_under.is_underdetermined is True
+    assert res_under.underdetermined_warning is not None and len(res_under.underdetermined_warning) > 0
+    assert len(res_under.parameter_identifiability) == 2
+
+    # 2 train entries, 1 param -> not underdetermined
+    res_well = run_calibration(
+        [e1, e2],
+        cfg,
+        target="etching",
+        parameters=[TuningParameterSpec("etching_impingement_bonus", low=1.0, high=8.0)],
+        n_trials=4,
+        n_workers=1,
+        calibration_grid_resolution=24,
+        dt_macro_s=0.1,
+        seed=11,
+    )
+    assert res_well.is_underdetermined is False
+    assert res_well.underdetermined_warning is None
+    assert len(res_well.parameter_identifiability) == 1
+    assert res_well.parameter_identifiability[0].top_trial_count >= 2
+
+
+def test_cli_calibrate_report_includes_identifiability_and_underdetermined(tmp_path) -> None:
+    import json
+    from eos_sim.cli import main as cli_main
+    from eos_sim.core.recipe_io import save_recipe_json
+
+    recipe = _make_calibration_recipe("cli_ident_rec", rpm=400.0)
+    rec_path = tmp_path / "rec.json"
+    save_recipe_json(rec_path, recipe)
+
+    cfg = SimConfig(grid_resolution=28, etching_tau_s=0.08, etching_impingement_bonus=4.0)
+    sim = run_simulation(
+        recipe,
+        MachineConfig.eos(),
+        cfg,
+        modules=[EtchingModule(record_keyframes=False)],
+        dt_macro_s=0.1,
+        record_keyframes=False,
+    )
+    prof = sim.module_outputs["etching"].radial_etch_amount
+    valid = np.isfinite(prof.mean)
+    csv_lines = ["radius_mm,value"] + [
+        f"{r},{v}" for r, v in zip(prof.r_centers_mm[valid], prof.mean[valid])
+    ]
+    csv_path = tmp_path / "exp.csv"
+    csv_path.write_text("\n".join(csv_lines), encoding="utf-8")
+    report_path = tmp_path / "report.json"
+
+    rc = cli_main(
+        [
+            "calibrate",
+            "--recipe",
+            str(rec_path),
+            "--exp-csv",
+            str(csv_path),
+            "--target",
+            "etching",
+            "--params",
+            "etching_impingement_bonus,etching_shear_coeff",
+            "--trials",
+            "3",
+            "--workers",
+            "1",
+            "--grid",
+            "28",
+            "--output-report",
+            str(report_path),
+        ]
+    )
+    assert rc == 0
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["is_underdetermined"] is True
+    assert isinstance(report["underdetermined_warning"], str) and len(report["underdetermined_warning"]) > 0
+    ident_list = report["parameter_identifiability"]
+    assert len(ident_list) == 2
+    for item in ident_list:
+        assert set(item.keys()) == {
+            "parameter_name",
+            "top_trial_count",
+            "normalized_range",
+            "normalized_iqr",
+            "status",
+        }
+
+    # --trials 1 -> insufficient_trials, NaN metrics sanitized to JSON null (no bare NaN)
+    report_1_path = tmp_path / "report_1.json"
+    rc_1 = cli_main(
+        [
+            "calibrate",
+            "--recipe",
+            str(rec_path),
+            "--exp-csv",
+            str(csv_path),
+            "--target",
+            "etching",
+            "--params",
+            "etching_impingement_bonus,etching_shear_coeff",
+            "--trials",
+            "1",
+            "--workers",
+            "1",
+            "--grid",
+            "28",
+            "--output-report",
+            str(report_1_path),
+        ]
+    )
+    assert rc_1 == 0
+
+    def _reject_nonstandard_json(token: str) -> None:
+        raise ValueError(f"Invalid JSON constant: {token}")
+
+    report_1 = json.loads(
+        report_1_path.read_text(encoding="utf-8"),
+        parse_constant=_reject_nonstandard_json,
+    )
+    assert len(report_1["parameter_identifiability"]) == 2
+    for item in report_1["parameter_identifiability"]:
+        assert item["status"] == "insufficient_trials"
+        assert item["normalized_range"] is None
+        assert item["normalized_iqr"] is None

@@ -18,6 +18,12 @@ SpatialWeightingMode = Literal["area", "uniform"]
 DatasetSplit = Literal["train", "validation"]
 ZoneName = Literal["center", "mid", "edge"]
 BoundarySide = Literal["low", "high"]
+IdentifiabilityStatus = Literal[
+    "tightly_constrained",
+    "moderately_constrained",
+    "loosely_determined",
+    "insufficient_trials",
+]
 VALID_NORMALIZATION_MODES: tuple[NormalizationMode, ...] = ("global_scale", "mean", "minmax", "none")
 DEFAULT_NORMALIZATION_MODE: NormalizationMode = "global_scale"
 VALID_SPATIAL_WEIGHTING_MODES: tuple[SpatialWeightingMode, ...] = ("area", "uniform")
@@ -149,6 +155,17 @@ class BoundaryHitWarning:
 
 
 @dataclass(frozen=True)
+class ParameterIdentifiability:
+    """Top-10% trials identifiability spread and constraint status for one parameter."""
+
+    parameter_name: str
+    top_trial_count: int
+    normalized_range: float
+    normalized_iqr: float
+    status: IdentifiabilityStatus
+
+
+@dataclass(frozen=True)
 class EntryCalibrationEvaluation:
     """Per-entry radial fit evaluation and residuals after edge exclusion and normalization."""
 
@@ -240,6 +257,9 @@ class CalibrationResult:
     spatial_weighting: SpatialWeightingMode = DEFAULT_SPATIAL_WEIGHTING_MODE
     boundary_warnings: tuple[BoundaryHitWarning, ...] = ()
     used_liquid_cache: bool = False
+    is_underdetermined: bool = False
+    underdetermined_warning: str | None = None
+    parameter_identifiability: tuple[ParameterIdentifiability, ...] = ()
 
     def apply_to_config(self, config: SimConfig) -> SimConfig:
         """Return a copy of config with calibrated best_params and folded global scale applied."""

@@ -14,8 +14,10 @@ from eos_sim.calibration.models import (
     DatasetSplit,
     EntryCalibrationEvaluation,
     NormalizationMode,
+    ParameterIdentifiability,
     ResolvedParameterSpec,
     SpatialWeightingMode,
+    TrialRecord,
     VALID_SPATIAL_WEIGHTING_MODES,
     ZoneErrorMetric,
     ZoneName,
@@ -128,6 +130,50 @@ def compute_spatial_weights(
     return (w_uniq / counts.astype(np.float64))[inv_idx]
 
 
+def apply_bin_count_weighting(
+    spatial_weights: NDArray[np.float64],
+    valid_r: NDArray[np.float64],
+    sim_profile: RadialProfile,
+    *,
+    spatial_weighting: SpatialWeightingMode = "uniform",
+    min_reliable_count: float = 10.0,
+) -> NDArray[np.float64]:
+    """Scale spatial weights by bin sample reliability to suppress low-N MC noise.
+
+    When ``spatial_weighting == "area"``, ``spatial_weights`` already scales with
+    annular area (proportional to r * dr, matching uniform-area particle counts).
+    Use a saturating reliability factor ``n / (n + min_reliable_count)`` to
+    suppress 0-3 particle center bins without introducing r^2 double-area weighting.
+    """
+    if spatial_weighting not in VALID_SPATIAL_WEIGHTING_MODES:
+        raise ValueError(
+            f"spatial_weighting must be one of {VALID_SPATIAL_WEIGHTING_MODES}, "
+            f"got {spatial_weighting!r}"
+        )
+    c0 = _validate_positive_finite(min_reliable_count, "min_reliable_count")
+    sw = np.asarray(spatial_weights, dtype=np.float64)
+    r_arr = np.asarray(valid_r, dtype=np.float64)
+    sim_r = np.asarray(sim_profile.r_centers_mm, dtype=np.float64)
+    sim_m = np.asarray(sim_profile.mean, dtype=np.float64)
+    sim_c = np.asarray(sim_profile.counts, dtype=np.float64)
+    sim_finite = np.isfinite(sim_r) & np.isfinite(sim_m) & np.isfinite(sim_c)
+    if np.count_nonzero(sim_finite) < 2:
+        return sw.copy()
+    order = np.argsort(sim_r[sim_finite])
+    sim_r_sorted = sim_r[sim_finite][order]
+    sim_c_sorted = np.maximum(0.0, sim_c[sim_finite][order])
+    interp_counts = np.maximum(0.0, np.interp(r_arr, sim_r_sorted, sim_c_sorted))
+    if spatial_weighting == "area":
+        reliability = interp_counts / (interp_counts + c0)
+    else:
+        reliability = interp_counts
+    weighted = sw * reliability
+    total = float(np.sum(weighted))
+    if not math.isfinite(total) or total <= _ZERO_EPS:
+        return sw.copy()
+    return weighted / total
+
+
 def compute_wiwnu_pct(values: NDArray[np.float64]) -> float:
     """Compute Within-Wafer Non-Uniformity (%) as (max - min) / (2 * |mean|) * 100."""
     arr = np.asarray(values, dtype=np.float64)
@@ -195,6 +241,16 @@ def compute_zone_error_metrics(
     return tuple(metrics)
 
 
+def _normalize_param_position(spec: ResolvedParameterSpec, value: float) -> float:
+    """Return normalized [0, 1] position of value within spec bounds (log10 or linear)."""
+    val = float(value)
+    if spec.use_log_scale and spec.low > 0.0 and spec.high > spec.low and val > 0.0:
+        log_lo = math.log10(spec.low)
+        log_hi = math.log10(spec.high)
+        return (math.log10(val) - log_lo) / (log_hi - log_lo)
+    return (val - spec.low) / (spec.high - spec.low)
+
+
 def detect_boundary_hits(
     resolved_parameters: Sequence[ResolvedParameterSpec],
     best_params: dict[str, float],
@@ -211,12 +267,7 @@ def detect_boundary_hits(
         val = float(best_params[spec.name])
         if not math.isfinite(val):
             continue
-        if spec.use_log_scale and spec.low > 0.0 and spec.high > spec.low and val > 0.0:
-            log_lo = math.log10(spec.low)
-            log_hi = math.log10(spec.high)
-            pos = (math.log10(val) - log_lo) / (log_hi - log_lo)
-        else:
-            pos = (val - spec.low) / (spec.high - spec.low)
+        pos = _normalize_param_position(spec, val)
         dist_low = max(0.0, pos)
         dist_high = max(0.0, 1.0 - pos)
         if dist_low <= tolerance_frac:
@@ -240,6 +291,80 @@ def detect_boundary_hits(
                 )
             )
     return tuple(warnings)
+
+
+def compute_parameter_identifiability(
+    resolved_parameters: Sequence[ResolvedParameterSpec],
+    trial_history: Sequence[TrialRecord],
+    *,
+    top_fraction: float = 0.10,
+    tight_iqr_threshold: float = 0.15,
+    loose_iqr_threshold: float = 0.35,
+) -> tuple[ParameterIdentifiability, ...]:
+    """Quantify per-parameter Top-10% trials normalized range & IQR identifiability spread."""
+    if top_fraction <= 0.0 or top_fraction > 1.0:
+        raise ValueError(f"top_fraction must be in (0, 1], got {top_fraction}")
+    valid_trials = [t for t in trial_history if math.isfinite(t.train_loss)]
+    if len(valid_trials) < 2:
+        n_valid = len(valid_trials)
+        return tuple(
+            ParameterIdentifiability(
+                parameter_name=spec.name,
+                top_trial_count=n_valid,
+                normalized_range=math.nan,
+                normalized_iqr=math.nan,
+                status="insufficient_trials",
+            )
+            for spec in resolved_parameters
+        )
+
+    valid_trials.sort(key=lambda t: (t.train_loss, t.trial_number))
+    k = min(len(valid_trials), max(2, math.ceil(len(valid_trials) * top_fraction)))
+    top_trials = valid_trials[:k]
+
+    diagnostics: list[ParameterIdentifiability] = []
+    for spec in resolved_parameters:
+        positions: list[float] = []
+        for t in top_trials:
+            if spec.name not in t.params:
+                continue
+            val = float(t.params[spec.name])
+            if math.isfinite(val):
+                positions.append(_normalize_param_position(spec, val))
+
+        if len(positions) < 2:
+            diagnostics.append(
+                ParameterIdentifiability(
+                    parameter_name=spec.name,
+                    top_trial_count=len(positions),
+                    normalized_range=math.nan,
+                    normalized_iqr=math.nan,
+                    status="insufficient_trials",
+                )
+            )
+            continue
+
+        u_arr = np.asarray(positions, dtype=np.float64)
+        norm_range = float(np.max(u_arr) - np.min(u_arr))
+        q75, q25 = np.percentile(u_arr, [75.0, 25.0])
+        norm_iqr = float(q75 - q25)
+        if norm_iqr <= tight_iqr_threshold and norm_range <= 0.30:
+            status = "tightly_constrained"
+        elif norm_iqr >= loose_iqr_threshold or norm_range >= 0.60:
+            status = "loosely_determined"
+        else:
+            status = "moderately_constrained"
+
+        diagnostics.append(
+            ParameterIdentifiability(
+                parameter_name=spec.name,
+                top_trial_count=len(positions),
+                normalized_range=norm_range,
+                normalized_iqr=norm_iqr,
+                status=status,  # type: ignore[arg-type]
+            )
+        )
+    return tuple(diagnostics)
 
 
 def solve_global_scale_factor(
@@ -333,6 +458,7 @@ def evaluate_radial_fit(
     weight: float = 1.0,
     scale_factor: float | None = None,
     spatial_weighting: SpatialWeightingMode = DEFAULT_SPATIAL_WEIGHTING_MODE,
+    bin_count_weighting: bool = False,
 ) -> EntryCalibrationEvaluation:
     """Evaluate radial fit between an experimental curve and a simulated RadialProfile."""
     valid_r, exp_raw, pred_raw, excluded_count = prepare_radial_comparison(
@@ -343,6 +469,10 @@ def evaluate_radial_fit(
         edge_exclusion_mm=edge_exclusion_mm,
     )
     sw = compute_spatial_weights(valid_r, mode=spatial_weighting)
+    if bin_count_weighting:
+        sw = apply_bin_count_weighting(
+            sw, valid_r, sim_profile, spatial_weighting=spatial_weighting
+        )
 
     if normalization == "global_scale":
         eff_scale = (
