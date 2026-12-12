@@ -20,6 +20,7 @@ from eos_sim.core.models import (
     EnvironmentProperties,
     MachineConfig,
     Recipe,
+    clone_environment,
     resolve_physics_context,
 )
 from eos_sim.physics.film_solver import ContinuumFilmSolver
@@ -738,11 +739,7 @@ class LivePreviewFilmManager:
         rec_copy = Recipe.from_dict(recipe.to_dict())
         mach_copy = MachineConfig.from_dict(machine.to_dict())
         cfg_copy = SimConfig.from_dict(sim_config.to_dict())
-        env_copy = (
-            EnvironmentProperties.from_dict(environment.to_dict())
-            if environment is not None
-            else None
-        )
+        env_copy = clone_environment(environment)
         with self._cond:
             if not force:
                 if key in self._cache:
@@ -1065,6 +1062,7 @@ def build_live_preview_bundle(
     include_film: bool = True,
     film_data: PreviewFilmData | dict[str, Any] | None = None,
     preview_grid_resolution: int = 56,
+    environment: EnvironmentProperties | None = None,
 ) -> LivePreviewBundle:
     """Sample analytical kinematics timeline and optional film data into a LivePreviewBundle."""
     timeline = build_kinematics_timeline(recipe, machine, sim_config)
@@ -1105,6 +1103,7 @@ def build_live_preview_bundle(
     f_wx: list[float | None] = []
     f_wy: list[float | None] = []
 
+    eff_fluid_cache: dict[int, Any] = {}
     for t in times:
         st = timeline.sample(t)
         proc_dur = (
@@ -1129,15 +1128,19 @@ def build_live_preview_bundle(
         f_arm.append(st.active_arm_id)
         f_spray.append(1 if st.is_spraying else 0)
         f_flow.append(round(float(st.flow_rate_ml_min), 1))
-        f_evap.append(
-            round(float(st.fluid.evaporation_rate_um_s), 3) if st.fluid is not None else 0.0
-        )
-        f_visc.append(
-            round(float(st.fluid.viscosity_mpa_s), 3) if st.fluid is not None else 1.0
-        )
-        f_dens.append(
-            round(float(st.fluid.density_kg_m3), 1) if st.fluid is not None else 998.0
-        )
+        if st.fluid is not None:
+            fid = id(st.fluid)
+            eff_fluid = eff_fluid_cache.get(fid)
+            if eff_fluid is None:
+                eff_fluid = st.fluid.effective_properties(environment)
+                eff_fluid_cache[fid] = eff_fluid
+            f_evap.append(round(float(eff_fluid.evaporation_rate_um_s), 3))
+            f_visc.append(round(float(eff_fluid.viscosity_mpa_s), 3))
+            f_dens.append(round(float(eff_fluid.density_kg_m3), 1))
+        else:
+            f_evap.append(0.0)
+            f_visc.append(1.0)
+            f_dens.append(998.0)
 
         if st.nozzle_pos_chamber_mm is not None:
             f_cx.append(round(float(st.nozzle_pos_chamber_mm[0]), 2))
@@ -1174,6 +1177,7 @@ def build_live_preview_bundle(
             machine,
             sim_config,
             preview_grid_resolution=preview_grid_resolution,
+            environment=environment,
         )
     else:
         resolved_film = None
@@ -1231,6 +1235,7 @@ def build_live_preview_payload(
     include_film: bool = True,
     film_data: PreviewFilmData | dict[str, Any] | None = None,
     preview_grid_resolution: int = 56,
+    environment: EnvironmentProperties | None = None,
 ) -> dict[str, Any]:
     """Sample analytical kinematics timeline into a compact JSON-serializable payload."""
     return build_live_preview_bundle(
@@ -1242,4 +1247,5 @@ def build_live_preview_payload(
         include_film=include_film,
         film_data=film_data,
         preview_grid_resolution=preview_grid_resolution,
+        environment=environment,
     ).to_js_dict()

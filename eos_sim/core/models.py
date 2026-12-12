@@ -942,3 +942,14 @@ def resolve_physics_context(
     eff_machine = replace(machine_config, wafer=wafer) if wafer is not None else machine_config
     eff_env = environment if environment is not None else EnvironmentProperties.cleanroom_air()
     return eff_machine, eff_env
+
+
+def clone_environment(
+    environment: EnvironmentProperties | None,
+) -> EnvironmentProperties | None:
+    """Return an isolated copy of ``environment`` when present, else ``None``."""
+    return (
+        EnvironmentProperties.from_dict(environment.to_dict())
+        if environment is not None
+        else None
+    )

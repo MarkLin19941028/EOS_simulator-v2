@@ -13,7 +13,7 @@ import time
 import uuid
 
 from eos_sim.core.config import SimConfig
-from eos_sim.core.models import MachineConfig, Recipe
+from eos_sim.core.models import EnvironmentProperties, MachineConfig, Recipe
 from eos_sim.physics.runner import SimulationResult
 from eos_sim.reporting.execution import SimulationRunSpec, VideoOutputSpec, execute_simulation
 
@@ -107,6 +107,7 @@ class BackgroundJobManager:
         enable_charging: bool = False,
         output_charging_video_path: str | Path | None = None,
         charging_video_vmax_v: float | None = None,
+        environment: EnvironmentProperties | None = None,
     ) -> str:
         """Submit a simulation job to run asynchronously and return its job_id."""
         machine = machine_config if machine_config is not None else MachineConfig.eos()
@@ -155,6 +156,7 @@ class BackgroundJobManager:
             record_keyframes=record_keyframes,
             track_chemistry=track_chemistry,
             progress_file_path=str(progress_path),
+            environment=environment,
         )
         future = self._executor.submit(execute_simulation, run_spec)
 

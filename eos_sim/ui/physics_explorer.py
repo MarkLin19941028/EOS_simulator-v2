@@ -601,6 +601,16 @@ def _consume_explorer_nonce(session_key: str, payload: dict[str, Any]) -> bool:
     return True
 
 
+def resolve_session_physics_context(state: Any) -> tuple[MachineConfig, EnvironmentProperties]:
+    """Return effective (MachineConfig with active Wafer, active EnvironmentProperties) from state."""
+    raw_machine: MachineConfig = state.machine_config
+    return resolve_physics_context(
+        raw_machine,
+        wafer=state.get("active_wafer"),
+        environment=state.get("active_environment"),
+    )
+
+
 def render_physics_explorer(
     spec: PhysicsExplorerSpec,
     *,
@@ -617,12 +627,7 @@ def render_physics_explorer(
     mod = spec.module_name
     st.header(spec.header)
     recipe: Recipe = st.session_state.recipe
-    raw_machine: MachineConfig = st.session_state.machine_config
-    active_wafer = st.session_state.get("active_wafer")
-    active_env: EnvironmentProperties | None = st.session_state.get("active_environment")
-    machine, env = resolve_physics_context(
-        raw_machine, wafer=active_wafer, environment=active_env
-    )
+    machine, env = resolve_session_physics_context(st.session_state)
     cfg: SimConfig = st.session_state.sim_config
     init_film_um = float(st.session_state.get("initial_film_um", 0.0))
     session_id = str(st.session_state.get("live_preview_session_id", "default"))

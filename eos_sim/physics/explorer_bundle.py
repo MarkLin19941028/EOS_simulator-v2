@@ -20,7 +20,13 @@ import numpy as np
 from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfig
-from eos_sim.core.models import EnvironmentProperties, MachineConfig, Recipe, resolve_physics_context
+from eos_sim.core.models import (
+    EnvironmentProperties,
+    MachineConfig,
+    Recipe,
+    clone_environment,
+    resolve_physics_context,
+)
 from eos_sim.physics.charging import ChargingResult
 from eos_sim.physics.etching import EtchingResult
 from eos_sim.physics.pre import PREResult
@@ -897,11 +903,7 @@ class UnifiedSimulationManager:
         rec_copy = Recipe.from_dict(recipe.to_dict())
         mach_copy = MachineConfig.from_dict(machine_config.to_dict())
         cfg_copy = SimConfig.from_dict(sim_config.to_dict())
-        env_copy = (
-            EnvironmentProperties.from_dict(environment.to_dict())
-            if environment is not None
-            else None
-        )
+        env_copy = clone_environment(environment)
         eff_res = max(24, min(grid_resolution, cfg_copy.grid_resolution))
 
         with self._lock:

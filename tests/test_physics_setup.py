@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from eos_sim.core import FluidProperties, WaferGeometry
@@ -147,3 +149,64 @@ class TestPresetActions:
         assert done.ok
         assert lib.list_preset_names("fluid") == list(DEFAULT_FLUID_PRESETS.keys())
         assert "Custom Wafer" in lib.list_preset_names("wafer")
+
+
+class TestApplyActiveSelection:
+    def test_selection_updates_active_keys_and_machine_config_wafer(self) -> None:
+        from eos_sim.core import EnvironmentProperties, MachineConfig
+        from eos_sim.ui.physics_setup import apply_active_selection
+
+        state: dict = {"machine_config": MachineConfig.eos()}
+        wafer = WaferGeometry(name="Custom", contact_angle_deg=33.0)
+        fluid = FluidProperties(name="F")
+        env = EnvironmentProperties(name="E")
+
+        apply_active_selection(state, "wafer", wafer)
+        apply_active_selection(state, "fluid", fluid)
+        apply_active_selection(state, "environment", env)
+
+        assert state["active_wafer"] == wafer
+        assert state["active_fluid"] == fluid
+        assert state["active_environment"] == env
+        assert state["machine_config"].wafer == wafer
+
+    def test_selecting_tool_keeps_active_wafer_and_sets_machine_config(self) -> None:
+        from eos_sim.core import MachineConfig
+        from eos_sim.ui.physics_setup import apply_active_selection
+
+        wafer = WaferGeometry(name="Custom", contact_angle_deg=33.0)
+        state: dict = {"active_wafer": wafer}
+        dns = MachineConfig.dns()
+
+        apply_active_selection(state, "tool", dns)
+
+        assert state["active_tool"] == dns
+        assert state["machine_config"].max_nozzle_speed_mms == dns.max_nozzle_speed_mms
+        assert state["machine_config"].wafer == wafer
+
+
+class TestPageRegistryAndRender:
+    def test_workspace_pages_list_physics_setup_above_recipe_editor(self) -> None:
+        from eos_sim.ui.app import WORKSPACE_PAGES
+
+        assert "Physics Setup" in WORKSPACE_PAGES
+        assert WORKSPACE_PAGES.index("Physics Setup") < WORKSPACE_PAGES.index("Recipe Editor")
+
+    def test_physics_setup_page_renders_four_tabs_without_exception(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        at = AppTest.from_function(_physics_setup_script, default_timeout=30)
+        at.run()
+
+        assert not at.exception
+        assert [t.label for t in at.tabs] == ["Wafer", "Fluid", "Tool", "Environment"]
+
+
+def _physics_setup_script() -> None:
+    from eos_sim.ui.app import _init_session_state, _render_physics_setup_page
+
+    _init_session_state()
+    _render_physics_setup_page()

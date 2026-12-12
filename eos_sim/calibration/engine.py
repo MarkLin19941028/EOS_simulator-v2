@@ -592,6 +592,18 @@ def _mean_profile_shift(
     return weighted_shift / total_w if total_w > 0.0 else 0.0
 
 
+def _apply_default_environment(
+    entries: Sequence[CalibrationDatasetEntry],
+    default_environment: EnvironmentProperties | None,
+) -> list[CalibrationDatasetEntry]:
+    if default_environment is None:
+        return list(entries)
+    return [
+        replace(e, environment=default_environment) if e.environment is None else e
+        for e in entries
+    ]
+
+
 def run_sensitivity_analysis(
     dataset: Sequence[CalibrationDatasetEntry],
     base_config: SimConfig,
@@ -602,6 +614,7 @@ def run_sensitivity_analysis(
     spatial_weighting: SpatialWeightingMode = DEFAULT_SPATIAL_WEIGHTING_MODE,
     edge_exclusion_mm: float | None = None,
     default_machine: MachineConfig | None = None,
+    default_environment: EnvironmentProperties | None = None,
     n_workers: int = 1,
     calibration_grid_resolution: int | None = None,
     dt_macro_s: float | None = None,
@@ -615,7 +628,9 @@ def run_sensitivity_analysis(
         raise ValueError(f"n_workers must be >= 1, got {n_workers}")
     if spatial_weighting not in VALID_SPATIAL_WEIGHTING_MODES:
         raise ValueError(f"Unsupported spatial weighting mode: {spatial_weighting!r}")
-    train_entries = [e for e in dataset if e.split == "train"]
+    train_entries = _apply_default_environment(
+        [e for e in dataset if e.split == "train"], default_environment
+    )
     if not train_entries:
         raise ValueError("Sensitivity analysis requires at least one 'train' entry in dataset")
 
@@ -1257,6 +1272,7 @@ def run_calibration(
     spatial_weighting: SpatialWeightingMode = DEFAULT_SPATIAL_WEIGHTING_MODE,
     edge_exclusion_mm: float | None = None,
     default_machine: MachineConfig | None = None,
+    default_environment: EnvironmentProperties | None = None,
     n_trials: int = 20,
     n_workers: int = 1,
     calibration_grid_resolution: int | None = None,
@@ -1293,8 +1309,12 @@ def run_calibration(
     if upstream_trials is not None and upstream_trials < 1:
         raise ValueError(f"upstream_trials must be >= 1, got {upstream_trials}")
 
-    train_entries = [e for e in dataset if e.split == "train"]
-    val_entries = [e for e in dataset if e.split == "validation"]
+    train_entries = _apply_default_environment(
+        [e for e in dataset if e.split == "train"], default_environment
+    )
+    val_entries = _apply_default_environment(
+        [e for e in dataset if e.split == "validation"], default_environment
+    )
     if not train_entries:
         raise ValueError("Calibration dataset must include at least one 'train' entry")
 

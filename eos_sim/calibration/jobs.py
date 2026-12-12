@@ -25,7 +25,7 @@ from eos_sim.calibration.models import (
 )
 from eos_sim.core.config import SimConfig
 from eos_sim.core.jobs import JobLauncher, ThreadJobRecord, ThreadJobStore
-from eos_sim.core.models import MachineConfig
+from eos_sim.core.models import EnvironmentProperties, MachineConfig
 from eos_sim.physics.liquid_cache import LIQUID_CONFIG_FIELDS
 
 CalibrationJobKind = Literal["calibration", "sensitivity"]
@@ -86,6 +86,7 @@ class CalibrationJobManager:
         spatial_weighting: SpatialWeightingMode = DEFAULT_SPATIAL_WEIGHTING_MODE,
         edge_exclusion_mm: float | None = None,
         default_machine: MachineConfig | None = None,
+        default_environment: EnvironmentProperties | None = None,
         n_trials: int = 20,
         n_workers: int = 1,
         calibration_grid_resolution: int | None = None,
@@ -141,6 +142,7 @@ class CalibrationJobManager:
                 spatial_weighting=spatial_weighting,
                 edge_exclusion_mm=edge_exclusion_mm,
                 default_machine=default_machine,
+                default_environment=default_environment,
                 n_trials=n_trials,
                 n_workers=n_workers,
                 calibration_grid_resolution=calibration_grid_resolution,
@@ -174,6 +176,7 @@ class CalibrationJobManager:
         spatial_weighting: SpatialWeightingMode = DEFAULT_SPATIAL_WEIGHTING_MODE,
         edge_exclusion_mm: float | None = None,
         default_machine: MachineConfig | None = None,
+        default_environment: EnvironmentProperties | None = None,
         n_workers: int = 1,
         calibration_grid_resolution: int | None = None,
         dt_macro_s: float | None = None,
@@ -198,6 +201,7 @@ class CalibrationJobManager:
                 spatial_weighting=spatial_weighting,
                 edge_exclusion_mm=edge_exclusion_mm,
                 default_machine=default_machine,
+                default_environment=default_environment,
                 n_workers=n_workers,
                 calibration_grid_resolution=calibration_grid_resolution,
                 dt_macro_s=dt_macro_s,

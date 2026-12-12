@@ -93,7 +93,11 @@ from eos_sim.reporting.live_export import (
 )
 from eos_sim.ui.live_preview import render_live_preview_component
 from eos_sim.ui.physics_setup import apply_active_selection, render_physics_setup_page
-from eos_sim.ui.physics_explorer import EXPLORER_SPECS, render_physics_explorer
+from eos_sim.ui.physics_explorer import (
+    EXPLORER_SPECS,
+    render_physics_explorer,
+    resolve_session_physics_context,
+)
 from eos_sim.ui.process_strip import (
     apply_process_strip_action,
     render_process_strip,
@@ -184,10 +188,7 @@ def _set_active_bundle(recipe: Recipe, machine: MachineConfig, cfg: SimConfig) -
 
 def _resolve_active_context() -> tuple[MachineConfig, EnvironmentProperties]:
     """Return effective (MachineConfig with active Wafer, active EnvironmentProperties)."""
-    raw_machine: MachineConfig = st.session_state.machine_config
-    active_wafer: WaferGeometry | None = st.session_state.get("active_wafer")
-    active_env: EnvironmentProperties | None = st.session_state.get("active_environment")
-    return resolve_physics_context(raw_machine, wafer=active_wafer, environment=active_env)
+    return resolve_session_physics_context(st.session_state)
 
 
 def _init_session_state() -> None:
@@ -594,6 +595,7 @@ def _render_live_preview_section(
             cfg,
             include_film=False,
             film_data=cached_film,
+            environment=eff_env,
         )
     except Exception as exc:
         st.warning(f"Unable to build live preview: {exc}")
@@ -837,12 +839,10 @@ def _render_process_controls(
     idx: int,
     proc: Process,
     *,
-    compact: bool,
     rev: int,
     library: PresetLibrary | None = None,
 ) -> None:
     """Render process kinematics, fluid preset, and spin controls."""
-    del compact  # Unified compact 3-row layout fits both Arm and Dry Spin modes cleanly
     lib = library or st.session_state.get("preset_library") or PresetLibrary()
 
     p_c1, p_c2, p_c3 = st.columns(3, gap="small")
@@ -1085,7 +1085,7 @@ def _render_recipe_editor_page() -> None:
                     cfg.grid_resolution = int(
                         st.number_input(
                             "Grid Resolution (N x N)",
-                            min_value=50,
+                            min_value=30,
                             max_value=600,
                             value=int(cfg.grid_resolution),
                             step=10,
@@ -1141,7 +1141,7 @@ def _render_recipe_editor_page() -> None:
                 left_col, right_col = st.columns([1.25, 1.0], gap="medium")
                 with left_col:
                     _render_process_controls(
-                        selected_idx, proc, compact=True, rev=rev, library=library
+                        selected_idx, proc, rev=rev, library=library
                     )
                 if proc.arm_id == 0:
                     st.rerun()
@@ -1159,7 +1159,7 @@ def _render_recipe_editor_page() -> None:
                             st.rerun()
             else:
                 _render_process_controls(
-                    selected_idx, proc, compact=False, rev=rev, library=library
+                    selected_idx, proc, rev=rev, library=library
                 )
                 if prev_arm_id == 0 and proc.arm_id != 0:
                     if not proc.steps:
@@ -1232,7 +1232,7 @@ def _render_por_comparison_page() -> None:
     st.header("POR Relative Comparison & 2D Diff Dashboard :gray[（待完成）]")
     mgr = get_job_manager()
     recipe: Recipe = st.session_state.recipe
-    machine, _ = _resolve_active_context()
+    machine, env = _resolve_active_context()
     cfg: SimConfig = st.session_state.sim_config
 
     with st.expander("Run or Load Recipes into Comparison Library", expanded=True):
@@ -1268,6 +1268,7 @@ def _render_por_comparison_page() -> None:
                     enable_etching=include_etching,
                     enable_pre=include_pre,
                     enable_charging=include_charging,
+                    environment=env,
                 )
                 st.session_state.comparison_pending_jobs[jid] = recipe.name
                 st.rerun()
@@ -1292,6 +1293,7 @@ def _render_por_comparison_page() -> None:
                             enable_etching=include_etching,
                             enable_pre=include_pre,
                             enable_charging=include_charging,
+                            environment=env,
                         )
                         st.session_state.comparison_pending_jobs[jid] = bundle.recipe.name
                     except Exception as exc:  # noqa: BLE001
@@ -1847,6 +1849,7 @@ def _render_autotuner_page() -> None:
                 spatial_weighting=spatial_weighting,
                 edge_exclusion_mm=edge_excl_mm,
                 default_machine=machine,
+                default_environment=active_env,
                 n_workers=n_workers,
                 calibration_grid_resolution=cal_grid_res,
                 initial_film_thickness_um=initial_film_um,
@@ -1870,6 +1873,7 @@ def _render_autotuner_page() -> None:
                 spatial_weighting=spatial_weighting,
                 edge_exclusion_mm=edge_excl_mm,
                 default_machine=machine,
+                default_environment=active_env,
                 n_trials=n_trials,
                 n_workers=n_workers,
                 calibration_grid_resolution=cal_grid_res,
