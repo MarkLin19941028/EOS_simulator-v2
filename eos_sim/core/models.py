@@ -11,15 +11,33 @@ from numpy.typing import NDArray
 
 from eos_sim.core.units import (
     SpinDirection,
+    c_to_k,
+    deg_to_rad,
     mm_to_m,
     mms_to_ms,
     mn_per_m_to_n_per_m,
     mpa_s_to_pa_s,
+    nm_to_m,
     um_to_m,
 )
 
 SpinMode = Literal["Simple", "Speed Ramp"]
+SolventType = Literal["aqueous", "organic"]
 Point2D = tuple[float, float]
+
+EPSILON_0: float = 8.8541878128e-12
+REF_TEMP_C: float = 23.0
+REF_TEMP_K: float = 296.15
+REF_HUMIDITY_PCT: float = 45.0
+ANDRADE_B_MU_K: dict[SolventType, float] = {
+    "aqueous": 1950.0,
+    "organic": 2650.0,
+}
+CLAUSIUS_B_VAP_K: dict[SolventType, float] = {
+    "aqueous": 5200.0,
+    "organic": 5400.0,
+}
+ARRHENIUS_B_ETCH_K: float = 4000.0
 
 
 def normalize_angle_diff_rad(target_rad: float, source_rad: float) -> float:
@@ -29,29 +47,64 @@ def normalize_angle_diff_rad(target_rad: float, source_rad: float) -> float:
 
 @dataclass(frozen=True)
 class WaferGeometrySI:
-    """SI-unit wafer geometry passed into physics kernels."""
+    """SI-unit wafer geometry and surface properties passed into physics kernels."""
 
     diameter_m: float
     radius_m: float
     notch_depth_m: float
     notch_half_width_m: float
+    name: str = "Thermal SiO2 / TEOS (100nm, 25°)"
+    edge_exclusion_m: float = 0.003
+    contact_angle_rad: float = math.radians(25.0)
+    oxide_thickness_m: float = 100.0e-9
+    oxide_rel_permittivity: float = 3.9
+    surface_charge_polarity: float = -1.0
+
+    @property
+    def kpfm_capacitance_f_m2(self) -> float:
+        """Equivalent areal oxide capacitance C_kpfm = eps_0 * eps_ox / d_ox (F/m^2)."""
+        return EPSILON_0 * self.oxide_rel_permittivity / self.oxide_thickness_m
 
 
 @dataclass(frozen=True)
 class WaferGeometry:
-    """Physical geometry of the rotating silicon wafer (engineering units: mm)."""
+    """Physical geometry and surface properties of the rotating silicon wafer (engineering units)."""
 
     diameter_mm: float = 300.0
     notch_depth_mm: float = 15.0
     notch_half_width_mm: float = 7.5
+    name: str = "Thermal SiO2 / TEOS (100nm, 25°)"
+    edge_exclusion_mm: float = 3.0
+    contact_angle_deg: float = 25.0
+    oxide_thickness_nm: float = 100.0
+    oxide_rel_permittivity: float = 3.9
+    surface_charge_polarity: float = -1.0
 
     def __post_init__(self) -> None:
         if self.diameter_mm <= 0.0:
             raise ValueError(f"diameter_mm must be > 0, got {self.diameter_mm}")
         if self.notch_depth_mm < 0.0:
             raise ValueError(f"notch_depth_mm must be >= 0, got {self.notch_depth_mm}")
+        if not (math.isfinite(self.surface_charge_polarity) and abs(self.surface_charge_polarity) <= 1.0):
+            raise ValueError(
+                f"surface_charge_polarity must be finite in [-1, 1], got {self.surface_charge_polarity}"
+            )
         if self.notch_half_width_mm < 0.0:
             raise ValueError(f"notch_half_width_mm must be >= 0, got {self.notch_half_width_mm}")
+        if self.edge_exclusion_mm < 0.0 or self.edge_exclusion_mm >= self.radius_mm:
+            raise ValueError(
+                f"edge_exclusion_mm must be in [0, {self.radius_mm}), got {self.edge_exclusion_mm}"
+            )
+        if not (0.0 <= self.contact_angle_deg <= 180.0):
+            raise ValueError(
+                f"contact_angle_deg must be in [0, 180], got {self.contact_angle_deg}"
+            )
+        if self.oxide_thickness_nm <= 0.0:
+            raise ValueError(f"oxide_thickness_nm must be > 0, got {self.oxide_thickness_nm}")
+        if self.oxide_rel_permittivity < 1.0:
+            raise ValueError(
+                f"oxide_rel_permittivity must be >= 1.0, got {self.oxide_rel_permittivity}"
+            )
 
     @property
     def radius_mm(self) -> float:
@@ -61,31 +114,70 @@ class WaferGeometry:
     def radius_m(self) -> float:
         return mm_to_m(self.radius_mm)
 
+    @property
+    def kpfm_capacitance_f_m2(self) -> float:
+        """Equivalent areal oxide capacitance C_kpfm = eps_0 * eps_ox / d_ox (F/m^2)."""
+        return EPSILON_0 * self.oxide_rel_permittivity / nm_to_m(self.oxide_thickness_nm)
+
+    def cache_key(self) -> tuple[Any, ...]:
+        """Return a hashable key capturing all physical wafer properties."""
+        return (
+            self.name,
+            self.diameter_mm,
+            self.edge_exclusion_mm,
+            self.notch_depth_mm,
+            self.notch_half_width_mm,
+            self.contact_angle_deg,
+            self.oxide_thickness_nm,
+            self.oxide_rel_permittivity,
+            self.surface_charge_polarity,
+        )
+
     def to_si(self) -> WaferGeometrySI:
-        """Convert wafer geometry into SI units (meters)."""
+        """Convert wafer geometry and surface properties into SI units."""
         return WaferGeometrySI(
+            name=self.name,
             diameter_m=mm_to_m(self.diameter_mm),
             radius_m=mm_to_m(self.radius_mm),
+            edge_exclusion_m=mm_to_m(self.edge_exclusion_mm),
             notch_depth_m=mm_to_m(self.notch_depth_mm),
             notch_half_width_m=mm_to_m(self.notch_half_width_mm),
+            contact_angle_rad=deg_to_rad(self.contact_angle_deg),
+            oxide_thickness_m=nm_to_m(self.oxide_thickness_nm),
+            oxide_rel_permittivity=float(self.oxide_rel_permittivity),
+            surface_charge_polarity=float(self.surface_charge_polarity),
         )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WaferGeometry:
         defaults = cls()
         return cls(
+            name=str(data.get("name", defaults.name)),
             diameter_mm=float(data.get("diameter_mm", defaults.diameter_mm)),
+            edge_exclusion_mm=float(data.get("edge_exclusion_mm", defaults.edge_exclusion_mm)),
             notch_depth_mm=float(data.get("notch_depth_mm", defaults.notch_depth_mm)),
             notch_half_width_mm=float(
                 data.get("notch_half_width_mm", defaults.notch_half_width_mm)
             ),
+            contact_angle_deg=float(data.get("contact_angle_deg", defaults.contact_angle_deg)),
+            oxide_thickness_nm=float(data.get("oxide_thickness_nm", defaults.oxide_thickness_nm)),
+            oxide_rel_permittivity=float(
+                data.get("oxide_rel_permittivity", defaults.oxide_rel_permittivity)
+            ),
+            surface_charge_polarity=float(
+                data.get("surface_charge_polarity", defaults.surface_charge_polarity)
+            ),
         )
 
-    def valid_radius_mm(self, edge_exclusion_mm: float = 0.0) -> float:
+    def valid_radius_mm(self, edge_exclusion_mm: float | None = None) -> float:
         """Return effective valid wafer radius after subtracting edge exclusion (mm)."""
-        return max(0.0, self.radius_mm - float(edge_exclusion_mm))
+        ee = self.edge_exclusion_mm if edge_exclusion_mm is None else float(edge_exclusion_mm)
+        return max(0.0, self.radius_mm - ee)
 
-    def valid_radius_m(self, edge_exclusion_mm: float = 0.0) -> float:
+    def valid_radius_m(self, edge_exclusion_mm: float | None = None) -> float:
         """Return effective valid wafer radius in meters."""
         return mm_to_m(self.valid_radius_mm(edge_exclusion_mm))
 
@@ -101,6 +193,104 @@ class WaferGeometry:
         return base @ rot.T
 
 
+WaferProperties = WaferGeometry
+WaferPropertiesSI = WaferGeometrySI
+
+
+@dataclass(frozen=True)
+class EnvironmentPropertiesSI:
+    """SI-unit chamber environment conditions passed into physics kernels."""
+
+    name: str
+    ambient_temp_k: float
+    relative_humidity_frac: float
+    exhaust_airflow_m_s: float
+
+
+@dataclass(frozen=True)
+class EnvironmentProperties:
+    """Chamber environment conditions in engineering/UI units."""
+
+    name: str = "Cleanroom Air"
+    ambient_temp_c: float = 23.0
+    relative_humidity_pct: float = 45.0
+    exhaust_airflow_m_s: float = 0.5
+
+    def __post_init__(self) -> None:
+        if self.ambient_temp_c <= -273.15:
+            raise ValueError(f"ambient_temp_c must be > -273.15, got {self.ambient_temp_c}")
+        if not (0.0 <= self.relative_humidity_pct <= 100.0):
+            raise ValueError(
+                f"relative_humidity_pct must be in [0, 100], got {self.relative_humidity_pct}"
+            )
+        if self.exhaust_airflow_m_s < 0.0:
+            raise ValueError(
+                f"exhaust_airflow_m_s must be >= 0, got {self.exhaust_airflow_m_s}"
+            )
+
+    def cache_key(self) -> tuple[Any, ...]:
+        """Return a hashable key capturing all chamber environment properties."""
+        return (
+            self.name,
+            self.ambient_temp_c,
+            self.relative_humidity_pct,
+            self.exhaust_airflow_m_s,
+        )
+
+    def to_si(self) -> EnvironmentPropertiesSI:
+        """Convert chamber environment properties into SI units."""
+        return EnvironmentPropertiesSI(
+            name=self.name,
+            ambient_temp_k=c_to_k(self.ambient_temp_c),
+            relative_humidity_frac=float(self.relative_humidity_pct) / 100.0,
+            exhaust_airflow_m_s=float(self.exhaust_airflow_m_s),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> EnvironmentProperties:
+        defaults = cls()
+        return cls(
+            name=str(data.get("name", defaults.name)),
+            ambient_temp_c=float(data.get("ambient_temp_c", defaults.ambient_temp_c)),
+            relative_humidity_pct=float(
+                data.get("relative_humidity_pct", defaults.relative_humidity_pct)
+            ),
+            exhaust_airflow_m_s=float(
+                data.get("exhaust_airflow_m_s", defaults.exhaust_airflow_m_s)
+            ),
+        )
+
+    @classmethod
+    def cleanroom_air(cls) -> EnvironmentProperties:
+        return cls(
+            name="Cleanroom Air",
+            ambient_temp_c=23.0,
+            relative_humidity_pct=45.0,
+            exhaust_airflow_m_s=0.5,
+        )
+
+    @classmethod
+    def dry_n2_purge(cls) -> EnvironmentProperties:
+        return cls(
+            name="Dry N2 Purge",
+            ambient_temp_c=23.0,
+            relative_humidity_pct=5.0,
+            exhaust_airflow_m_s=1.5,
+        )
+
+    @classmethod
+    def high_humidity_rinse(cls) -> EnvironmentProperties:
+        return cls(
+            name="High Humidity Rinse",
+            ambient_temp_c=23.0,
+            relative_humidity_pct=75.0,
+            exhaust_airflow_m_s=0.3,
+        )
+
+
 @dataclass(frozen=True)
 class FluidPropertiesSI:
     """SI-unit fluid properties passed to continuum physics kernels."""
@@ -112,6 +302,10 @@ class FluidPropertiesSI:
     evaporation_rate_m_s: float
     conductivity_s_m: float
     relative_permittivity: float
+    temperature_k: float = REF_TEMP_K
+    solvent_type: SolventType = "aqueous"
+    auto_temp_scaling: bool = True
+    etch_activity: float = 0.0
 
 
 @dataclass
@@ -125,6 +319,10 @@ class FluidProperties:
     evaporation_rate_um_s: float = 0.3
     conductivity_s_m: float = 5.0e-12
     relative_permittivity: float = 80.0
+    temperature_c: float = 23.0
+    solvent_type: SolventType = "aqueous"
+    auto_temp_scaling: bool = True
+    etch_activity: float = 0.0
 
     def __post_init__(self) -> None:
         if self.density_kg_m3 <= 0.0:
@@ -143,6 +341,14 @@ class FluidProperties:
             raise ValueError(
                 f"relative_permittivity must be >= 1.0, got {self.relative_permittivity}"
             )
+        if self.temperature_c <= -273.15:
+            raise ValueError(f"temperature_c must be > -273.15, got {self.temperature_c}")
+        if self.solvent_type not in ("aqueous", "organic"):
+            raise ValueError(
+                f"solvent_type must be 'aqueous' or 'organic', got {self.solvent_type!r}"
+            )
+        if self.etch_activity < 0.0:
+            raise ValueError(f"etch_activity must be >= 0, got {self.etch_activity}")
 
     def copy(self) -> FluidProperties:
         return replace(self)
@@ -157,6 +363,53 @@ class FluidProperties:
             self.evaporation_rate_um_s,
             self.conductivity_s_m,
             self.relative_permittivity,
+            self.temperature_c,
+            self.solvent_type,
+            self.auto_temp_scaling,
+            self.etch_activity,
+        )
+
+    def effective_viscosity_mpa_s(self) -> float:
+        """Return dynamic viscosity (mPa*s), applying Andrade thermal scaling if enabled."""
+        if not self.auto_temp_scaling:
+            return float(self.viscosity_mpa_s)
+        t_k = c_to_k(self.temperature_c)
+        b_mu = ANDRADE_B_MU_K[self.solvent_type]
+        return float(self.viscosity_mpa_s) * math.exp(b_mu * (1.0 / t_k - 1.0 / REF_TEMP_K))
+
+    def effective_evaporation_rate_um_s(
+        self, env: EnvironmentProperties | None = None
+    ) -> float:
+        """Return evaporation rate (um/s) with Clausius-Clapeyron and aqueous RH% scaling."""
+        evap = float(self.evaporation_rate_um_s)
+        if self.auto_temp_scaling:
+            t_k = c_to_k(self.temperature_c)
+            b_vap = CLAUSIUS_B_VAP_K[self.solvent_type]
+            evap *= math.exp(b_vap * (1.0 / REF_TEMP_K - 1.0 / t_k))
+        if env is not None and self.solvent_type == "aqueous":
+            rh_factor = max(0.0, (1.0 - env.relative_humidity_pct / 100.0) / (1.0 - REF_HUMIDITY_PCT / 100.0))
+            evap *= rh_factor
+        return evap
+
+    def effective_etch_activity(self) -> float:
+        """Return effective etch activity with Arrhenius thermal scaling if enabled."""
+        if self.etch_activity <= 0.0:
+            return 0.0
+        if not self.auto_temp_scaling:
+            return float(self.etch_activity)
+        t_k = c_to_k(self.temperature_c)
+        return float(self.etch_activity) * math.exp(
+            ARRHENIUS_B_ETCH_K * (1.0 / REF_TEMP_K - 1.0 / t_k)
+        )
+
+    def effective_properties(self, env: EnvironmentProperties | None = None) -> FluidProperties:
+        """Return a FluidProperties copy with effective thermally/RH-scaled values applied."""
+        return replace(
+            self,
+            viscosity_mpa_s=self.effective_viscosity_mpa_s(),
+            evaporation_rate_um_s=self.effective_evaporation_rate_um_s(env),
+            etch_activity=self.effective_etch_activity(),
+            auto_temp_scaling=False,
         )
 
     def to_si(self) -> FluidPropertiesSI:
@@ -169,6 +422,10 @@ class FluidProperties:
             evaporation_rate_m_s=um_to_m(self.evaporation_rate_um_s),
             conductivity_s_m=float(self.conductivity_s_m),
             relative_permittivity=float(self.relative_permittivity),
+            temperature_k=c_to_k(self.temperature_c),
+            solvent_type=self.solvent_type,
+            auto_temp_scaling=bool(self.auto_temp_scaling),
+            etch_activity=float(self.etch_activity),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -177,6 +434,10 @@ class FluidProperties:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FluidProperties:
         defaults = cls()
+        raw_solvent = str(data.get("solvent_type", defaults.solvent_type)).strip().lower()
+        solvent: SolventType = "organic" if raw_solvent == "organic" else "aqueous"
+        if raw_solvent not in ("aqueous", "organic"):
+            raise ValueError(f"solvent_type must be 'aqueous' or 'organic', got {raw_solvent!r}")
         return cls(
             name=str(data.get("name", defaults.name)),
             density_kg_m3=float(data.get("density_kg_m3", defaults.density_kg_m3)),
@@ -191,11 +452,15 @@ class FluidProperties:
             relative_permittivity=float(
                 data.get("relative_permittivity", defaults.relative_permittivity)
             ),
+            temperature_c=float(data.get("temperature_c", defaults.temperature_c)),
+            solvent_type=solvent,
+            auto_temp_scaling=bool(data.get("auto_temp_scaling", defaults.auto_temp_scaling)),
+            etch_activity=float(data.get("etch_activity", defaults.etch_activity)),
         )
 
     @classmethod
     def diw(cls) -> FluidProperties:
-        """Deionized water preset at ~20 C."""
+        """Deionized water preset at ~23 C."""
         return cls(
             name="DIW",
             density_kg_m3=998.0,
@@ -204,6 +469,10 @@ class FluidProperties:
             evaporation_rate_um_s=0.3,
             conductivity_s_m=5.0e-12,
             relative_permittivity=80.0,
+            temperature_c=23.0,
+            solvent_type="aqueous",
+            auto_temp_scaling=True,
+            etch_activity=0.0,
         )
 
     @classmethod
@@ -217,6 +486,10 @@ class FluidProperties:
             evaporation_rate_um_s=3.0,
             conductivity_s_m=6.0e-6,
             relative_permittivity=18.0,
+            temperature_c=23.0,
+            solvent_type="organic",
+            auto_temp_scaling=True,
+            etch_activity=0.0,
         )
 
     @classmethod
@@ -230,6 +503,10 @@ class FluidProperties:
             evaporation_rate_um_s=0.3,
             conductivity_s_m=1.0e-2,
             relative_permittivity=80.0,
+            temperature_c=23.0,
+            solvent_type="aqueous",
+            auto_temp_scaling=True,
+            etch_activity=1.0,
         )
 
 
@@ -405,6 +682,15 @@ class MachineConfigSI:
     wafer: WaferGeometrySI
     nozzle_radius_m: float
     nozzle_z_height_m: float
+    transition_arm_speed_ratio: float = 0.8
+    arm_change_pause_s: float = 1.0
+    center_pause_s: float = 0.8
+
+    def impingement_radius_m(self, k_spread: float = 0.2) -> float:
+        """Return first-order impingement footprint r_imp = r_nozzle + k_spread * z_nozzle (m)."""
+        if k_spread < 0.0:
+            raise ValueError(f"k_spread must be >= 0, got {k_spread}")
+        return self.nozzle_radius_m + float(k_spread) * self.nozzle_z_height_m
 
 
 @dataclass(frozen=True)
@@ -417,6 +703,9 @@ class MachineConfig:
     arms: dict[int, DispenseArm] = field(default_factory=_default_arms)
     nozzle_radius_mm: float = 2.0
     nozzle_z_height_mm: float = 15.0
+    transition_arm_speed_ratio: float = 0.8
+    arm_change_pause_s: float = 1.0
+    center_pause_s: float = 0.8
 
     def __post_init__(self) -> None:
         if self.max_nozzle_speed_mms <= 0.0:
@@ -427,11 +716,25 @@ class MachineConfig:
             raise ValueError(f"nozzle_radius_mm must be > 0, got {self.nozzle_radius_mm}")
         if self.nozzle_z_height_mm < 0.0:
             raise ValueError(f"nozzle_z_height_mm must be >= 0, got {self.nozzle_z_height_mm}")
+        if self.transition_arm_speed_ratio <= 0.0:
+            raise ValueError(
+                f"transition_arm_speed_ratio must be > 0, got {self.transition_arm_speed_ratio}"
+            )
+        if self.arm_change_pause_s < 0.0:
+            raise ValueError(f"arm_change_pause_s must be >= 0, got {self.arm_change_pause_s}")
+        if self.center_pause_s < 0.0:
+            raise ValueError(f"center_pause_s must be >= 0, got {self.center_pause_s}")
         for arm_id, arm in self.arms.items():
             if arm.arm_id != arm_id:
                 raise ValueError(
                     f"Arm key {arm_id} does not match DispenseArm.arm_id {arm.arm_id}"
                 )
+
+    def impingement_radius_mm(self, k_spread: float = 0.2) -> float:
+        """Return first-order impingement footprint r_imp = r_nozzle + k_spread * z_nozzle (mm)."""
+        if k_spread < 0.0:
+            raise ValueError(f"k_spread must be >= 0, got {k_spread}")
+        return self.nozzle_radius_mm + float(k_spread) * self.nozzle_z_height_mm
 
     @classmethod
     def eos(cls) -> MachineConfig:
@@ -461,6 +764,9 @@ class MachineConfig:
             wafer=self.wafer.to_si(),
             nozzle_radius_m=mm_to_m(self.nozzle_radius_mm),
             nozzle_z_height_m=mm_to_m(self.nozzle_z_height_mm),
+            transition_arm_speed_ratio=float(self.transition_arm_speed_ratio),
+            arm_change_pause_s=float(self.arm_change_pause_s),
+            center_pause_s=float(self.center_pause_s),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -470,6 +776,9 @@ class MachineConfig:
             "wafer": asdict(self.wafer),
             "nozzle_radius_mm": self.nozzle_radius_mm,
             "nozzle_z_height_mm": self.nozzle_z_height_mm,
+            "transition_arm_speed_ratio": self.transition_arm_speed_ratio,
+            "arm_change_pause_s": self.arm_change_pause_s,
+            "center_pause_s": self.center_pause_s,
             "arms": {str(arm_id): arm.to_dict() for arm_id, arm in self.arms.items()},
         }
 
@@ -488,6 +797,9 @@ class MachineConfig:
             arms=arms,
             nozzle_radius_mm=float(data.get("nozzle_radius_mm", 2.0)),
             nozzle_z_height_mm=float(data.get("nozzle_z_height_mm", 15.0)),
+            transition_arm_speed_ratio=float(data.get("transition_arm_speed_ratio", 0.8)),
+            arm_change_pause_s=float(data.get("arm_change_pause_s", 1.0)),
+            center_pause_s=float(data.get("center_pause_s", 0.8)),
         )
 
 
@@ -615,3 +927,18 @@ class Recipe:
             spin_dir=data.get("spin_dir", "ccw"),
             processes=[Process.from_dict(p) for p in data.get("processes", [])],
         )
+
+
+def resolve_physics_context(
+    machine_config: MachineConfig,
+    wafer: WaferGeometry | None = None,
+    environment: EnvironmentProperties | None = None,
+) -> tuple[MachineConfig, EnvironmentProperties]:
+    """Return the effective (machine, environment) after applying optional Wafer/Environment overrides.
+
+    Single source of truth shared by run_simulation, the Liquid cache key, trajectory
+    computation, and replay so all paths agree on the defaulting rules.
+    """
+    eff_machine = replace(machine_config, wafer=wafer) if wafer is not None else machine_config
+    eff_env = environment if environment is not None else EnvironmentProperties.cleanroom_air()
+    return eff_machine, eff_env

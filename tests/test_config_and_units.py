@@ -63,7 +63,9 @@ class TestUnitConversions:
 class TestSimConfigAndRegistry:
     def test_single_source_of_truth_defaults(self) -> None:
         cfg = SimConfig()
-        cfg_field_names = {f.name for f in fields(SimConfig)}
+        # Explicit-override flags are intentionally not registry parameters.
+        override_flags = {"critical_dewetting_override", "edge_exclusion_override"}
+        cfg_field_names = {f.name for f in fields(SimConfig)} - override_flags
         assert cfg_field_names == set(PARAMETER_REGISTRY.keys())
 
         for name, meta in PARAMETER_REGISTRY.items():
@@ -82,7 +84,6 @@ class TestSimConfigAndRegistry:
         assert si.charging_spray_radius_m == pytest.approx(0.002)
         assert si.report_interval_m == pytest.approx(0.002)
         assert si.pre_gamma_base_per_m == pytest.approx(cfg.pre_gamma_base * 1000.0)
-        assert si.etching_base_spin_decay_per_s == pytest.approx(cfg.etching_base_spin_decay_per_s)
         assert si.charging_base_spin_decay_per_s == pytest.approx(cfg.charging_base_spin_decay_per_s)
         assert si.grid_resolution == cfg.grid_resolution
         assert si.cfl_max == pytest.approx(cfg.cfl_max)

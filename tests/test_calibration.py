@@ -79,7 +79,11 @@ def test_log_scale_detection_and_edge_exclusion_metrics() -> None:
     assert parsed_y.tolist() == [20.0, 40.0, 60.0]
 
 
-def _make_calibration_recipe(name: str = "cal_recipe", rpm: float = 400.0) -> Recipe:
+def _make_calibration_recipe(
+    name: str = "cal_recipe",
+    rpm: float = 400.0,
+    fluid: FluidProperties | None = None,
+) -> Recipe:
     return Recipe(
         name=name,
         spin_dir="ccw",
@@ -90,7 +94,7 @@ def _make_calibration_recipe(name: str = "cal_recipe", rpm: float = 400.0) -> Re
                 total_duration_s=1.0,
                 spin_params=SpinParams(mode="Simple", rpm=rpm),
                 steps=[Step(pos=-50.0, speed=40.0), Step(pos=15.0, speed=40.0)],
-                fluid=FluidProperties.diw(),
+                fluid=fluid if fluid is not None else FluidProperties.dhf(),
             )
         ],
     )
@@ -529,9 +533,9 @@ def test_default_tuning_parameters_identifiability() -> None:
 
 def test_multi_rpm_charging_global_scale_recovery_and_capacitance_fold() -> None:
     machine = MachineConfig.eos()
-    train_low = _make_calibration_recipe("chg_300", rpm=300.0)
-    train_high = _make_calibration_recipe("chg_1000", rpm=1000.0)
-    val_mid = _make_calibration_recipe("chg_650", rpm=650.0)
+    train_low = _make_calibration_recipe("chg_300", rpm=300.0, fluid=FluidProperties.diw())
+    train_high = _make_calibration_recipe("chg_1000", rpm=1000.0, fluid=FluidProperties.diw())
+    val_mid = _make_calibration_recipe("chg_650", rpm=650.0, fluid=FluidProperties.diw())
 
     true_cfg = SimConfig(
         grid_resolution=32,

@@ -1,0 +1,149 @@
+"""Behavior tests for the Physics Setup view-model (no Streamlit)."""
+
+from __future__ import annotations
+
+import pytest
+
+from eos_sim.core import FluidProperties, WaferGeometry
+from eos_sim.ui.physics_setup import derive_readouts
+
+
+class TestDeriveReadouts:
+    def test_wafer_readout_reports_kpfm_capacitance_and_positive_hcrit(self) -> None:
+        wafer = WaferGeometry(
+            name="w", contact_angle_deg=45.0, oxide_thickness_nm=1.0, oxide_rel_permittivity=3.9
+        )
+
+        out = derive_readouts("wafer", wafer)
+
+        # eps0 * 3.9 / 1 nm = 8.854187817e-12 * 3.9 / 1e-9 ≈ 0.034531 F/m^2
+        assert out["c_kpfm_f_m2"] == pytest.approx(0.034531, rel=1e-3)
+        assert out["h_crit_m"] > 0.0
+
+    def test_wafer_hcrit_grows_with_contact_angle(self) -> None:
+        hydrophilic = derive_readouts("wafer", WaferGeometry(name="a", contact_angle_deg=10.0))
+        hydrophobic = derive_readouts("wafer", WaferGeometry(name="b", contact_angle_deg=90.0))
+
+        assert hydrophobic["h_crit_m"] > hydrophilic["h_crit_m"]
+
+    def test_fluid_readout_at_reference_temperature_equals_base_values(self) -> None:
+        ipa = FluidProperties(
+            name="ipa", solvent_type="organic", temperature_c=23.0, viscosity_mpa_s=2.2,
+            evaporation_rate_um_s=3.0, etch_activity=0.0, auto_temp_scaling=True,
+        )
+
+        out = derive_readouts("fluid", ipa)
+
+        assert out["mu_mpa_s"] == pytest.approx(2.2)
+        assert out["e0_um_s"] == pytest.approx(3.0)
+        assert out["a_eff"] == 0.0
+
+    def test_fluid_readout_scales_with_temperature_only_when_auto_scaling_enabled(self) -> None:
+        hot = FluidProperties(name="h", temperature_c=60.0, viscosity_mpa_s=0.93,
+                              evaporation_rate_um_s=0.3, etch_activity=1.0, auto_temp_scaling=True)
+        fixed = FluidProperties(name="f", temperature_c=60.0, viscosity_mpa_s=0.93,
+                                evaporation_rate_um_s=0.3, etch_activity=1.0, auto_temp_scaling=False)
+
+        scaled = derive_readouts("fluid", hot)
+        unscaled = derive_readouts("fluid", fixed)
+
+        assert scaled["mu_mpa_s"] < 0.93
+        assert scaled["e0_um_s"] > 0.3
+        assert scaled["a_eff"] > 1.0
+        assert unscaled["mu_mpa_s"] == pytest.approx(0.93)
+        assert unscaled["e0_um_s"] == pytest.approx(0.3)
+        assert unscaled["a_eff"] == pytest.approx(1.0)
+
+    def test_tool_readout_reports_impingement_radius(self) -> None:
+        from eos_sim.core import MachineConfig
+
+        tool = MachineConfig(name="t", nozzle_radius_mm=2.0, nozzle_z_height_mm=15.0)
+
+        out = derive_readouts("tool", tool)
+
+        # r_imp = 2.0 + 0.2 * 15.0 = 5.0 mm
+        assert out["r_imp_mm"] == pytest.approx(5.0)
+
+    def test_environment_has_no_derived_readouts(self) -> None:
+        from eos_sim.core import EnvironmentProperties
+
+        assert derive_readouts("environment", EnvironmentProperties(name="e")) == {}
+
+
+class TestPresetActions:
+    def _lib(self, tmp_path):
+        from eos_sim.core import PresetLibrary
+
+        return PresetLibrary(tmp_path / "presets.json")
+
+    def test_new_preset_creates_uniquely_named_copy_of_base(self, tmp_path) -> None:
+        from eos_sim.ui.physics_setup import new_preset
+
+        lib = self._lib(tmp_path)
+        first = new_preset(lib, "fluid", base_name="IPA")
+        second = new_preset(lib, "fluid", base_name="IPA")
+
+        assert first.ok and second.ok
+        assert first.active_name != second.active_name
+        assert first.active_name in lib.list_preset_names("fluid")
+        assert lib.get_preset("fluid", first.active_name).viscosity_mpa_s == pytest.approx(2.2)
+
+    def test_save_preset_with_rename_persists_and_reports_collision_as_error(self, tmp_path) -> None:
+        from dataclasses import replace
+
+        from eos_sim.ui.physics_setup import save_preset
+
+        lib = self._lib(tmp_path)
+        ipa = lib.get_preset("fluid", "IPA")
+
+        ok = save_preset(lib, "fluid", replace(ipa, name="IPA Hot", temperature_c=40.0), previous_name="IPA")
+        assert ok.ok and ok.active_name == "IPA Hot"
+        assert "IPA" not in lib.list_preset_names("fluid")
+
+        clash = save_preset(lib, "fluid", replace(ipa, name="DIW"), previous_name="IPA Hot")
+        assert not clash.ok
+        assert "already exists" in clash.message
+        assert "IPA Hot" in lib.list_preset_names("fluid")
+
+    def test_delete_last_preset_returns_error_result_instead_of_raising(self, tmp_path) -> None:
+        from eos_sim.ui.physics_setup import delete_preset
+
+        lib = self._lib(tmp_path)
+        names = lib.list_preset_names("environment")
+        for name in names[:-1]:
+            assert delete_preset(lib, "environment", name).ok
+
+        result = delete_preset(lib, "environment", names[-1])
+
+        assert not result.ok
+        assert "at least one" in result.message
+        assert lib.list_preset_names("environment") == [names[-1]]
+        assert result.active_name == names[-1]
+
+    def test_delete_returns_neighbour_as_next_active_preset(self, tmp_path) -> None:
+        from eos_sim.ui.physics_setup import delete_preset
+
+        lib = self._lib(tmp_path)
+        names = lib.list_preset_names("wafer")
+
+        result = delete_preset(lib, "wafer", names[0])
+
+        assert result.ok
+        assert result.active_name == names[1]
+
+    def test_reset_requires_confirmation_and_only_touches_active_category(self, tmp_path) -> None:
+        from eos_sim.core import DEFAULT_FLUID_PRESETS, WaferGeometry
+        from eos_sim.ui.physics_setup import reset_category
+
+        lib = self._lib(tmp_path)
+        lib.upsert_preset("wafer", WaferGeometry(name="Custom Wafer"))
+        lib.delete_preset("fluid", "SC1")
+
+        refused = reset_category(lib, "fluid", confirmed=False)
+        assert not refused.ok
+        assert "SC1" not in lib.list_preset_names("fluid")
+
+        done = reset_category(lib, "fluid", confirmed=True)
+        assert done.ok
+        assert lib.list_preset_names("fluid") == list(DEFAULT_FLUID_PRESETS.keys())
+        assert "Custom Wafer" in lib.list_preset_names("wafer")

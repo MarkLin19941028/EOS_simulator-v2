@@ -22,10 +22,12 @@ SpinDirection = Literal["ccw", "cw"]
 
 _MM_PER_M = 1_000.0
 _UM_PER_M = 1_000_000.0
+_NM_PER_M = 1_000_000_000.0
 _ML_PER_M3 = 1_000_000.0
 _SEC_PER_MIN = 60.0
 _MPA_PER_PA = 1_000.0
 _MN_PER_N = 1_000.0
+_KELVIN_OFFSET = 273.15
 
 
 def mm_to_m(value_mm: float) -> float:
@@ -123,3 +125,33 @@ def m3_to_ml(volume_m3: float) -> float:
 def ml_to_m3(volume_ml: float) -> float:
     """Convert volume from milliliters to cubic meters."""
     return float(volume_ml) / _ML_PER_M3
+
+
+def nm_to_m(value_nm: float) -> float:
+    """Convert nanometers to meters."""
+    return float(value_nm) / _NM_PER_M
+
+
+def m_to_nm(value_m: float) -> float:
+    """Convert meters to nanometers."""
+    return float(value_m) * _NM_PER_M
+
+
+def deg_to_rad(angle_deg: float) -> float:
+    """Convert degrees to radians."""
+    return math.radians(float(angle_deg))
+
+
+def rad_to_deg(angle_rad: float) -> float:
+    """Convert radians to degrees."""
+    return math.degrees(float(angle_rad))
+
+
+def c_to_k(temp_c: float) -> float:
+    """Convert Celsius temperature to Kelvin."""
+    return float(temp_c) + _KELVIN_OFFSET
+
+
+def k_to_c(temp_k: float) -> float:
+    """Convert Kelvin temperature to Celsius."""
+    return float(temp_k) - _KELVIN_OFFSET

@@ -1,0 +1,389 @@
+"""Tests for 4-domain physical models, thermal scaling, factory presets, and ghost-param cleanup."""
+
+from __future__ import annotations
+
+from dataclasses import fields
+import math
+from types import MappingProxyType
+import pytest
+
+from eos_sim.core.config import PARAMETER_REGISTRY, SimConfig, SimConfigSI
+from eos_sim.core.models import (
+    ANDRADE_B_MU_K,
+    ARRHENIUS_B_ETCH_K,
+    CLAUSIUS_B_VAP_K,
+    EPSILON_0,
+    EnvironmentProperties,
+    EnvironmentPropertiesSI,
+    FluidProperties,
+    FluidPropertiesSI,
+    MachineConfig,
+    MachineConfigSI,
+    WaferGeometry,
+    WaferGeometrySI,
+    WaferProperties,
+    WaferPropertiesSI,
+)
+from eos_sim.core.presets import (
+    DEFAULT_ENVIRONMENT_PRESETS,
+    DEFAULT_FLUID_PRESETS,
+    DEFAULT_TOOL_PRESETS,
+    DEFAULT_WAFER_PRESETS,
+)
+from eos_sim.core.recipe_io import _LEGACY_CONFIG_KEY_MAP, parse_legacy_recipe_text
+from eos_sim.core.units import (
+    c_to_k,
+    deg_to_rad,
+    k_to_c,
+    m_to_nm,
+    nm_to_m,
+    rad_to_deg,
+)
+
+
+class TestExtendedUnitConversions:
+    def test_nm_deg_and_kelvin_conversions(self) -> None:
+        assert nm_to_m(100.0) == pytest.approx(1e-7)
+        assert m_to_nm(1e-7) == pytest.approx(100.0)
+        assert deg_to_rad(180.0) == pytest.approx(math.pi)
+        assert rad_to_deg(math.pi) == pytest.approx(180.0)
+        assert c_to_k(23.0) == pytest.approx(296.15)
+        assert k_to_c(296.15) == pytest.approx(23.0)
+
+
+class TestWaferProperties:
+    def test_aliases_and_defaults_and_to_si(self) -> None:
+        assert WaferProperties is WaferGeometry
+        assert WaferPropertiesSI is WaferGeometrySI
+
+        wafer = WaferGeometry()
+        assert wafer.edge_exclusion_mm == pytest.approx(3.0)
+        assert wafer.contact_angle_deg == pytest.approx(25.0)
+        assert wafer.oxide_thickness_nm == pytest.approx(100.0)
+        assert wafer.oxide_rel_permittivity == pytest.approx(3.9)
+        assert wafer.surface_charge_polarity == pytest.approx(-1.0)
+        assert wafer.valid_radius_mm() == pytest.approx(147.0)
+        assert wafer.valid_radius_m() == pytest.approx(0.147)
+
+        expected_ckpfm = EPSILON_0 * 3.9 / 100.0e-9
+        assert wafer.kpfm_capacitance_f_m2 == pytest.approx(expected_ckpfm)
+
+        si = wafer.to_si()
+        assert isinstance(si, WaferGeometrySI)
+        assert si.edge_exclusion_m == pytest.approx(0.003)
+        assert si.contact_angle_rad == pytest.approx(math.radians(25.0))
+        assert si.oxide_thickness_m == pytest.approx(100.0e-9)
+        assert si.oxide_rel_permittivity == pytest.approx(3.9)
+        assert si.surface_charge_polarity == pytest.approx(-1.0)
+        assert si.kpfm_capacitance_f_m2 == pytest.approx(expected_ckpfm)
+
+    def test_serialization_and_legacy_partial_dict(self) -> None:
+        custom = WaferGeometry(
+            name="SiN (100nm, 45°)",
+            diameter_mm=300.0,
+            edge_exclusion_mm=5.0,
+            contact_angle_deg=45.0,
+            oxide_thickness_nm=100.0,
+            oxide_rel_permittivity=7.5,
+            surface_charge_polarity=0.6,
+        )
+        restored = WaferGeometry.from_dict(custom.to_dict())
+        assert restored == custom
+        assert hash(restored.cache_key()) is not None
+
+        legacy = WaferGeometry.from_dict({"diameter_mm": 200.0})
+        assert legacy.diameter_mm == pytest.approx(200.0)
+        assert legacy.edge_exclusion_mm == pytest.approx(3.0)
+        assert legacy.contact_angle_deg == pytest.approx(25.0)
+
+    def test_validation_rejects_invalid_wafer_fields(self) -> None:
+        with pytest.raises(ValueError, match="edge_exclusion_mm"):
+            WaferGeometry(edge_exclusion_mm=-1.0)
+        with pytest.raises(ValueError, match="edge_exclusion_mm"):
+            WaferGeometry(diameter_mm=300.0, edge_exclusion_mm=150.0)
+        with pytest.raises(ValueError, match="contact_angle_deg"):
+            WaferGeometry(contact_angle_deg=-0.1)
+        with pytest.raises(ValueError, match="contact_angle_deg"):
+            WaferGeometry(contact_angle_deg=180.1)
+        with pytest.raises(ValueError, match="oxide_thickness_nm"):
+            WaferGeometry(oxide_thickness_nm=0.0)
+        with pytest.raises(ValueError, match="oxide_rel_permittivity"):
+            WaferGeometry(oxide_rel_permittivity=0.9)
+
+
+class TestEnvironmentProperties:
+    def test_defaults_roundtrip_and_to_si(self) -> None:
+        env = EnvironmentProperties()
+        assert env.name == "Cleanroom Air"
+        assert env.ambient_temp_c == pytest.approx(23.0)
+        assert env.relative_humidity_pct == pytest.approx(45.0)
+        assert env.exhaust_airflow_m_s == pytest.approx(0.5)
+
+        restored = EnvironmentProperties.from_dict(env.to_dict())
+        assert restored == env
+        assert hash(restored.cache_key()) is not None
+
+        si = env.to_si()
+        assert isinstance(si, EnvironmentPropertiesSI)
+        assert si.ambient_temp_k == pytest.approx(296.15)
+        assert si.relative_humidity_frac == pytest.approx(0.45)
+        assert si.exhaust_airflow_m_s == pytest.approx(0.5)
+
+    def test_validation_rejects_invalid_environment(self) -> None:
+        with pytest.raises(ValueError, match="ambient_temp_c"):
+            EnvironmentProperties(ambient_temp_c=-273.15)
+        with pytest.raises(ValueError, match="relative_humidity_pct"):
+            EnvironmentProperties(relative_humidity_pct=-1.0)
+        with pytest.raises(ValueError, match="relative_humidity_pct"):
+            EnvironmentProperties(relative_humidity_pct=101.0)
+        with pytest.raises(ValueError, match="exhaust_airflow_m_s"):
+            EnvironmentProperties(exhaust_airflow_m_s=-0.1)
+
+
+class TestFluidExpansionAndThermalScaling:
+    def test_new_fields_roundtrip_to_si_and_cache_key(self) -> None:
+        fluid = FluidProperties(
+            name="SC1",
+            temperature_c=60.0,
+            solvent_type="aqueous",
+            auto_temp_scaling=True,
+            etch_activity=0.4,
+        )
+        restored = FluidProperties.from_dict(fluid.to_dict())
+        assert restored == fluid
+
+        si = fluid.to_si()
+        assert isinstance(si, FluidPropertiesSI)
+        assert si.temperature_k == pytest.approx(333.15)
+        assert si.solvent_type == "aqueous"
+        assert si.auto_temp_scaling is True
+        assert si.etch_activity == pytest.approx(0.4)
+
+        other = FluidProperties(
+            name="SC1",
+            temperature_c=23.0,
+            solvent_type="aqueous",
+            auto_temp_scaling=True,
+            etch_activity=0.4,
+        )
+        assert fluid.cache_key() != other.cache_key()
+
+    def test_validation_rejects_invalid_fluid_fields(self) -> None:
+        with pytest.raises(ValueError, match="temperature_c"):
+            FluidProperties(temperature_c=-300.0)
+        with pytest.raises(ValueError, match="solvent_type"):
+            FluidProperties(solvent_type="supercritical")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="etch_activity"):
+            FluidProperties(etch_activity=-0.01)
+
+    @pytest.mark.parametrize("solvent_type", ["aqueous", "organic"])
+    def test_thermal_scaling_60c_vs_23c(self, solvent_type: str) -> None:
+        f_23 = FluidProperties(
+            name="TestFluid",
+            temperature_c=23.0,
+            solvent_type=solvent_type,  # type: ignore[arg-type]
+            auto_temp_scaling=True,
+            viscosity_mpa_s=1.0,
+            evaporation_rate_um_s=0.3,
+            etch_activity=0.5,
+        )
+        f_60 = FluidProperties(
+            name="TestFluid",
+            temperature_c=60.0,
+            solvent_type=solvent_type,  # type: ignore[arg-type]
+            auto_temp_scaling=True,
+            viscosity_mpa_s=1.0,
+            evaporation_rate_um_s=0.3,
+            etch_activity=0.5,
+        )
+
+        # Reference 23C equals base values
+        assert f_23.effective_viscosity_mpa_s() == pytest.approx(1.0)
+        assert f_23.effective_evaporation_rate_um_s() == pytest.approx(0.3)
+        assert f_23.effective_etch_activity() == pytest.approx(0.5)
+
+        t_ref = 296.15
+        t_hot = 60.0 + 273.15
+        expected_mu = 1.0 * math.exp(ANDRADE_B_MU_K[solvent_type] * (1.0 / t_hot - 1.0 / t_ref))
+        expected_evap = 0.3 * math.exp(
+            CLAUSIUS_B_VAP_K[solvent_type] * (1.0 / t_ref - 1.0 / t_hot)
+        )
+        expected_etch = 0.5 * math.exp(ARRHENIUS_B_ETCH_K * (1.0 / t_ref - 1.0 / t_hot))
+
+        assert f_60.effective_viscosity_mpa_s() < f_23.effective_viscosity_mpa_s()
+        assert f_60.effective_viscosity_mpa_s() == pytest.approx(expected_mu)
+
+        assert f_60.effective_evaporation_rate_um_s() > f_23.effective_evaporation_rate_um_s()
+        assert f_60.effective_evaporation_rate_um_s() == pytest.approx(expected_evap)
+
+        assert f_60.effective_etch_activity() > f_23.effective_etch_activity()
+        assert f_60.effective_etch_activity() == pytest.approx(expected_etch)
+
+    def test_zero_etch_activity_and_auto_temp_scaling_off(self) -> None:
+        rinse_hot = FluidProperties(
+            name="HotDIW", temperature_c=60.0, etch_activity=0.0, auto_temp_scaling=True
+        )
+        assert rinse_hot.effective_etch_activity() == pytest.approx(0.0)
+
+        manual_hot = FluidProperties(
+            name="ManualHot",
+            temperature_c=60.0,
+            viscosity_mpa_s=2.0,
+            evaporation_rate_um_s=1.2,
+            etch_activity=0.8,
+            auto_temp_scaling=False,
+        )
+        eff = manual_hot.effective_properties(EnvironmentProperties.cleanroom_air())
+        assert eff.viscosity_mpa_s == pytest.approx(2.0)
+        assert eff.evaporation_rate_um_s == pytest.approx(1.2)
+        assert eff.etch_activity == pytest.approx(0.8)
+
+    def test_humidity_modulation_aqueous_vs_organic(self) -> None:
+        dry_n2 = EnvironmentProperties.dry_n2_purge()
+        wet_air = EnvironmentProperties.high_humidity_rinse()
+
+        diw = DEFAULT_FLUID_PRESETS["DIW"]
+        ipa = DEFAULT_FLUID_PRESETS["IPA"]
+
+        assert diw.effective_evaporation_rate_um_s(dry_n2) > diw.effective_evaporation_rate_um_s(
+            wet_air
+        )
+        assert ipa.effective_evaporation_rate_um_s(dry_n2) == pytest.approx(
+            ipa.effective_evaporation_rate_um_s(wet_air)
+        )
+
+
+class TestToolConsolidation:
+    def test_migrated_timing_fields_and_impingement_radius(self) -> None:
+        eos = MachineConfig.eos()
+        assert eos.name == "EOS"
+        assert eos.transition_arm_speed_ratio == pytest.approx(0.8)
+        assert eos.arm_change_pause_s == pytest.approx(1.0)
+        assert eos.center_pause_s == pytest.approx(0.8)
+        assert eos.impingement_radius_mm(k_spread=0.2) == pytest.approx(2.0 + 0.2 * 15.0)
+
+        custom = MachineConfig(
+            name="Custom",
+            transition_arm_speed_ratio=0.75,
+            arm_change_pause_s=1.5,
+            center_pause_s=0.4,
+            nozzle_radius_mm=3.0,
+            nozzle_z_height_mm=10.0,
+        )
+        restored = MachineConfig.from_dict(custom.to_dict())
+        assert restored.transition_arm_speed_ratio == pytest.approx(0.75)
+        assert restored.arm_change_pause_s == pytest.approx(1.5)
+        assert restored.center_pause_s == pytest.approx(0.4)
+
+        si = custom.to_si()
+        assert isinstance(si, MachineConfigSI)
+        assert si.transition_arm_speed_ratio == pytest.approx(0.75)
+        assert si.arm_change_pause_s == pytest.approx(1.5)
+        assert si.center_pause_s == pytest.approx(0.4)
+        assert si.impingement_radius_m(k_spread=0.2) == pytest.approx(0.005)
+
+    def test_tool_validation(self) -> None:
+        with pytest.raises(ValueError, match="transition_arm_speed_ratio"):
+            MachineConfig(transition_arm_speed_ratio=0.0)
+        with pytest.raises(ValueError, match="arm_change_pause_s"):
+            MachineConfig(arm_change_pause_s=-0.1)
+        with pytest.raises(ValueError, match="center_pause_s"):
+            MachineConfig(center_pause_s=-0.1)
+        with pytest.raises(ValueError, match="k_spread"):
+            MachineConfig.eos().impingement_radius_mm(k_spread=-0.1)
+
+
+class TestFactoryPresetCatalogs:
+    def test_catalog_counts_immutability_and_roundtrips(self) -> None:
+        assert len(DEFAULT_WAFER_PRESETS) == 4
+        assert len(DEFAULT_FLUID_PRESETS) == 6
+        assert len(DEFAULT_TOOL_PRESETS) == 2
+        assert len(DEFAULT_ENVIRONMENT_PRESETS) == 3
+
+        assert set(DEFAULT_FLUID_PRESETS.keys()) == {
+            "DIW",
+            "DI-NH3",
+            "IPA",
+            "DHF (1:500)",
+            "SC1",
+            "SC2",
+        }
+        assert set(DEFAULT_TOOL_PRESETS.keys()) == {"EOS", "DNS"}
+        assert set(DEFAULT_ENVIRONMENT_PRESETS.keys()) == {
+            "Cleanroom Air",
+            "Dry N2 Purge",
+            "High Humidity Rinse",
+        }
+
+        for catalog in (
+            DEFAULT_WAFER_PRESETS,
+            DEFAULT_FLUID_PRESETS,
+            DEFAULT_TOOL_PRESETS,
+            DEFAULT_ENVIRONMENT_PRESETS,
+        ):
+            assert isinstance(catalog, MappingProxyType)
+            with pytest.raises(TypeError):
+                catalog["__mutate__"] = None  # type: ignore[index]
+
+        for wafer in DEFAULT_WAFER_PRESETS.values():
+            assert WaferGeometry.from_dict(wafer.to_dict()) == wafer
+            wafer.to_si()
+        for fluid in DEFAULT_FLUID_PRESETS.values():
+            assert FluidProperties.from_dict(fluid.to_dict()) == fluid
+            fluid.to_si()
+        for tool in DEFAULT_TOOL_PRESETS.values():
+            restored_tool = MachineConfig.from_dict(tool.to_dict())
+            assert restored_tool.name == tool.name
+            assert restored_tool.max_nozzle_speed_mms == pytest.approx(tool.max_nozzle_speed_mms)
+            tool.to_si()
+        for env in DEFAULT_ENVIRONMENT_PRESETS.values():
+            assert EnvironmentProperties.from_dict(env.to_dict()) == env
+            env.to_si()
+
+
+class TestDeadParameterCleanup:
+    GHOST_PARAMS = (
+        "etching_base_spin_decay_per_s",
+        "etching_geo_smoothing",
+        "etching_saturation_threshold",
+    )
+
+    def test_ghost_params_removed_from_config_and_registry(self) -> None:
+        cfg_fields = {f.name for f in fields(SimConfig)}
+        si_fields = {f.name for f in fields(SimConfigSI)}
+        for ghost in self.GHOST_PARAMS:
+            assert ghost not in PARAMETER_REGISTRY
+            assert ghost not in cfg_fields
+            assert ghost not in si_fields
+
+        assert "ETCHING_BASE_SPIN_DECAY" not in _LEGACY_CONFIG_KEY_MAP
+        assert "ETCHING_GEO_SMOOTHING" not in _LEGACY_CONFIG_KEY_MAP
+        assert "ETCHING_SATURATION_THRESHOLD" not in _LEGACY_CONFIG_KEY_MAP
+
+    def test_legacy_dicts_with_ghost_params_still_load_cleanly(self) -> None:
+        legacy_dict = {
+            "grid_resolution": 160,
+            "etching_base_spin_decay_per_s": 2.5,
+            "etching_geo_smoothing": 0.25,
+            "etching_saturation_threshold": 1.5,
+        }
+        cfg = SimConfig.from_dict(legacy_dict)
+        assert cfg.grid_resolution == 160
+
+        legacy_txt = "\n".join(
+            [
+                "[PHYSICS_SYSTEM]",
+                "ETCHING_BASE_SPIN_DECAY = 2.5",
+                "ETCHING_GEO_SMOOTHING = 0.2",
+                "ETCHING_SATURATION_THRESHOLD = 1.0",
+                "[PROCESS_1]",
+                "dispense_arm = Arm 1",
+                "flow_rate = 1000",
+                "total_duration = 5",
+                "steps = 1",
+                "step_1_pos = 0",
+                "step_1_speed = 0",
+            ]
+        )
+        bundle = parse_legacy_recipe_text(legacy_txt, format_hint="txt", name="legacy_ghost")
+        assert bundle.recipe.processes[0].total_duration_s == pytest.approx(5.0)

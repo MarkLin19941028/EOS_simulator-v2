@@ -225,18 +225,6 @@ PARAMETER_REGISTRY: dict[str, ParameterMeta] = {
         log_scale=True,
         description="Characteristic film thickness for diffusion-limited reaction saturation.",
     ),
-    "etching_base_spin_decay_per_s": ParameterMeta(
-        name="etching_base_spin_decay_per_s",
-        label="Base Spin Decay (1/s)",
-        category="Etching Amount",
-        default=2.0,
-        param_type="float",
-        unit="1/s",
-        bounds=(1e-3, 10.0),
-        is_tunable=True,
-        log_scale=True,
-        description="Characteristic spin-off decay rate used in etching freshness coupling.",
-    ),
     "etching_impingement_bonus": ParameterMeta(
         name="etching_impingement_bonus",
         label="Impingement Bonus",
@@ -247,28 +235,6 @@ PARAMETER_REGISTRY: dict[str, ParameterMeta] = {
         bounds=(1.0, 50.0),
         is_tunable=True,
         description="Mass-transfer enhancement multiplier in the direct nozzle impingement zone.",
-    ),
-    "etching_geo_smoothing": ParameterMeta(
-        name="etching_geo_smoothing",
-        label="Geo Smoothing",
-        category="Etching Amount",
-        default=0.1,
-        param_type="float",
-        unit="-",
-        bounds=(0.0, 150.0),
-        is_tunable=True,
-        description="Geometric smoothing coefficient near the wafer center.",
-    ),
-    "etching_saturation_threshold": ParameterMeta(
-        name="etching_saturation_threshold",
-        label="Sat. Threshold",
-        category="Etching Amount",
-        default=0.0,
-        param_type="float",
-        unit="-",
-        bounds=(0.0, 10.0),
-        is_tunable=True,
-        description="Optional tanh saturation threshold for cumulative etch depth (0 disables).",
     ),
     "etching_shear_coeff": ParameterMeta(
         name="etching_shear_coeff",
@@ -501,10 +467,7 @@ class SimConfigSI:
     etching_global_scale: float
     etching_tau_s: float
     etching_saturation_thickness_m: float
-    etching_base_spin_decay_per_s: float
     etching_impingement_bonus: float
-    etching_geo_smoothing: float
-    etching_saturation_threshold: float
     etching_shear_coeff: float
 
     pre_alpha: float
@@ -525,6 +488,11 @@ class SimConfigSI:
     charging_spray_radius_m: float
     charging_base_spin_decay_per_s: float
     kpfm_capacitance: float
+
+    # True => the config value always wins over the Wafer-derived baseline,
+    # even when it equals the registry default.
+    critical_dewetting_override: bool = False
+    edge_exclusion_override: bool = False
 
 
 @dataclass
@@ -566,17 +534,8 @@ class SimConfig:
     etching_saturation_thickness_um: float = field(
         default_factory=lambda: float(_default("etching_saturation_thickness_um"))
     )
-    etching_base_spin_decay_per_s: float = field(
-        default_factory=lambda: float(_default("etching_base_spin_decay_per_s"))
-    )
     etching_impingement_bonus: float = field(
         default_factory=lambda: float(_default("etching_impingement_bonus"))
-    )
-    etching_geo_smoothing: float = field(
-        default_factory=lambda: float(_default("etching_geo_smoothing"))
-    )
-    etching_saturation_threshold: float = field(
-        default_factory=lambda: float(_default("etching_saturation_threshold"))
     )
     etching_shear_coeff: float = field(
         default_factory=lambda: float(_default("etching_shear_coeff"))
@@ -614,6 +573,11 @@ class SimConfig:
         default_factory=lambda: float(_default("charging_base_spin_decay_per_s"))
     )
     kpfm_capacitance: float = field(default_factory=lambda: float(_default("kpfm_capacitance")))
+
+    # Explicit-override flags (not registry parameters). When False, a value equal to the
+    # registry default is treated as "auto" and the Wafer-derived baseline is used instead.
+    critical_dewetting_override: bool = False
+    edge_exclusion_override: bool = False
 
     def __post_init__(self) -> None:
         if self.grid_resolution <= 0:
@@ -677,10 +641,7 @@ class SimConfig:
             etching_global_scale=float(self.etching_global_scale),
             etching_tau_s=float(self.etching_tau_s),
             etching_saturation_thickness_m=um_to_m(self.etching_saturation_thickness_um),
-            etching_base_spin_decay_per_s=float(self.etching_base_spin_decay_per_s),
             etching_impingement_bonus=float(self.etching_impingement_bonus),
-            etching_geo_smoothing=float(self.etching_geo_smoothing),
-            etching_saturation_threshold=float(self.etching_saturation_threshold),
             etching_shear_coeff=float(self.etching_shear_coeff),
             pre_alpha=float(self.pre_alpha),
             pre_beta=float(self.pre_beta),
@@ -699,6 +660,8 @@ class SimConfig:
             charging_spray_radius_m=mm_to_m(self.charging_spray_radius_mm),
             charging_base_spin_decay_per_s=float(self.charging_base_spin_decay_per_s),
             kpfm_capacitance=float(self.kpfm_capacitance),
+            critical_dewetting_override=bool(self.critical_dewetting_override),
+            edge_exclusion_override=bool(self.edge_exclusion_override),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -715,4 +678,7 @@ class SimConfig:
                 continue
             meta = PARAMETER_REGISTRY[key]
             kwargs[key] = int(value) if meta.param_type == "int" else float(value)
+        for flag in ("critical_dewetting_override", "edge_exclusion_override"):
+            if flag in data:
+                kwargs[flag] = bool(data[flag])
         return cls(**kwargs)

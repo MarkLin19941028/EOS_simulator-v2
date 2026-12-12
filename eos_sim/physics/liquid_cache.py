@@ -23,9 +23,22 @@ from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfig
 from eos_sim.core.kinematics import ArmState, KinematicsState, build_kinematics_timeline
-from eos_sim.core.models import FluidProperties, MachineConfig, Recipe
+from eos_sim.core.models import (
+    EnvironmentProperties,
+    FluidProperties,
+    MachineConfig,
+    Recipe,
+    WaferGeometry,
+    resolve_physics_context,
+)
 from eos_sim.core.units import m3_to_ml, m_to_mm, m_to_um, um_to_m
-from eos_sim.physics.film_solver import ContinuumFilmSolver, FilmSolverState
+from eos_sim.physics.film_solver import (
+    ContinuumFilmSolver,
+    FilmSolverState,
+    resolve_critical_dewetting_thickness_m,
+    resolve_edge_exclusion_mm,
+    resolve_nozzle_footprint_m,
+)
 from eos_sim.physics.radial import (
     RadialProfile,
     WaferGrid,
@@ -71,6 +84,8 @@ _LIQUID_CONFIG_FIELDS: tuple[str, ...] = (
     "etching_tau_s",
 )
 LIQUID_CONFIG_FIELDS: frozenset[str] = frozenset(_LIQUID_CONFIG_FIELDS)
+# Non-registry explicit-override flags that also change Liquid results.
+_LIQUID_OVERRIDE_FLAGS: tuple[str, ...] = ("critical_dewetting_override", "edge_exclusion_override")
 
 
 def compute_liquid_cache_key(
@@ -82,12 +97,18 @@ def compute_liquid_cache_key(
     initial_film_thickness_um: float = 0.0,
     initial_freshness: float = 0.0,
     dt_macro_s: float | None = None,
+    wafer: WaferGeometry | None = None,
+    environment: EnvironmentProperties | None = None,
 ) -> str:
     """Compute a deterministic hash key covering only Liquid/Kinematics inputs."""
+    eff_machine, eff_env = resolve_physics_context(machine_config, wafer, environment)
     cfg_subset = {name: getattr(sim_config, name) for name in _LIQUID_CONFIG_FIELDS}
+    cfg_subset.update({name: bool(getattr(sim_config, name)) for name in _LIQUID_OVERRIDE_FLAGS})
     payload = {
         "recipe": recipe.to_dict(),
-        "machine": machine_config.to_dict(),
+        "machine": eff_machine.to_dict(),
+        "wafer": eff_machine.wafer.to_dict(),
+        "environment": eff_env.to_dict(),
         "cfg_liquid": cfg_subset,
         "grid_resolution": int(grid_resolution),
         "initial_film_thickness_um": float(initial_film_thickness_um),
@@ -151,6 +172,9 @@ class LiquidTrajectory:
     mass_balance: MassBalanceSummary
     initial_film_thickness_um: float = 0.0
     compute_ms: float = 0.0
+    wafer: WaferGeometry = field(default_factory=WaferGeometry)
+    environment: EnvironmentProperties = field(default_factory=EnvironmentProperties.cleanroom_air)
+    machine_config: MachineConfig = field(default_factory=MachineConfig.eos)
 
     def open_fields_readonly(self) -> np.memmap[Any, Any] | None:
         """Open the cached (n_steps, 5, gn, gn) float32 memmap in read-only mode."""
@@ -264,6 +288,8 @@ def _compute_trajectory_process_worker(
     progress_file_path: Path | None,
     dt_macro_s: float | None = None,
     record_keyframes: bool = True,
+    wafer: WaferGeometry | None = None,
+    environment: EnvironmentProperties | None = None,
 ) -> LiquidTrajectory | None:
     """ProcessPool worker executing ContinuumFilmSolver without Numba thread contention."""
     cancel_ev = _FileCancelEvent(cancel_flag_path) if cancel_flag_path is not None else None
@@ -287,6 +313,8 @@ def _compute_trajectory_process_worker(
         initial_freshness=initial_freshness,
         dt_macro_s=dt_macro_s,
         record_keyframes=record_keyframes,
+        wafer=wafer,
+        environment=environment,
         cancel_event=cancel_ev,
         on_progress=_on_prog if progress_file_path is not None else None,
     )
@@ -375,6 +403,8 @@ class LiquidTrajectoryCache:
         initial_freshness: float = 0.0,
         dt_macro_s: float | None = None,
         record_keyframes: bool = True,
+        wafer: WaferGeometry | None = None,
+        environment: EnvironmentProperties | None = None,
         force: bool = False,
         cancel_event: threading.Event | None = None,
         on_progress: Callable[[float], None] | None = None,
@@ -388,6 +418,8 @@ class LiquidTrajectoryCache:
             initial_film_thickness_um=initial_film_thickness_um,
             initial_freshness=initial_freshness,
             dt_macro_s=dt_macro_s,
+            wafer=wafer,
+            environment=environment,
         )
 
         wait_flight: _InFlightBuild | None = None
@@ -441,6 +473,8 @@ class LiquidTrajectoryCache:
                     progress_path if on_progress is not None else None,
                     dt_macro_s,
                     record_keyframes,
+                    wafer,
+                    environment,
                 )
                 last_p = -1.0
                 while not fut.done():
@@ -480,6 +514,8 @@ class LiquidTrajectoryCache:
                     initial_freshness=initial_freshness,
                     dt_macro_s=dt_macro_s,
                     record_keyframes=record_keyframes,
+                    wafer=wafer,
+                    environment=environment,
                     cancel_event=cancel_event,
                     on_progress=on_progress,
                 )
@@ -533,6 +569,8 @@ def _compute_and_store_trajectory(
     initial_freshness: float,
     dt_macro_s: float | None = None,
     record_keyframes: bool = True,
+    wafer: WaferGeometry | None = None,
+    environment: EnvironmentProperties | None = None,
     cancel_event: Any | None,
     on_progress: Callable[[float], None] | None,
 ) -> LiquidTrajectory | None:
@@ -540,8 +578,12 @@ def _compute_and_store_trajectory(
 
     t_start = time.perf_counter()
     gn = max(24, int(grid_resolution))
+    eff_machine, eff_env = resolve_physics_context(machine_config, wafer, environment)
     cfg_si = sim_config.to_si()
-    machine_si = machine_config.to_si()
+    machine_si = eff_machine.to_si()
+    wafer_si = machine_si.wafer
+    sigma_m = resolve_nozzle_footprint_m(cfg_si.nozzle_impact_radius_m, machine_si)
+    env_si = eff_env.to_si()
     macro_dt = (
         float(dt_macro_s)
         if dt_macro_s is not None
@@ -550,13 +592,16 @@ def _compute_and_store_trajectory(
     if not math.isfinite(macro_dt) or macro_dt <= 0.0:
         raise ValueError(f"dt_macro_s must be finite and > 0, got {macro_dt}")
 
-    grid = build_wafer_grid(resolution=gn, wafer_radius_m=machine_si.wafer.radius_m)
-    timeline = build_kinematics_timeline(recipe, machine_config, sim_config)
+    grid = build_wafer_grid(resolution=gn, wafer_radius_m=wafer_si.radius_m)
+    timeline = build_kinematics_timeline(recipe, eff_machine, sim_config)
     solver = ContinuumFilmSolver(
         grid=grid,
         sim_config_si=cfg_si,
         initial_thickness_m=um_to_m(initial_film_thickness_um),
         initial_freshness=initial_freshness,
+        wafer_si=wafer_si,
+        environment_si=env_si,
+        machine_si=machine_si,
     )
     fluid_cache = FluidSICache()
 
@@ -653,7 +698,7 @@ def _compute_and_store_trajectory(
                     fluid_cache,
                     t_cursor,
                     step_dt,
-                    sigma_m=cfg_si.nozzle_impact_radius_m,
+                    sigma_m=sigma_m,
                     max_dt_s=_KINEMATIC_SUBSTEP_MAX_DT_S,
                     max_dtheta_rad=_KINEMATIC_SUBSTEP_MAX_DTHETA_RAD,
                     max_substeps=_MAX_KINEMATIC_SUBSTEPS,
@@ -711,23 +756,24 @@ def _compute_and_store_trajectory(
     final_h_um = final_state.h_m * m_to_um(1.0)
     final_vel_mag = np.hypot(final_state.ux_m_s, final_state.uy_m_s)
 
+    eff_edge_exclusion_mm = resolve_edge_exclusion_mm(cfg_si, wafer_si)
     radial_h = compute_radial_profile(
         final_h_um,
         grid,
         interval_mm=sim_config.report_interval_mm,
-        edge_exclusion_mm=sim_config.edge_exclusion_mm,
+        edge_exclusion_mm=eff_edge_exclusion_mm,
     )
     radial_tau = compute_radial_profile(
         final_state.tau_w_pa,
         grid,
         interval_mm=sim_config.report_interval_mm,
-        edge_exclusion_mm=sim_config.edge_exclusion_mm,
+        edge_exclusion_mm=eff_edge_exclusion_mm,
     )
     radial_c = compute_radial_profile(
         final_state.c,
         grid,
         interval_mm=sim_config.report_interval_mm,
-        edge_exclusion_mm=sim_config.edge_exclusion_mm,
+        edge_exclusion_mm=eff_edge_exclusion_mm,
     )
 
     total_in = solver.initial_volume_m3 + solver.injected_volume_m3
@@ -780,6 +826,9 @@ def _compute_and_store_trajectory(
         mass_balance=mass_balance,
         initial_film_thickness_um=float(initial_film_thickness_um),
         compute_ms=round(elapsed_ms, 1),
+        wafer=eff_machine.wafer,
+        environment=eff_env,
+        machine_config=eff_machine,
     )
 
 
@@ -790,13 +839,26 @@ def replay_coupled_modules(
     *,
     module_names: Sequence[str],
     record_keyframes: bool = True,
+    wafer: WaferGeometry | None = None,
+    machine_config: MachineConfig | None = None,
     cancel_event: Any | None = None,
     on_progress: Callable[[float], None] | None = None,
 ) -> SimulationResult | None:
     """Replay cached Liquid fields into one or more CoupledPhysicsModules."""
     cfg_si = sim_config.to_si()
+    base_machine = machine_config if machine_config is not None else trajectory.machine_config
+    eff_wafer = wafer if wafer is not None else trajectory.wafer
+    eff_machine, _ = resolve_physics_context(base_machine, eff_wafer)
+    machine_si = eff_machine.to_si()
+    wafer_si = machine_si.wafer
     modules: list[CoupledPhysicsModule] = [
-        build_coupled_module(name, record_keyframes=record_keyframes) for name in module_names
+        build_coupled_module(
+            name,
+            record_keyframes=record_keyframes,
+            wafer_si=wafer_si,
+            machine_si=machine_si,
+        )
+        for name in module_names
     ]
     if not modules or trajectory.n_steps <= 0:
         module_outputs = {m.name: m.finalize(trajectory.grid, cfg_si) for m in modules}
@@ -812,7 +874,20 @@ def replay_coupled_modules(
 
     gn = trajectory.gn
     grid = trajectory.grid
-    h_crit_m = float(cfg_si.critical_dewetting_thickness_m)
+    # h_crit depends on the fluid (surface tension / density); resolve once per distinct fluid,
+    # matching ContinuumFilmSolver.state() so replay equals a direct run.
+    h_crit_by_fluid: dict[int, float] = {}
+
+    def _h_crit_for(fluid_idx: int) -> float:
+        cached = h_crit_by_fluid.get(fluid_idx)
+        if cached is None:
+            fluid = trajectory.fluids[fluid_idx]
+            cached = resolve_critical_dewetting_thickness_m(
+                cfg_si, wafer_si, fluid.to_si() if fluid is not None else None
+            )
+            h_crit_by_fluid[fluid_idx] = cached
+        return cached
+
     wafer_mask = grid.wafer_mask
 
     h_buf = np.empty((gn, gn), dtype=np.float64)
@@ -847,7 +922,7 @@ def replay_coupled_modules(
             uy_buf[:] = step_slice[2]
             tau_buf[:] = step_slice[3]
             c_buf[:] = step_slice[4]
-            np.greater_equal(h_buf, h_crit_m, out=wet_buf)
+            np.greater_equal(h_buf, _h_crit_for(meta.fluid_idx), out=wet_buf)
             wet_buf &= wafer_mask
 
             film_state = FilmSolverState(

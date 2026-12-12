@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import io
 import json
 import math
@@ -12,13 +12,17 @@ from typing import Any, Callable, Literal
 
 from eos_sim.core.config import SimConfig
 from eos_sim.core.models import (
+    DispenseArm,
+    EnvironmentProperties,
     FluidProperties,
     MachineConfig,
     Process,
     Recipe,
+    SolventType,
     SpinMode,
     SpinParams,
     Step,
+    WaferGeometry,
 )
 from eos_sim.core.units import SpinDirection
 
@@ -36,10 +40,7 @@ _LEGACY_CONFIG_KEY_MAP: dict[str, tuple[str, Callable[[float], float | int]]] = 
     "ETCHING_GLOBAL_SCALE": ("etching_global_scale", float),
     "ETCHING_TAU": ("etching_tau_s", float),
     "ETCHING_SATURATION_THICKNESS": ("etching_saturation_thickness_um", lambda v: v * 1000.0),
-    "ETCHING_BASE_SPIN_DECAY": ("etching_base_spin_decay_per_s", float),
     "ETCHING_IMPINGEMENT_BONUS": ("etching_impingement_bonus", float),
-    "ETCHING_GEO_SMOOTHING": ("etching_geo_smoothing", float),
-    "ETCHING_SATURATION_THRESHOLD": ("etching_saturation_threshold", float),
     "ETCHING_SHEAR_COEFF": ("etching_shear_coeff", float),
     "PRE_ALPHA": ("pre_alpha", float),
     "PRE_BETA": ("pre_beta", float),
@@ -67,6 +68,11 @@ class LoadedRecipeBundle:
     recipe: Recipe
     machine_config: MachineConfig
     sim_config: SimConfig
+    wafer: WaferGeometry = field(default_factory=WaferGeometry)
+    environment: EnvironmentProperties = field(default_factory=EnvironmentProperties.cleanroom_air)
+
+
+RecipeBundle = LoadedRecipeBundle
 
 
 def _read_text_with_fallback(filepath: Path) -> str:
@@ -151,6 +157,19 @@ def _iter_legacy_kv_rows(
     return records
 
 
+def _parse_bool(raw_value: Any, default: bool = False) -> bool:
+    if isinstance(raw_value, bool):
+        return raw_value
+    if raw_value is None:
+        return default
+    text = str(raw_value).strip().lower()
+    if text in ("true", "1", "yes", "on"):
+        return True
+    if text in ("false", "0", "no", "off"):
+        return False
+    return default
+
+
 def _machine_from_legacy_speed(merged_params: dict[str, str]) -> MachineConfig:
     if "MAX_NOZZLE_SPEED_MMS" not in merged_params:
         return MachineConfig.eos()
@@ -160,6 +179,119 @@ def _machine_from_legacy_speed(merged_params: dict[str, str]) -> MachineConfig:
     if math.isclose(speed, 366.0, abs_tol=0.5):
         return MachineConfig.dns()
     return MachineConfig.eos().with_max_nozzle_speed(speed, name="Custom")
+
+
+def _wafer_from_legacy(wafer_params: dict[str, str]) -> WaferGeometry:
+    if not wafer_params:
+        return WaferGeometry()
+    defaults = WaferGeometry()
+    return WaferGeometry(
+        name=wafer_params.get("name", defaults.name),
+        diameter_mm=float(wafer_params.get("diameter_mm", defaults.diameter_mm)),
+        edge_exclusion_mm=float(wafer_params.get("edge_exclusion_mm", defaults.edge_exclusion_mm)),
+        notch_depth_mm=float(wafer_params.get("notch_depth_mm", defaults.notch_depth_mm)),
+        notch_half_width_mm=float(
+            wafer_params.get("notch_half_width_mm", defaults.notch_half_width_mm)
+        ),
+        contact_angle_deg=float(wafer_params.get("contact_angle_deg", defaults.contact_angle_deg)),
+        oxide_thickness_nm=float(
+            wafer_params.get("oxide_thickness_nm", defaults.oxide_thickness_nm)
+        ),
+        oxide_rel_permittivity=float(
+            wafer_params.get("oxide_rel_permittivity", defaults.oxide_rel_permittivity)
+        ),
+        surface_charge_polarity=float(
+            wafer_params.get("surface_charge_polarity", defaults.surface_charge_polarity)
+        ),
+    )
+
+
+def _environment_from_legacy(env_params: dict[str, str]) -> EnvironmentProperties:
+    if not env_params:
+        return EnvironmentProperties.cleanroom_air()
+    defaults = EnvironmentProperties.cleanroom_air()
+    return EnvironmentProperties(
+        name=env_params.get("name", defaults.name),
+        ambient_temp_c=float(env_params.get("ambient_temp_c", defaults.ambient_temp_c)),
+        relative_humidity_pct=float(
+            env_params.get("relative_humidity_pct", defaults.relative_humidity_pct)
+        ),
+        exhaust_airflow_m_s=float(
+            env_params.get("exhaust_airflow_m_s", defaults.exhaust_airflow_m_s)
+        ),
+    )
+
+
+def _tool_from_legacy(
+    tool_params: dict[str, str],
+    merged_params: dict[str, str],
+    wafer: WaferGeometry,
+) -> MachineConfig:
+    if not tool_params:
+        machine = _machine_from_legacy_speed(merged_params)
+        if wafer != machine.wafer:
+            return MachineConfig(
+                name=machine.name,
+                max_nozzle_speed_mms=machine.max_nozzle_speed_mms,
+                wafer=wafer,
+                arms=machine.arms,
+                nozzle_radius_mm=machine.nozzle_radius_mm,
+                nozzle_z_height_mm=machine.nozzle_z_height_mm,
+                transition_arm_speed_ratio=machine.transition_arm_speed_ratio,
+                arm_change_pause_s=machine.arm_change_pause_s,
+                center_pause_s=machine.center_pause_s,
+            )
+        return machine
+
+    defaults = MachineConfig.eos()
+    arms: dict[int, DispenseArm] = {}
+    for arm_id, default_arm in defaults.arms.items():
+        prefix = f"arm_{arm_id}_"
+        if any(k.startswith(prefix) for k in tool_params):
+            arms[arm_id] = DispenseArm(
+                arm_id=arm_id,
+                pivot_mm=(
+                    float(tool_params.get(f"{prefix}pivot_x", default_arm.pivot_mm[0])),
+                    float(tool_params.get(f"{prefix}pivot_y", default_arm.pivot_mm[1])),
+                ),
+                home_mm=(
+                    float(tool_params.get(f"{prefix}home_x", default_arm.home_mm[0])),
+                    float(tool_params.get(f"{prefix}home_y", default_arm.home_mm[1])),
+                ),
+                arm_length_mm=float(
+                    tool_params.get(f"{prefix}length_mm", default_arm.arm_length_mm)
+                ),
+                p_start_mm=(
+                    float(tool_params.get(f"{prefix}p_start_x", default_arm.p_start_mm[0])),
+                    float(tool_params.get(f"{prefix}p_start_y", default_arm.p_start_mm[1])),
+                ),
+                p_end_mm=(
+                    float(tool_params.get(f"{prefix}p_end_x", default_arm.p_end_mm[0])),
+                    float(tool_params.get(f"{prefix}p_end_y", default_arm.p_end_mm[1])),
+                ),
+            )
+        else:
+            arms[arm_id] = default_arm
+
+    return MachineConfig(
+        name=tool_params.get("name", defaults.name),
+        max_nozzle_speed_mms=float(
+            tool_params.get("max_nozzle_speed_mms", defaults.max_nozzle_speed_mms)
+        ),
+        wafer=wafer,
+        arms=arms,
+        nozzle_radius_mm=float(tool_params.get("nozzle_radius_mm", defaults.nozzle_radius_mm)),
+        nozzle_z_height_mm=float(
+            tool_params.get("nozzle_z_height_mm", defaults.nozzle_z_height_mm)
+        ),
+        transition_arm_speed_ratio=float(
+            tool_params.get("transition_arm_speed_ratio", defaults.transition_arm_speed_ratio)
+        ),
+        arm_change_pause_s=float(
+            tool_params.get("arm_change_pause_s", defaults.arm_change_pause_s)
+        ),
+        center_pause_s=float(tool_params.get("center_pause_s", defaults.center_pause_s)),
+    )
 
 
 def _sim_config_from_legacy(merged_params: dict[str, str]) -> SimConfig:
@@ -180,21 +312,66 @@ def _base_fluid_from_legacy(
     global_params: dict[str, str], merged_params: dict[str, str]
 ) -> FluidProperties:
     mode = global_params.get("water_setting_mode", "Auto").strip().lower()
+    etch_activity = (
+        float(merged_params["FLUID_ETCH_ACTIVITY"])
+        if "FLUID_ETCH_ACTIVITY" in merged_params
+        else 1.0
+    )
     if mode == "manual":
         fluid = FluidProperties(
             name="Custom",
             viscosity_mpa_s=float(global_params.get("viscosity", 1.0)),
             surface_tension_mn_m=float(global_params.get("surface_tension", 72.8)),
             evaporation_rate_um_s=float(global_params.get("evaporation_rate", 0.0)),
+            etch_activity=etch_activity,
         )
     else:
         fluid = FluidProperties.diw()
+        fluid.etch_activity = etch_activity
 
     if "FLUID_CONDUCTIVITY" in merged_params:
         fluid.conductivity_s_m = float(merged_params["FLUID_CONDUCTIVITY"])
     if "FLUID_RELATIVE_PERMITTIVITY" in merged_params:
         fluid.relative_permittivity = float(merged_params["FLUID_RELATIVE_PERMITTIVITY"])
     return fluid
+
+
+def _process_fluid_from_legacy(
+    proc_dict: dict[str, Any], base_fluid: FluidProperties
+) -> FluidProperties:
+    if not any(k.startswith("fluid_") for k in proc_dict):
+        return base_fluid.copy()
+
+    raw_solvent = str(proc_dict.get("fluid_solvent_type", base_fluid.solvent_type)).strip().lower()
+    if raw_solvent not in ("aqueous", "organic"):
+        raise ValueError(f"solvent_type must be 'aqueous' or 'organic', got {raw_solvent!r}")
+    solvent: SolventType = "organic" if raw_solvent == "organic" else "aqueous"
+
+    return FluidProperties(
+        name=str(proc_dict.get("fluid_name", base_fluid.name)),
+        density_kg_m3=float(proc_dict.get("fluid_density_kg_m3", base_fluid.density_kg_m3)),
+        viscosity_mpa_s=float(
+            proc_dict.get("fluid_viscosity_mpa_s", base_fluid.viscosity_mpa_s)
+        ),
+        surface_tension_mn_m=float(
+            proc_dict.get("fluid_surface_tension_mn_m", base_fluid.surface_tension_mn_m)
+        ),
+        evaporation_rate_um_s=float(
+            proc_dict.get("fluid_evaporation_rate_um_s", base_fluid.evaporation_rate_um_s)
+        ),
+        conductivity_s_m=float(
+            proc_dict.get("fluid_conductivity_s_m", base_fluid.conductivity_s_m)
+        ),
+        relative_permittivity=float(
+            proc_dict.get("fluid_relative_permittivity", base_fluid.relative_permittivity)
+        ),
+        temperature_c=float(proc_dict.get("fluid_temperature_c", base_fluid.temperature_c)),
+        solvent_type=solvent,
+        auto_temp_scaling=_parse_bool(
+            proc_dict.get("fluid_auto_temp_scaling"), default=base_fluid.auto_temp_scaling
+        ),
+        etch_activity=float(proc_dict.get("fluid_etch_activity", base_fluid.etch_activity)),
+    )
 
 
 def _build_legacy_process(
@@ -241,7 +418,7 @@ def _build_legacy_process(
         spin_params=spin_params,
         start_from_center=start_from_center,
         steps=steps,
-        fluid=base_fluid.copy(),
+        fluid=_process_fluid_from_legacy(proc_dict, base_fluid),
     )
 
 
@@ -258,12 +435,17 @@ def parse_legacy_recipe_text(
     global_params: dict[str, str] = {}
     physics_params: dict[str, str] = {}
     tuning_params_raw: dict[str, str] = {}
+    wafer_params: dict[str, str] = {}
+    env_params: dict[str, str] = {}
+    tool_params: dict[str, str] = {}
     arm_flow_fallbacks: dict[int, float] = {}
     raw_processes: list[dict[str, Any]] = []
     current_proc: dict[str, Any] | None = None
+    current_section: str | None = None
 
     for section, key, value in records:
         if key == "__SECTION__":
+            current_section = section
             if section is not None and section.startswith("PROCESS_"):
                 current_proc = {"steps_data": {}}
                 raw_processes.append(current_proc)
@@ -287,6 +469,12 @@ def parse_legacy_recipe_text(
                 current_proc[key] = value
         elif section == "PHYSICS_SYSTEM":
             physics_params[key] = value
+        elif current_section == "WAFER":
+            wafer_params[key] = value
+        elif current_section == "ENVIRONMENT":
+            env_params[key] = value
+        elif current_section == "TOOL":
+            tool_params[key] = value
         else:
             global_params[key] = value
             if key.startswith("flow_rate_arm_"):
@@ -303,7 +491,9 @@ def parse_legacy_recipe_text(
     spin_dir: SpinDirection = "cw" if raw_spin_dir == "cw" else "ccw"
 
     merged_params = {**global_params, **physics_params, **tuning_params_raw}
-    machine_config = _machine_from_legacy_speed(merged_params)
+    wafer = _wafer_from_legacy(wafer_params)
+    environment = _environment_from_legacy(env_params)
+    machine_config = _tool_from_legacy(tool_params, merged_params, wafer)
     sim_config = _sim_config_from_legacy(merged_params)
     base_fluid = _base_fluid_from_legacy(global_params, merged_params)
 
@@ -316,6 +506,8 @@ def parse_legacy_recipe_text(
         recipe=recipe,
         machine_config=machine_config,
         sim_config=sim_config,
+        wafer=wafer,
+        environment=environment,
     )
 
 
@@ -347,12 +539,19 @@ def serialize_recipe_json(
     recipe: Recipe,
     machine_config: MachineConfig | None = None,
     sim_config: SimConfig | None = None,
+    wafer: WaferGeometry | None = None,
+    environment: EnvironmentProperties | None = None,
 ) -> str:
-    """Serialize a v2 Recipe (plus optional MachineConfig and SimConfig) as JSON text."""
+    """Serialize a v2 Recipe (plus optional 4-domain snapshots and SimConfig) as JSON text."""
+    machine = machine_config or MachineConfig.eos()
+    active_wafer = wafer if wafer is not None else machine.wafer
+    active_env = environment if environment is not None else EnvironmentProperties.cleanroom_air()
     payload: dict[str, Any] = {
         "schema_version": 2,
         "recipe": recipe.to_dict(),
-        "machine_config": (machine_config or MachineConfig.eos()).to_dict(),
+        "machine_config": machine.to_dict(),
+        "wafer": active_wafer.to_dict(),
+        "environment": active_env.to_dict(),
         "sim_config": (sim_config or SimConfig()).to_dict(),
     }
     return json.dumps(payload, indent=2)
@@ -363,39 +562,100 @@ def save_recipe_json(
     recipe: Recipe,
     machine_config: MachineConfig | None = None,
     sim_config: SimConfig | None = None,
+    wafer: WaferGeometry | None = None,
+    environment: EnvironmentProperties | None = None,
 ) -> Path:
-    """Serialize a v2 Recipe (plus optional MachineConfig and SimConfig) as JSON."""
+    """Serialize a v2 Recipe (plus optional 4-domain snapshots and SimConfig) as JSON."""
     path = Path(filepath)
     path.write_text(
-        serialize_recipe_json(recipe, machine_config=machine_config, sim_config=sim_config),
+        serialize_recipe_json(
+            recipe,
+            machine_config=machine_config,
+            sim_config=sim_config,
+            wafer=wafer,
+            environment=environment,
+        ),
         encoding="utf-8",
     )
     return path
 
 
-def format_legacy_recipe_text(
+def _build_legacy_recipe_rows(
     recipe: Recipe,
     machine_config: MachineConfig | None = None,
     sim_config: SimConfig | None = None,
-) -> str:
-    """Format a v2 Recipe, MachineConfig, and SimConfig into legacy INI-style .txt text."""
+    wafer: WaferGeometry | None = None,
+    environment: EnvironmentProperties | None = None,
+) -> list[tuple[str, str | None]]:
+    """Build ordered section/key-value rows for TXT and CSV recipe exports."""
     machine = machine_config or MachineConfig.eos()
     cfg = sim_config or SimConfig()
+    active_wafer = wafer if wafer is not None else machine.wafer
+    active_env = environment if environment is not None else EnvironmentProperties.cleanroom_air()
     base_fluid = recipe.processes[0].fluid if recipe.processes else FluidProperties.diw()
 
-    lines: list[str] = [
-        "[GLOBAL]",
-        f"spin_direction = {recipe.spin_dir}",
-        "water_setting_mode = Manual",
-        f"viscosity = {base_fluid.viscosity_mpa_s}",
-        f"surface_tension = {base_fluid.surface_tension_mn_m}",
-        f"evaporation_rate = {base_fluid.evaporation_rate_um_s}",
-        "",
-        "[PHYSICS_SYSTEM]",
-        f"MAX_NOZZLE_SPEED_MMS = {machine.max_nozzle_speed_mms}",
-        f"FLUID_CONDUCTIVITY = {base_fluid.conductivity_s_m}",
-        f"FLUID_RELATIVE_PERMITTIVITY = {base_fluid.relative_permittivity}",
+    rows: list[tuple[str, str | None]] = [
+        ("[GLOBAL]", None),
+        ("spin_direction", str(recipe.spin_dir)),
+        ("water_setting_mode", "Manual"),
+        ("viscosity", str(base_fluid.viscosity_mpa_s)),
+        ("surface_tension", str(base_fluid.surface_tension_mn_m)),
+        ("evaporation_rate", str(base_fluid.evaporation_rate_um_s)),
+        ("", None),
+        ("[WAFER]", None),
+        ("name", str(active_wafer.name)),
+        ("diameter_mm", str(active_wafer.diameter_mm)),
+        ("edge_exclusion_mm", str(active_wafer.edge_exclusion_mm)),
+        ("notch_depth_mm", str(active_wafer.notch_depth_mm)),
+        ("notch_half_width_mm", str(active_wafer.notch_half_width_mm)),
+        ("contact_angle_deg", str(active_wafer.contact_angle_deg)),
+        ("oxide_thickness_nm", str(active_wafer.oxide_thickness_nm)),
+        ("oxide_rel_permittivity", str(active_wafer.oxide_rel_permittivity)),
+        ("surface_charge_polarity", str(active_wafer.surface_charge_polarity)),
+        ("", None),
+        ("[ENVIRONMENT]", None),
+        ("name", str(active_env.name)),
+        ("ambient_temp_c", str(active_env.ambient_temp_c)),
+        ("relative_humidity_pct", str(active_env.relative_humidity_pct)),
+        ("exhaust_airflow_m_s", str(active_env.exhaust_airflow_m_s)),
+        ("", None),
+        ("[TOOL]", None),
+        ("name", str(machine.name)),
+        ("max_nozzle_speed_mms", str(machine.max_nozzle_speed_mms)),
+        ("nozzle_radius_mm", str(machine.nozzle_radius_mm)),
+        ("nozzle_z_height_mm", str(machine.nozzle_z_height_mm)),
+        ("transition_arm_speed_ratio", str(machine.transition_arm_speed_ratio)),
+        ("arm_change_pause_s", str(machine.arm_change_pause_s)),
+        ("center_pause_s", str(machine.center_pause_s)),
     ]
+
+    for arm_id in sorted(machine.arms):
+        arm = machine.arms[arm_id]
+        prefix = f"arm_{arm_id}_"
+        rows.extend(
+            [
+                (f"{prefix}pivot_x", str(arm.pivot_mm[0])),
+                (f"{prefix}pivot_y", str(arm.pivot_mm[1])),
+                (f"{prefix}home_x", str(arm.home_mm[0])),
+                (f"{prefix}home_y", str(arm.home_mm[1])),
+                (f"{prefix}length_mm", str(arm.arm_length_mm)),
+                (f"{prefix}p_start_x", str(arm.p_start_mm[0])),
+                (f"{prefix}p_start_y", str(arm.p_start_mm[1])),
+                (f"{prefix}p_end_x", str(arm.p_end_mm[0])),
+                (f"{prefix}p_end_y", str(arm.p_end_mm[1])),
+            ]
+        )
+
+    rows.extend(
+        [
+            ("", None),
+            ("[PHYSICS_SYSTEM]", None),
+            ("MAX_NOZZLE_SPEED_MMS", str(machine.max_nozzle_speed_mms)),
+            ("FLUID_CONDUCTIVITY", str(base_fluid.conductivity_s_m)),
+            ("FLUID_RELATIVE_PERMITTIVITY", str(base_fluid.relative_permittivity)),
+            ("FLUID_ETCH_ACTIVITY", str(base_fluid.etch_activity)),
+        ]
+    )
 
     for legacy_key, (field_name, _) in _LEGACY_CONFIG_KEY_MAP.items():
         val = getattr(cfg, field_name)
@@ -405,32 +665,66 @@ def format_legacy_recipe_text(
             formatted_val = int(round(float(val)))
         else:
             formatted_val = val
-        lines.append(f"{legacy_key} = {formatted_val}")
+        rows.append((legacy_key, str(formatted_val)))
 
     for proc_idx, proc in enumerate(recipe.processes, start=1):
         arm_str = "None" if proc.arm_id == 0 else f"Arm {proc.arm_id}"
-        lines.extend(
+        rows.extend(
             [
-                "",
-                f"[PROCESS_{proc_idx}]",
-                f"dispense_arm = {arm_str}",
-                f"flow_rate = {proc.flow_rate_ml_min}",
-                f"total_duration = {proc.total_duration_s}",
-                f"start_from_center = {proc.start_from_center}",
-                f"spin_mode = {proc.spin_params.mode}",
+                ("", None),
+                (f"[PROCESS_{proc_idx}]", None),
+                ("dispense_arm", arm_str),
+                ("flow_rate", str(proc.flow_rate_ml_min)),
+                ("total_duration", str(proc.total_duration_s)),
+                ("start_from_center", str(proc.start_from_center)),
+                ("spin_mode", str(proc.spin_params.mode)),
             ]
         )
         if proc.spin_params.mode == "Speed Ramp":
-            lines.append(f"start_rpm = {proc.spin_params.start_rpm}")
-            lines.append(f"end_rpm = {proc.spin_params.end_rpm}")
+            rows.append(("start_rpm", str(proc.spin_params.start_rpm)))
+            rows.append(("end_rpm", str(proc.spin_params.end_rpm)))
         else:
-            lines.append(f"simple_rpm = {proc.spin_params.rpm}")
+            rows.append(("simple_rpm", str(proc.spin_params.rpm)))
+        rows.extend(
+            [
+                ("fluid_name", str(proc.fluid.name)),
+                ("fluid_density_kg_m3", str(proc.fluid.density_kg_m3)),
+                ("fluid_viscosity_mpa_s", str(proc.fluid.viscosity_mpa_s)),
+                ("fluid_surface_tension_mn_m", str(proc.fluid.surface_tension_mn_m)),
+                ("fluid_evaporation_rate_um_s", str(proc.fluid.evaporation_rate_um_s)),
+                ("fluid_conductivity_s_m", str(proc.fluid.conductivity_s_m)),
+                ("fluid_relative_permittivity", str(proc.fluid.relative_permittivity)),
+                ("fluid_temperature_c", str(proc.fluid.temperature_c)),
+                ("fluid_solvent_type", str(proc.fluid.solvent_type)),
+                ("fluid_auto_temp_scaling", str(proc.fluid.auto_temp_scaling)),
+                ("fluid_etch_activity", str(proc.fluid.etch_activity)),
+            ]
+        )
         if proc.arm_id != 0:
-            lines.append(f"steps = {len(proc.steps)}")
+            rows.append(("steps", str(len(proc.steps))))
             for step_idx, step in enumerate(proc.steps, start=1):
-                lines.append(f"step_{step_idx}_pos = {step.pos}")
-                lines.append(f"step_{step_idx}_speed = {step.speed}")
+                rows.append((f"step_{step_idx}_pos", str(step.pos)))
+                rows.append((f"step_{step_idx}_speed", str(step.speed)))
 
+    return rows
+
+
+def format_legacy_recipe_text(
+    recipe: Recipe,
+    machine_config: MachineConfig | None = None,
+    sim_config: SimConfig | None = None,
+    wafer: WaferGeometry | None = None,
+    environment: EnvironmentProperties | None = None,
+) -> str:
+    """Format a v2 Recipe, 4-domain snapshots, and SimConfig into INI-style .txt text."""
+    rows = _build_legacy_recipe_rows(
+        recipe,
+        machine_config=machine_config,
+        sim_config=sim_config,
+        wafer=wafer,
+        environment=environment,
+    )
+    lines = [key if value is None else f"{key} = {value}" for key, value in rows]
     return "\n".join(lines) + "\n"
 
 
@@ -439,23 +733,117 @@ def save_legacy_recipe_txt(
     recipe: Recipe,
     machine_config: MachineConfig | None = None,
     sim_config: SimConfig | None = None,
+    wafer: WaferGeometry | None = None,
+    environment: EnvironmentProperties | None = None,
 ) -> Path:
-    """Write a v2 Recipe (plus optional MachineConfig and SimConfig) as a legacy .txt file."""
+    """Write a v2 Recipe (plus optional 4-domain snapshots and SimConfig) as a .txt file."""
     path = Path(filepath)
     path.write_text(
-        format_legacy_recipe_text(recipe, machine_config=machine_config, sim_config=sim_config),
+        format_legacy_recipe_text(
+            recipe,
+            machine_config=machine_config,
+            sim_config=sim_config,
+            wafer=wafer,
+            environment=environment,
+        ),
         encoding="utf-8",
     )
     return path
 
 
+def format_legacy_recipe_csv(
+    recipe: Recipe,
+    machine_config: MachineConfig | None = None,
+    sim_config: SimConfig | None = None,
+    wafer: WaferGeometry | None = None,
+    environment: EnvironmentProperties | None = None,
+) -> str:
+    """Format a v2 Recipe, 4-domain snapshots, and SimConfig into .csv text."""
+    rows = _build_legacy_recipe_rows(
+        recipe,
+        machine_config=machine_config,
+        sim_config=sim_config,
+        wafer=wafer,
+        environment=environment,
+    )
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    for key, value in rows:
+        if value is None:
+            writer.writerow([key] if key else [])
+        else:
+            writer.writerow([key, value])
+    return buf.getvalue()
+
+
+def save_legacy_recipe_csv(
+    filepath: str | Path,
+    recipe: Recipe,
+    machine_config: MachineConfig | None = None,
+    sim_config: SimConfig | None = None,
+    wafer: WaferGeometry | None = None,
+    environment: EnvironmentProperties | None = None,
+) -> Path:
+    """Write a v2 Recipe (plus optional 4-domain snapshots and SimConfig) as a .csv file."""
+    path = Path(filepath)
+    path.write_text(
+        format_legacy_recipe_csv(
+            recipe,
+            machine_config=machine_config,
+            sim_config=sim_config,
+            wafer=wafer,
+            environment=environment,
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _normalize_legacy_json_recipe(raw_recipe: dict[str, Any]) -> dict[str, Any]:
+    recipe_data = dict(raw_recipe)
+    raw_processes = recipe_data.get("processes", [])
+    normalized_processes: list[Any] = []
+    for proc in raw_processes:
+        if not isinstance(proc, dict):
+            normalized_processes.append(proc)
+            continue
+        proc_copy = dict(proc)
+        raw_fluid = proc_copy.get("fluid")
+        if isinstance(raw_fluid, dict):
+            fluid_copy = dict(raw_fluid)
+            if "etch_activity" not in fluid_copy:
+                fluid_copy["etch_activity"] = 1.0
+            proc_copy["fluid"] = fluid_copy
+        elif raw_fluid is None:
+            fluid_copy = FluidProperties.diw().to_dict()
+            fluid_copy["etch_activity"] = 1.0
+            proc_copy["fluid"] = fluid_copy
+        normalized_processes.append(proc_copy)
+    recipe_data["processes"] = normalized_processes
+    return recipe_data
+
+
 def parse_recipe_json_text(text: str) -> LoadedRecipeBundle:
-    """Parse a v2 JSON recipe string into Recipe, MachineConfig, and SimConfig."""
+    """Parse a v2 JSON recipe string into Recipe, 4-domain snapshots, and SimConfig."""
     payload = json.loads(text)
+    recipe_dict = _normalize_legacy_json_recipe(payload["recipe"])
+    machine_config = MachineConfig.from_dict(payload.get("machine_config", {}))
+    wafer = (
+        WaferGeometry.from_dict(payload["wafer"])
+        if "wafer" in payload
+        else machine_config.wafer
+    )
+    environment = (
+        EnvironmentProperties.from_dict(payload["environment"])
+        if "environment" in payload
+        else EnvironmentProperties.cleanroom_air()
+    )
     return LoadedRecipeBundle(
-        recipe=Recipe.from_dict(payload["recipe"]),
-        machine_config=MachineConfig.from_dict(payload.get("machine_config", {})),
+        recipe=Recipe.from_dict(recipe_dict),
+        machine_config=machine_config,
         sim_config=SimConfig.from_dict(payload.get("sim_config", {})),
+        wafer=wafer,
+        environment=environment,
     )
 
 

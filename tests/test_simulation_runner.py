@@ -228,7 +228,7 @@ class TestConvergenceAndMultiProcess:
                     total_duration_s=0.4,
                     spin_params=SpinParams(mode="Simple", rpm=300.0),
                     steps=[Step(pos=-60.0, speed=40.0), Step(pos=20.0, speed=40.0)],
-                    fluid=FluidProperties.diw(),
+                    fluid=FluidProperties.dhf(),
                 )
             ],
         )

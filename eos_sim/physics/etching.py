@@ -12,10 +12,15 @@ from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfigSI
 from eos_sim.core.kinematics import KinematicsState
+from eos_sim.core.models import MachineConfigSI, WaferGeometrySI
 from eos_sim.core.runtime import numba_cache_enabled
 from eos_sim.core.units import m_to_mm
 from eos_sim.physics.cadence import StepCadenceRecorder
-from eos_sim.physics.film_solver import FilmSolverState
+from eos_sim.physics.film_solver import (
+    FilmSolverState,
+    resolve_edge_exclusion_mm,
+    resolve_nozzle_footprint_m,
+)
 from eos_sim.physics.radial import RadialProfile, WaferGrid, compute_radial_profile
 
 _DRY_EPS_M = 1.0e-12
@@ -124,15 +129,31 @@ class EtchingModule:
         record_keyframes: bool = True,
         frame_callback: Callable[[EtchingKeyframe], None] | None = None,
         frame_callback_fps: float | None = None,
+        wafer_si: WaferGeometrySI | None = None,
+        machine_si: MachineConfigSI | None = None,
     ) -> None:
         self._cadence = StepCadenceRecorder[EtchingKeyframe](
             record_keyframes=record_keyframes,
             frame_callback=frame_callback,
             frame_callback_fps=frame_callback_fps,
         )
+        self._wafer_si = wafer_si
+        self._machine_si = machine_si
         self._etch: NDArray[np.float64] | None = None
         self._mean_etch: float = 0.0
         self._mean_history: list[float] = []
+
+    def configure_context(
+        self,
+        *,
+        wafer_si: WaferGeometrySI | None = None,
+        machine_si: MachineConfigSI | None = None,
+    ) -> None:
+        """Bind Wafer and Tool SI properties before simulation stepping."""
+        if wafer_si is not None:
+            self._wafer_si = wafer_si
+        if machine_si is not None:
+            self._machine_si = machine_si
 
     def _make_keyframe(
         self,
@@ -176,31 +197,40 @@ class EtchingModule:
         self._ensure_initialized(grid, kin_state, sim_config_si)
         assert self._etch is not None
 
-        nozzle_m = kin_state.nozzle_pos_wafer_m
-        has_nozzle = (kin_state.flow_rate_m3_s > 0.0) and (nozzle_m is not None)
-        nx = float(nozzle_m[0]) if nozzle_m is not None else 0.0
-        ny = float(nozzle_m[1]) if nozzle_m is not None else 0.0
-
-        self._mean_etch = float(
-            _accumulate_etching_kernel(
-                self._etch,
-                film_state.h_m,
-                film_state.tau_w_pa,
-                film_state.c,
-                grid.x_m,
-                grid.y_m,
-                grid.wafer_mask,
-                float(dt_s),
-                sim_config_si.etching_global_scale,
-                sim_config_si.etching_saturation_thickness_m,
-                sim_config_si.etching_shear_coeff,
-                sim_config_si.etching_impingement_bonus,
-                sim_config_si.nozzle_impact_radius_m,
-                has_nozzle,
-                nx,
-                ny,
-            )
+        etch_activity = (
+            kin_state.fluid.effective_etch_activity() if kin_state.fluid is not None else 0.0
         )
+        eff_scale = sim_config_si.etching_global_scale * etch_activity
+
+        if eff_scale > 0.0:
+            nozzle_m = kin_state.nozzle_pos_wafer_m
+            has_nozzle = (kin_state.flow_rate_m3_s > 0.0) and (nozzle_m is not None)
+            nx = float(nozzle_m[0]) if nozzle_m is not None else 0.0
+            ny = float(nozzle_m[1]) if nozzle_m is not None else 0.0
+            sigma_m = resolve_nozzle_footprint_m(
+                sim_config_si.nozzle_impact_radius_m, self._machine_si
+            )
+
+            self._mean_etch = float(
+                _accumulate_etching_kernel(
+                    self._etch,
+                    film_state.h_m,
+                    film_state.tau_w_pa,
+                    film_state.c,
+                    grid.x_m,
+                    grid.y_m,
+                    grid.wafer_mask,
+                    float(dt_s),
+                    eff_scale,
+                    sim_config_si.etching_saturation_thickness_m,
+                    sim_config_si.etching_shear_coeff,
+                    sim_config_si.etching_impingement_bonus,
+                    sigma_m,
+                    has_nozzle,
+                    nx,
+                    ny,
+                )
+            )
         if self._cadence.record_step(dt_s, kin_state, sim_config_si, self._make_keyframe):
             self._mean_history.append(self._mean_etch)
 
@@ -221,7 +251,7 @@ class EtchingModule:
             self._etch,
             grid,
             interval_mm=m_to_mm(sim_config_si.report_interval_m),
-            edge_exclusion_mm=m_to_mm(sim_config_si.edge_exclusion_m),
+            edge_exclusion_mm=resolve_edge_exclusion_mm(sim_config_si, self._wafer_si),
         )
         return EtchingResult(
             final_etch_amount=self._etch.copy(),

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import threading
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Protocol, Sequence, runtime_checkable
 
 import numpy as np
 from numpy.typing import NDArray
@@ -16,9 +16,24 @@ from eos_sim.core.kinematics import (
     build_kinematics_timeline,
     recommended_kinematic_substeps,
 )
-from eos_sim.core.models import FluidProperties, FluidPropertiesSI, MachineConfig, Recipe
+from eos_sim.core.models import (
+    EnvironmentProperties,
+    FluidProperties,
+    FluidPropertiesSI,
+    MachineConfig,
+    MachineConfigSI,
+    Recipe,
+    WaferGeometry,
+    WaferGeometrySI,
+    resolve_physics_context,
+)
 from eos_sim.core.units import m3_to_ml, m_to_mm, m_to_um, um_to_m
-from eos_sim.physics.film_solver import ContinuumFilmSolver, FilmSolverState
+from eos_sim.physics.film_solver import (
+    ContinuumFilmSolver,
+    FilmSolverState,
+    resolve_edge_exclusion_mm,
+    resolve_nozzle_footprint_m,
+)
 from eos_sim.physics.radial import (
     RadialProfile,
     WaferGrid,
@@ -46,6 +61,18 @@ class CoupledPhysicsModule(Protocol):
     ) -> None: ...
 
     def finalize(self, grid: WaferGrid, sim_config_si: SimConfigSI) -> Any: ...
+
+
+@runtime_checkable
+class ContextAwarePhysicsModule(CoupledPhysicsModule, Protocol):
+    """Optional extension: modules that need Wafer/Tool SI context before stepping."""
+
+    def configure_context(
+        self,
+        *,
+        wafer_si: WaferGeometrySI | None = None,
+        machine_si: MachineConfigSI | None = None,
+    ) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -237,6 +264,8 @@ def build_coupled_module(
     record_keyframes: bool = True,
     frame_callback: Callable[[Any], None] | None = None,
     frame_callback_fps: float | None = None,
+    wafer_si: WaferGeometrySI | None = None,
+    machine_si: MachineConfigSI | None = None,
 ) -> CoupledPhysicsModule:
     """Instantiate a registered CoupledPhysicsModule ('etching', 'pre', or 'charging') by name."""
     if name == "etching":
@@ -246,6 +275,8 @@ def build_coupled_module(
             record_keyframes=record_keyframes,
             frame_callback=frame_callback,
             frame_callback_fps=frame_callback_fps,
+            wafer_si=wafer_si,
+            machine_si=machine_si,
         )
     if name == "pre":
         from eos_sim.physics.pre import PREModule
@@ -254,6 +285,8 @@ def build_coupled_module(
             record_keyframes=record_keyframes,
             frame_callback=frame_callback,
             frame_callback_fps=frame_callback_fps,
+            wafer_si=wafer_si,
+            machine_si=machine_si,
         )
     if name == "charging":
         from eos_sim.physics.charging import ChargingModule
@@ -262,6 +295,8 @@ def build_coupled_module(
             record_keyframes=record_keyframes,
             frame_callback=frame_callback,
             frame_callback_fps=frame_callback_fps,
+            wafer_si=wafer_si,
+            machine_si=machine_si,
         )
     raise ValueError(f"Unsupported coupled physics module: {name!r}")
 
@@ -319,6 +354,8 @@ def run_simulation(
     sim_config: SimConfig | None = None,
     modules: Sequence[CoupledPhysicsModule] | None = None,
     *,
+    wafer: WaferGeometry | None = None,
+    environment: EnvironmentProperties | None = None,
     dt_macro_s: float | None = None,
     initial_film_thickness_um: float = 0.0,
     initial_freshness: float = 0.0,
@@ -327,10 +364,18 @@ def run_simulation(
     track_chemistry: bool = True,
 ) -> SimulationResult:
     """Execute a full headless 2D continuum thin-film simulation for a Recipe."""
-    machine = machine_config if machine_config is not None else MachineConfig.eos()
+    base_machine = machine_config if machine_config is not None else MachineConfig.eos()
+    machine, env = resolve_physics_context(base_machine, wafer, environment)
     cfg = sim_config if sim_config is not None else SimConfig()
     cfg_si = cfg.to_si()
     machine_si = machine.to_si()
+    wafer_si = machine_si.wafer
+    env_si = env.to_si()
+
+    if modules:
+        for mod in modules:
+            if isinstance(mod, ContextAwarePhysicsModule):
+                mod.configure_context(wafer_si=wafer_si, machine_si=machine_si)
 
     macro_dt = (1.0 / cfg.output_fps) if dt_macro_s is None else float(dt_macro_s)
     if macro_dt <= 0.0:
@@ -338,7 +383,7 @@ def run_simulation(
 
     grid = build_wafer_grid(
         resolution=cfg_si.grid_resolution,
-        wafer_radius_m=machine_si.wafer.radius_m,
+        wafer_radius_m=wafer_si.radius_m,
     )
     timeline = build_kinematics_timeline(recipe, machine, cfg)
     solver = ContinuumFilmSolver(
@@ -346,6 +391,9 @@ def run_simulation(
         sim_config_si=cfg_si,
         initial_thickness_m=um_to_m(initial_film_thickness_um),
         initial_freshness=initial_freshness,
+        wafer_si=wafer_si,
+        environment_si=env_si,
+        machine_si=machine_si,
     )
 
     fluid_cache = FluidSICache()
@@ -391,6 +439,7 @@ def run_simulation(
             for mod in modules:
                 mod.on_step(sub_dt_s, film_sub, kin_sub, grid, cfg_si)
 
+    sigma_m = resolve_nozzle_footprint_m(cfg_si.nozzle_impact_radius_m, machine_si)
     t_cursor = 0.0
     while t_cursor < total_t - 1.0e-12:
         step_dt = min(macro_dt, total_t - t_cursor)
@@ -400,7 +449,7 @@ def run_simulation(
             fluid_cache,
             t_cursor,
             step_dt,
-            sigma_m=cfg_si.nozzle_impact_radius_m,
+            sigma_m=sigma_m,
             max_dt_s=_KINEMATIC_SUBSTEP_MAX_DT_S,
             max_dtheta_rad=_KINEMATIC_SUBSTEP_MAX_DTHETA_RAD,
             max_substeps=_MAX_KINEMATIC_SUBSTEPS,
@@ -442,23 +491,24 @@ def run_simulation(
     final_h_um = final_state.h_m * m_to_um(1.0)
     final_vel_mag = np.hypot(final_state.ux_m_s, final_state.uy_m_s)
 
+    eff_edge_exclusion_mm = resolve_edge_exclusion_mm(cfg_si, wafer_si)
     radial_h = compute_radial_profile(
         final_h_um,
         grid,
         interval_mm=cfg.report_interval_mm,
-        edge_exclusion_mm=cfg.edge_exclusion_mm,
+        edge_exclusion_mm=eff_edge_exclusion_mm,
     )
     radial_tau = compute_radial_profile(
         final_state.tau_w_pa,
         grid,
         interval_mm=cfg.report_interval_mm,
-        edge_exclusion_mm=cfg.edge_exclusion_mm,
+        edge_exclusion_mm=eff_edge_exclusion_mm,
     )
     radial_c = compute_radial_profile(
         final_state.c,
         grid,
         interval_mm=cfg.report_interval_mm,
-        edge_exclusion_mm=cfg.edge_exclusion_mm,
+        edge_exclusion_mm=eff_edge_exclusion_mm,
     )
 
     total_in = solver.initial_volume_m3 + solver.injected_volume_m3

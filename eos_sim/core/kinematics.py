@@ -10,7 +10,7 @@ import math
 import numpy as np
 from numpy.typing import NDArray
 
-from eos_sim.core.config import SimConfig
+from eos_sim.core.config import PARAMETER_REGISTRY, SimConfig
 from eos_sim.core.models import (
     DispenseArm,
     FluidProperties,
@@ -244,6 +244,17 @@ def _integrate_wafer_angle_delta(
     return 0.5 * (omega_start + omega_end) * duration_s
 
 
+def _effective_timing(
+    machine: MachineConfig, sim_config: SimConfig, field_name: str
+) -> float:
+    """Resolve timing parameter, preferring explicit SimConfig overrides over Tool defaults."""
+    cfg_val = float(getattr(sim_config, field_name))
+    default_val = float(PARAMETER_REGISTRY[field_name].default)
+    if abs(cfg_val - default_val) > 1.0e-12:
+        return cfg_val
+    return float(getattr(machine, field_name))
+
+
 def _transition_duration(
     arm: DispenseArm,
     start_angle_rad: float,
@@ -253,7 +264,8 @@ def _transition_duration(
 ) -> float:
     angle_diff = normalize_angle_diff_rad(end_angle_rad, start_angle_rad)
     dist_arc_mm = abs(angle_diff) * arm.arm_length_mm
-    speed_mms = machine.max_nozzle_speed_mms * sim_config.transition_arm_speed_ratio
+    speed_ratio = _effective_timing(machine, sim_config, "transition_arm_speed_ratio")
+    speed_mms = machine.max_nozzle_speed_mms * speed_ratio
     return max(_MIN_TRANSITION_DURATION_S, dist_arc_mm / speed_mms)
 
 
@@ -508,9 +520,10 @@ class _TimelineBuilder:
                 center_angle,
                 "Move to Center",
             )
-        if self.sim_config.center_pause_s > 0.0:
+        center_pause_s = _effective_timing(self.machine, self.sim_config, "center_pause_s")
+        if center_pause_s > 0.0:
             self._push(
-                duration_s=self.sim_config.center_pause_s,
+                duration_s=center_pause_s,
                 state=ArmState.PAUSE_AT_CENTER,
                 process_index=proc_idx,
                 active_arm_id=arm.arm_id,
@@ -690,9 +703,12 @@ class _TimelineBuilder:
                         prev_arm.home_angle_rad,
                         "Return Home",
                     )
-                    if arm is not None and self.sim_config.arm_change_pause_s > 0.0:
+                    arm_change_pause_s = _effective_timing(
+                        self.machine, self.sim_config, "arm_change_pause_s"
+                    )
+                    if arm is not None and arm_change_pause_s > 0.0:
                         self._push(
-                            duration_s=self.sim_config.arm_change_pause_s,
+                            duration_s=arm_change_pause_s,
                             state=ArmState.ARM_CHANGE_PAUSE,
                             process_index=idx,
                             active_arm_id=arm.arm_id,

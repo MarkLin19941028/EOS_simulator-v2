@@ -16,6 +16,7 @@ from eos_sim.physics.film_solver import (
     _advance_film_h_only_cfl_kernel,
     _advance_film_h_only_cfl_kernel_serial,
     _effective_leveling_gravity,
+    effective_evaporation_rate_m_s,
 )
 from eos_sim.physics.radial import build_wafer_grid
 
@@ -200,7 +201,7 @@ class TestMassConservationAndPhysicsInvariants:
         omega = rpm_to_rad_per_s(500.0, "ccw")
         nozzle_pos_m = np.array([0.04, -0.02], dtype=np.float64)
         g_eff = _effective_leveling_gravity(fluid)
-        eff_evap = fluid.evaporation_rate_m_s * (1.0 + cfg_si.rpm_evap_coeff * abs(omega))
+        eff_evap = effective_evaporation_rate_m_s(fluid, omega, cfg_si.rpm_evap_coeff)
 
         for _ in range(8):
             inj_p, spun_p, evap_p, steps_p = _advance_film_cfl_kernel(

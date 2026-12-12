@@ -10,12 +10,18 @@ from numba import njit, prange  # type: ignore[import-untyped]
 import numpy as np
 from numpy.typing import NDArray
 
-from eos_sim.core.config import SimConfigSI
+from eos_sim.core.config import PARAMETER_REGISTRY, SimConfigSI
 from eos_sim.core.kinematics import KinematicsState
+from eos_sim.core.models import MachineConfigSI, WaferGeometrySI
 from eos_sim.core.runtime import numba_cache_enabled
 from eos_sim.core.units import m_to_mm, rpm_to_rad_per_s
 from eos_sim.physics.cadence import StepCadenceRecorder
-from eos_sim.physics.film_solver import FilmSolverState
+from eos_sim.physics.film_solver import (
+    CriticalThicknessCache,
+    FilmSolverState,
+    resolve_edge_exclusion_mm,
+    resolve_nozzle_footprint_m,
+)
 from eos_sim.physics.radial import RadialProfile, WaferGrid, compute_radial_profile
 
 _VACUUM_PERMITTIVITY_F_M = 8.8541878128e-12
@@ -23,6 +29,7 @@ _DRY_EPS_M = 1.0e-12
 _OMEGA_REF_RAD_S = rpm_to_rad_per_s(1000.0)
 _DEFAULT_CONDUCTIVITY_S_M = 5.0e-12
 _DEFAULT_REL_PERMITTIVITY = 80.0
+_DEFAULT_KPFM_CAP_F_M2 = float(PARAMETER_REGISTRY["kpfm_capacitance"].default)
 _SURFACE_DIFFUSIVITY_SCALE_M2_S = 1.0e-6  # maps dimensionless SimConfig.surface_diffusion_coeff to m^2/s
 _NUMBA_CACHE = numba_cache_enabled(__file__)
 
@@ -282,12 +289,17 @@ class ChargingModule:
         record_keyframes: bool = True,
         frame_callback: Callable[[ChargingKeyframe], None] | None = None,
         frame_callback_fps: float | None = None,
+        wafer_si: WaferGeometrySI | None = None,
+        machine_si: MachineConfigSI | None = None,
     ) -> None:
         self._cadence = StepCadenceRecorder[ChargingKeyframe](
             record_keyframes=record_keyframes,
             frame_callback=frame_callback,
             frame_callback_fps=frame_callback_fps,
         )
+        self._wafer_si = wafer_si
+        self._machine_si = machine_si
+        self._h_crit_cache = CriticalThicknessCache()
 
         self._sigma_s: NDArray[np.float64] | None = None
         self._sigma_s_buf: NDArray[np.float64] | None = None
@@ -302,6 +314,18 @@ class ChargingModule:
         self._max_abs_history_v: list[float] = []
         self._surface_share_history_pct: list[float] = []
         self._liquid_share_history_pct: list[float] = []
+
+    def configure_context(
+        self,
+        *,
+        wafer_si: WaferGeometrySI | None = None,
+        machine_si: MachineConfigSI | None = None,
+    ) -> None:
+        """Bind Wafer and Tool SI properties before simulation stepping."""
+        if wafer_si is not None:
+            self._wafer_si = wafer_si
+        if machine_si is not None:
+            self._machine_si = machine_si
 
     def _make_keyframe(
         self,
@@ -375,6 +399,26 @@ class ChargingModule:
             else _DEFAULT_REL_PERMITTIVITY
         )
 
+        h_crit_m = self._h_crit_cache.get(sim_config_si, self._wafer_si, kin_state.fluid)
+        spray_radius_m = resolve_nozzle_footprint_m(
+            sim_config_si.charging_spray_radius_m, self._machine_si
+        )
+        # Sign convention: legacy charging_efficiency > 0 corresponds to the default wafer polarity
+        # of -1, so the effective efficiency is -efficiency * polarity (unchanged for the default).
+        eff_base = (
+            -sim_config_si.charging_efficiency * self._wafer_si.surface_charge_polarity
+            if self._wafer_si is not None
+            else sim_config_si.charging_efficiency
+        )
+        # Wafer oxide stack sets the physical C_kpfm; the SimConfig value acts only as a relative
+        # AutoTuner scale (cfg / registry default), so the default config reproduces C_kpfm exactly.
+        eff_cap = (
+            self._wafer_si.kpfm_capacitance_f_m2
+            * (sim_config_si.kpfm_capacitance / _DEFAULT_KPFM_CAP_F_M2)
+            if self._wafer_si is not None
+            else sim_config_si.kpfm_capacitance
+        )
+
         _evolve_charging_kernel(
             self._sigma_s,
             self._sigma_l,
@@ -387,13 +431,13 @@ class ChargingModule:
             grid.r_m,
             grid.wafer_mask,
             grid.wafer_radius_m,
-            sim_config_si.critical_dewetting_thickness_m,
+            h_crit_m,
             float(dt_s),
             kin_state.omega_rad_s,
-            sim_config_si.charging_efficiency,
+            eff_base,
             sim_config_si.charging_rpm_factor,
             sim_config_si.charging_base_spin_decay_per_s,
-            sim_config_si.charging_spray_radius_m,
+            spray_radius_m,
             cond,
             rel_perm,
             has_nozzle,
@@ -411,7 +455,7 @@ class ChargingModule:
             sim_config_si.charging_diffusion_stability_limit,
         )
 
-        inv_cap = 1.0 / max(1.0e-18, sim_config_si.kpfm_capacitance)
+        inv_cap = 1.0 / max(1.0e-18, eff_cap)
         mean_v, max_abs_v, surf_pct, liq_pct = _compute_potential_kernel(
             self._sigma_s,
             self._sigma_l,
@@ -463,7 +507,7 @@ class ChargingModule:
             self._potential_v,
             grid,
             interval_mm=m_to_mm(sim_config_si.report_interval_m),
-            edge_exclusion_mm=m_to_mm(sim_config_si.edge_exclusion_m),
+            edge_exclusion_mm=resolve_edge_exclusion_mm(sim_config_si, self._wafer_si),
         )
         return ChargingResult(
             final_surface_potential_v=self._potential_v.copy(),

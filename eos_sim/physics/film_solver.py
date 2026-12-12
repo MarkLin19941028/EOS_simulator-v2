@@ -4,14 +4,26 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from typing import Any
 
 from numba import njit, prange  # type: ignore[import-untyped]
 import numpy as np
 from numpy.typing import NDArray
 
-from eos_sim.core.config import SimConfigSI
-from eos_sim.core.models import FluidPropertiesSI
+from eos_sim.core.config import PARAMETER_REGISTRY, SimConfigSI
+from eos_sim.core.models import (
+    ANDRADE_B_MU_K,
+    CLAUSIUS_B_VAP_K,
+    REF_HUMIDITY_PCT,
+    REF_TEMP_K,
+    EnvironmentPropertiesSI,
+    FluidPropertiesSI,
+    MachineConfig,
+    MachineConfigSI,
+    WaferGeometrySI,
+)
 from eos_sim.core.runtime import numba_cache_enabled
+from eos_sim.core.units import mm_to_m, um_to_m
 from eos_sim.physics.radial import WaferGrid
 
 _NUMBA_CACHE = numba_cache_enabled(__file__)
@@ -21,6 +33,26 @@ _CAPILLARY_LENGTH_M = 0.01
 _DRY_EPS_M = 1.0e-12
 _MIN_CFL_DT_S = 1.0e-9
 _INITIAL_WETTING_MAX_DT_S = 0.01
+# Empirical first-order evaporation coefficients (engineering tuning, not literature values):
+# - _AMBIENT_TEMP_B_K [K]: Clausius-Clapeyron-style exponent b in exp(b*(1/T_ref - 1/T_amb))
+#   for ambient (gas-side) temperature influence on evaporation.
+# - _AIRFLOW_EVAP_COEFF [s/m]: dimensionless-per-(m/s) gain; evap *= 1 + coeff * v_exhaust.
+# - _WETTING_H_REF_M [m]: reference film thickness scale in h_crit = H_ref * l_cap * sqrt(1-cos(theta)),
+#   empirically chosen so the default wafer/fluid lands near the legacy default h_crit.
+# - _MIN_H_CRIT_M [m]: numerical floor so the wet/dry mask never degenerates.
+_AMBIENT_TEMP_B_K = 1500.0
+_AIRFLOW_EVAP_COEFF = 0.25
+_WETTING_H_REF_M = 3.6e-3
+_MIN_H_CRIT_M = 1.0e-8
+_DEFAULT_CRIT_DEWETTING_M = um_to_m(
+    float(PARAMETER_REGISTRY["critical_dewetting_thickness_um"].default)
+)
+_DEFAULT_EDGE_EXCLUSION_M = mm_to_m(float(PARAMETER_REGISTRY["edge_exclusion_mm"].default))
+# Footprint of the default EOS tool; module radii are scaled by (tool r_imp / this base) so the
+# default machine reproduces legacy results exactly (derived, not hard-coded).
+_DEFAULT_IMPINGEMENT_BASE_M = MachineConfig.eos().to_si().impingement_radius_m()
+_DEFAULT_DIW_RHO_KG_M3 = 998.0
+_DEFAULT_DIW_SIGMA_N_M = 72.3e-3
 # Crossover thresholds measured at dt=0.05s, 300 RPM, 50um DIW:
 # - H+C parallel kernel (2 prange barriers/substep) crosses over around N=136 -> keep serial <= 132.
 # - H-only parallel kernel (1 prange barrier/substep) crosses over around N=118 -> keep serial <= 116.
@@ -1334,6 +1366,121 @@ def _effective_leveling_gravity(fluid_si: FluidPropertiesSI) -> float:
     return _GRAVITY_M_S2 + capillary_term
 
 
+def effective_viscosity_pa_s(fluid_si: FluidPropertiesSI) -> float:
+    """Return dynamic viscosity (Pa*s), applying Andrade thermal scaling when enabled."""
+    mu = float(fluid_si.viscosity_pa_s)
+    if not fluid_si.auto_temp_scaling:
+        return mu
+    b_mu = ANDRADE_B_MU_K[fluid_si.solvent_type]
+    return mu * math.exp(b_mu * (1.0 / fluid_si.temperature_k - 1.0 / REF_TEMP_K))
+
+
+def effective_evaporation_rate_m_s(
+    fluid_si: FluidPropertiesSI,
+    omega_rad_s: float,
+    rpm_evap_coeff: float,
+    env_si: EnvironmentPropertiesSI | None = None,
+) -> float:
+    """Return convective evaporation rate (m/s) with thermal, aqueous RH%, airflow, and sqrt(|omega|)."""
+    evap = float(fluid_si.evaporation_rate_m_s)
+    if evap <= 0.0:
+        return 0.0
+    if fluid_si.auto_temp_scaling:
+        b_vap = CLAUSIUS_B_VAP_K[fluid_si.solvent_type]
+        evap *= math.exp(b_vap * (1.0 / REF_TEMP_K - 1.0 / fluid_si.temperature_k))
+    v_air = 0.0
+    if env_si is not None:
+        evap *= math.exp(_AMBIENT_TEMP_B_K * (1.0 / REF_TEMP_K - 1.0 / env_si.ambient_temp_k))
+        if fluid_si.solvent_type == "aqueous":
+            rh_denom = 1.0 - REF_HUMIDITY_PCT / 100.0
+            rh_factor = max(0.0, (1.0 - env_si.relative_humidity_frac) / rh_denom)
+            evap *= rh_factor
+        v_air = max(0.0, float(env_si.exhaust_airflow_m_s))
+    conv_factor = (
+        1.0
+        + float(rpm_evap_coeff) * math.sqrt(abs(float(omega_rad_s)))
+        + _AIRFLOW_EVAP_COEFF * v_air
+    )
+    return max(0.0, evap * conv_factor)
+
+
+def derive_critical_dewetting_thickness_m(
+    wafer_si: WaferGeometrySI, fluid_si: FluidPropertiesSI | None = None
+) -> float:
+    """Derive baseline h_crit (m) from wafer contact angle and capillary length."""
+    sigma = fluid_si.surface_tension_n_m if fluid_si is not None else _DEFAULT_DIW_SIGMA_N_M
+    rho = fluid_si.density_kg_m3 if fluid_si is not None else _DEFAULT_DIW_RHO_KG_M3
+    l_cap = math.sqrt(max(0.0, sigma) / (max(1.0, rho) * _GRAVITY_M_S2))
+    sin_half = math.sqrt(max(0.0, 1.0 - math.cos(wafer_si.contact_angle_rad)))
+    return max(_MIN_H_CRIT_M, _WETTING_H_REF_M * l_cap * sin_half)
+
+
+def resolve_critical_dewetting_thickness_m(
+    sim_config_si: SimConfigSI,
+    wafer_si: WaferGeometrySI | None,
+    fluid_si: FluidPropertiesSI | None = None,
+) -> float:
+    """Resolve h_crit (m), preferring explicit SimConfig overrides over wafer-derived baseline."""
+    cfg_h_crit = float(sim_config_si.critical_dewetting_thickness_m)
+    explicit = sim_config_si.critical_dewetting_override or (
+        abs(cfg_h_crit - _DEFAULT_CRIT_DEWETTING_M) > 1.0e-12
+    )
+    if wafer_si is None or explicit:
+        return cfg_h_crit
+    return derive_critical_dewetting_thickness_m(wafer_si, fluid_si)
+
+
+class CriticalThicknessCache:
+    """Memoizes resolved h_crit per fluid so per-step modules avoid redundant to_si()/derivation."""
+
+    def __init__(self) -> None:
+        self._cfg_si: SimConfigSI | None = None
+        self._wafer_si: WaferGeometrySI | None = None
+        self._by_fluid: dict[Any, float] = {}
+
+    def get(
+        self,
+        sim_config_si: SimConfigSI,
+        wafer_si: WaferGeometrySI | None,
+        fluid: Any | None,
+    ) -> float:
+        """Return h_crit (m) for a FluidProperties (or None) under the given config/wafer."""
+        if sim_config_si is not self._cfg_si or wafer_si is not self._wafer_si:
+            self._cfg_si = sim_config_si
+            self._wafer_si = wafer_si
+            self._by_fluid.clear()
+        key = fluid.cache_key() if fluid is not None else None
+        cached = self._by_fluid.get(key)
+        if cached is None:
+            fluid_si = fluid.to_si() if fluid is not None else None
+            cached = resolve_critical_dewetting_thickness_m(sim_config_si, wafer_si, fluid_si)
+            self._by_fluid[key] = cached
+        return cached
+
+
+def resolve_edge_exclusion_mm(
+    sim_config_si: SimConfigSI, wafer_si: WaferGeometrySI | None
+) -> float:
+    """Resolve edge exclusion (mm), preferring explicit SimConfig overrides over wafer default."""
+    cfg_ee_m = float(sim_config_si.edge_exclusion_m)
+    explicit = sim_config_si.edge_exclusion_override or (
+        abs(cfg_ee_m - _DEFAULT_EDGE_EXCLUSION_M) > 1.0e-12
+    )
+    if wafer_si is None or explicit:
+        return cfg_ee_m * 1000.0
+    return float(wafer_si.edge_exclusion_m) * 1000.0
+
+
+def resolve_nozzle_footprint_m(
+    configured_radius_m: float, machine_si: MachineConfigSI | None
+) -> float:
+    """Scale a module's configured nozzle radius by the Tool's impingement footprint ratio."""
+    if machine_si is None:
+        return float(configured_radius_m)
+    scale = float(configured_radius_m) / _DEFAULT_IMPINGEMENT_BASE_M
+    return max(1.0e-6, machine_si.impingement_radius_m() * scale)
+
+
 class ContinuumFilmSolver:
     """2D Eulerian continuum thin-film lubrication solver on the wafer frame."""
 
@@ -1343,6 +1490,10 @@ class ContinuumFilmSolver:
         sim_config_si: SimConfigSI,
         initial_thickness_m: float = 0.0,
         initial_freshness: float = 0.0,
+        *,
+        wafer_si: WaferGeometrySI | None = None,
+        environment_si: EnvironmentPropertiesSI | None = None,
+        machine_si: MachineConfigSI | None = None,
     ) -> None:
         if initial_thickness_m < 0.0:
             raise ValueError(f"initial_thickness_m must be >= 0, got {initial_thickness_m}")
@@ -1351,6 +1502,10 @@ class ContinuumFilmSolver:
 
         self.grid = grid
         self.cfg_si = sim_config_si
+        self.wafer_si = wafer_si
+        self.environment_si = environment_si
+        self.machine_si = machine_si
+        self._last_fluid_si: FluidPropertiesSI | None = None
         n = grid.resolution
 
         self.h: NDArray[np.float64] = np.zeros((n, n), dtype=np.float64)
@@ -1380,6 +1535,8 @@ class ContinuumFilmSolver:
 
     def update_derived_fields(self, omega_rad_s: float, fluid_si: FluidPropertiesSI) -> None:
         """Recompute depth-averaged velocity (ux, uy) and wall shear stress tau_w."""
+        self._last_fluid_si = fluid_si
+        mu_eff = effective_viscosity_pa_s(fluid_si)
         _compute_derived_fields_kernel(
             self.h,
             self.ux,
@@ -1390,7 +1547,7 @@ class ContinuumFilmSolver:
             self.grid.wafer_mask,
             self.grid.dx_m,
             fluid_si.density_kg_m3,
-            fluid_si.viscosity_pa_s,
+            mu_eff,
             float(omega_rad_s),
             _effective_leveling_gravity(fluid_si),
             self.cfg_si.leveling_coeff,
@@ -1411,9 +1568,15 @@ class ContinuumFilmSolver:
         if dt_s <= 0.0:
             return
 
-        eff_evap = fluid_si.evaporation_rate_m_s * (
-            1.0 + self.cfg_si.rpm_evap_coeff * abs(float(omega_rad_s))
+        self._last_fluid_si = fluid_si
+        mu_eff = effective_viscosity_pa_s(fluid_si)
+        eff_evap = effective_evaporation_rate_m_s(
+            fluid_si,
+            omega_rad_s=omega_rad_s,
+            rpm_evap_coeff=self.cfg_si.rpm_evap_coeff,
+            env_si=self.environment_si,
         )
+        sigma_m = resolve_nozzle_footprint_m(self.cfg_si.nozzle_impact_radius_m, self.machine_si)
         nx = float(nozzle_pos_wafer_m[0]) if nozzle_pos_wafer_m is not None else 0.0
         ny = float(nozzle_pos_wafer_m[1]) if nozzle_pos_wafer_m is not None else 0.0
         active_flow = (
@@ -1440,7 +1603,7 @@ class ContinuumFilmSolver:
                 float(dt_s),
                 self.cfg_si.cfl_max,
                 fluid_si.density_kg_m3,
-                fluid_si.viscosity_pa_s,
+                mu_eff,
                 float(omega_rad_s),
                 g_eff,
                 self.cfg_si.leveling_coeff,
@@ -1448,7 +1611,7 @@ class ContinuumFilmSolver:
                 active_flow,
                 nx,
                 ny,
-                self.cfg_si.nozzle_impact_radius_m,
+                sigma_m,
             )
         else:
             kernel = (
@@ -1469,7 +1632,7 @@ class ContinuumFilmSolver:
                 float(dt_s),
                 self.cfg_si.cfl_max,
                 fluid_si.density_kg_m3,
-                fluid_si.viscosity_pa_s,
+                mu_eff,
                 float(omega_rad_s),
                 g_eff,
                 self.cfg_si.leveling_coeff,
@@ -1478,7 +1641,7 @@ class ContinuumFilmSolver:
                 active_flow,
                 nx,
                 ny,
-                self.cfg_si.nozzle_impact_radius_m,
+                sigma_m,
             )
         self.injected_volume_m3 += inj_vol
         self.spun_off_volume_m3 += spun_vol
@@ -1490,7 +1653,9 @@ class ContinuumFilmSolver:
 
     def state(self) -> FilmSolverState:
         """Return current thin-film fields, wet/dry mask, and coverage summary."""
-        h_crit = self.cfg_si.critical_dewetting_thickness_m
+        h_crit = resolve_critical_dewetting_thickness_m(
+            self.cfg_si, self.wafer_si, self._last_fluid_si
+        )
         wet_mask = self.grid.wafer_mask & (self.h >= h_crit)
         n_wet = int(np.count_nonzero(wet_mask))
         wet_pct = (

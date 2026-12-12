@@ -12,10 +12,16 @@ from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfigSI
 from eos_sim.core.kinematics import KinematicsState
+from eos_sim.core.models import MachineConfigSI, WaferGeometrySI
 from eos_sim.core.runtime import numba_cache_enabled
-from eos_sim.core.units import m_to_mm, mm_to_m
+from eos_sim.core.units import m_to_mm
 from eos_sim.physics.cadence import StepCadenceRecorder
-from eos_sim.physics.film_solver import FilmSolverState
+from eos_sim.physics.film_solver import (
+    CriticalThicknessCache,
+    FilmSolverState,
+    resolve_edge_exclusion_mm,
+    resolve_nozzle_footprint_m,
+)
 from eos_sim.physics.radial import RadialProfile, WaferGrid, compute_radial_profile
 
 _DRY_EPS_M = 1.0e-12
@@ -205,12 +211,17 @@ class PREModule:
         record_keyframes: bool = True,
         frame_callback: Callable[[PREKeyframe], None] | None = None,
         frame_callback_fps: float | None = None,
+        wafer_si: WaferGeometrySI | None = None,
+        machine_si: MachineConfigSI | None = None,
     ) -> None:
         self._cadence = StepCadenceRecorder[PREKeyframe](
             record_keyframes=record_keyframes,
             frame_callback=frame_callback,
             frame_callback_fps=frame_callback_fps,
         )
+        self._wafer_si = wafer_si
+        self._machine_si = machine_si
+        self._h_crit_cache = CriticalThicknessCache()
 
         self._dose: NDArray[np.float64] | None = None
         self._instant_rate: NDArray[np.float64] | None = None
@@ -226,6 +237,18 @@ class PREModule:
         self._pre_pct: float = 0.0
         self._removed_count: int = 0
         self._pre_history: list[float] = []
+
+    def configure_context(
+        self,
+        *,
+        wafer_si: WaferGeometrySI | None = None,
+        machine_si: MachineConfigSI | None = None,
+    ) -> None:
+        """Bind Wafer and Tool SI properties before simulation stepping."""
+        if wafer_si is not None:
+            self._wafer_si = wafer_si
+        if machine_si is not None:
+            self._machine_si = machine_si
 
     def _make_keyframe(
         self,
@@ -313,6 +336,7 @@ class PREModule:
         nx = float(nozzle_m[0]) if nozzle_m is not None else 0.0
         ny = float(nozzle_m[1]) if nozzle_m is not None else 0.0
 
+        sigma_m = resolve_nozzle_footprint_m(sim_config_si.pre_grid_size_m, self._machine_si)
         _accumulate_cleaning_dose_kernel(
             self._dose,
             self._instant_rate,
@@ -327,11 +351,13 @@ class PREModule:
             sim_config_si.pre_beta,
             q_ratio,
             sim_config_si.pre_gamma_base_per_m,
-            max(1.0e-6, sim_config_si.pre_grid_size_m),
+            max(1.0e-6, sigma_m),
             has_nozzle,
             nx,
             ny,
         )
+
+        h_crit_m = self._h_crit_cache.get(sim_config_si, self._wafer_si, kin_state.fluid)
 
         st_mn_m = (
             kin_state.fluid.surface_tension_mn_m
@@ -354,7 +380,7 @@ class PREModule:
                 film_state.uy_m_s,
                 grid.wafer_radius_m,
                 grid.dx_m,
-                sim_config_si.critical_dewetting_thickness_m,
+                h_crit_m,
                 float(dt_s),
                 sim_config_si.pre_defect_cali,
                 sim_config_si.pre_trans_sensitivity,
@@ -396,7 +422,7 @@ class PREModule:
             self._dose,
             grid,
             interval_mm=m_to_mm(sim_config_si.report_interval_m),
-            edge_exclusion_mm=m_to_mm(sim_config_si.edge_exclusion_m),
+            edge_exclusion_mm=resolve_edge_exclusion_mm(sim_config_si, self._wafer_si),
         )
         scale_mm = m_to_mm(1.0)
         return PREResult(

@@ -10,7 +10,12 @@ import numpy as np
 from numpy.typing import NDArray
 
 from eos_sim.core.config import PARAMETER_REGISTRY, ParamType, SimConfig
-from eos_sim.core.models import MachineConfig, Recipe
+from eos_sim.core.models import (
+    EnvironmentProperties,
+    MachineConfig,
+    Recipe,
+    WaferGeometry,
+)
 
 CalibrationTarget = Literal["etching", "pre", "charging"]
 NormalizationMode = Literal["global_scale", "mean", "minmax", "none"]
@@ -114,6 +119,8 @@ class CalibrationDatasetEntry:
     weight: float = 1.0
     machine_config: MachineConfig | None = None
     target: CalibrationTarget | None = None
+    wafer: WaferGeometry | None = None
+    environment: EnvironmentProperties | None = None
 
     def __post_init__(self) -> None:
         r_arr = np.asarray(self.exp_radius_mm, dtype=np.float64)

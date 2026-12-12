@@ -36,7 +36,7 @@ def _sample_recipe(name: str = "sample_batch_rec", rpm: float = 500.0) -> Recipe
                 total_duration_s=0.6,
                 spin_params=SpinParams(mode="Simple", rpm=rpm),
                 steps=[Step(pos=-50.0, speed=40.0), Step(pos=15.0, speed=40.0)],
-                fluid=FluidProperties.diw(),
+                fluid=FluidProperties.dhf(),
             )
         ],
     )

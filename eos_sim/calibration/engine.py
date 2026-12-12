@@ -44,7 +44,12 @@ from eos_sim.calibration.models import (
     fold_global_scale_into_config,
 )
 from eos_sim.core.config import PARAMETER_REGISTRY, SimConfig
-from eos_sim.core.models import MachineConfig, Recipe
+from eos_sim.core.models import (
+    EnvironmentProperties,
+    MachineConfig,
+    Recipe,
+    WaferGeometry,
+)
 from eos_sim.core.units import m_to_mm
 from eos_sim.physics.liquid_cache import (
     LIQUID_CONFIG_FIELDS,
@@ -290,6 +295,8 @@ def _run_target_radial_profile(
     dt_macro_s: float | None,
     initial_film_thickness_um: float,
     cached_trajectory: LiquidTrajectory | None = None,
+    wafer: WaferGeometry | None = None,
+    environment: EnvironmentProperties | None = None,
 ) -> tuple[RadialProfile, float]:
     if cached_trajectory is not None:
         sim_res = replay_coupled_modules(
@@ -298,6 +305,8 @@ def _run_target_radial_profile(
             sim_config,
             module_names=(target,),
             record_keyframes=False,
+            wafer=wafer,
+            machine_config=machine,
         )
         if sim_res is None:
             raise RuntimeError(f"Cached replay cancelled/failed for recipe {recipe.name!r}")
@@ -309,6 +318,8 @@ def _run_target_radial_profile(
         machine,
         sim_config,
         modules=modules,
+        wafer=wafer,
+        environment=environment,
         dt_macro_s=dt_macro_s,
         initial_film_thickness_um=initial_film_thickness_um,
         record_keyframes=False,
@@ -339,6 +350,8 @@ def _prepopulate_liquid_trajectories(
                 grid_resolution=sim_config.grid_resolution,
                 initial_film_thickness_um=initial_film_thickness_um,
                 dt_macro_s=dt_macro_s,
+                wafer=entry.wafer,
+                environment=entry.environment,
             )
             if key in traj_by_key:
                 continue
@@ -350,6 +363,8 @@ def _prepopulate_liquid_trajectories(
                 initial_film_thickness_um=initial_film_thickness_um,
                 dt_macro_s=dt_macro_s,
                 record_keyframes=False,
+                wafer=entry.wafer,
+                environment=entry.environment,
                 cancel_event=cancel_event,
             )
             if traj is not None:
@@ -436,6 +451,8 @@ def _filter_cached_trajectories(
             grid_resolution=sim_config.grid_resolution,
             initial_film_thickness_um=initial_film_thickness_um,
             dt_macro_s=dt_macro_s,
+            wafer=entry.wafer,
+            environment=entry.environment,
         )
         traj = cached_trajs.get(key)
         if traj is not None:
@@ -473,6 +490,8 @@ def _evaluate_dataset_worker(
                 grid_resolution=sim_config.grid_resolution,
                 initial_film_thickness_um=initial_film_thickness_um,
                 dt_macro_s=dt_macro_s,
+                wafer=entry.wafer,
+                environment=entry.environment,
             )
             cached_traj = eff_cached.get(key)
         profile, wafer_radius_mm = _run_target_radial_profile(
@@ -483,6 +502,8 @@ def _evaluate_dataset_worker(
             dt_macro_s=dt_macro_s,
             initial_film_thickness_um=initial_film_thickness_um,
             cached_trajectory=cached_traj,
+            wafer=entry.wafer,
+            environment=entry.environment,
         )
         profiles.append((entry, profile, wafer_radius_mm))
 
