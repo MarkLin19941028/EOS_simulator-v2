@@ -1115,15 +1115,13 @@ def _render_recipe_editor_page() -> None:
             with st.expander("Render Settings", expanded=False):
                 r_c1, r_c2, r_c3 = st.columns(3, gap="small")
                 with r_c1:
-                    cfg.grid_resolution = int(
-                        st.number_input(
-                            "Grid Resolution (N x N)",
-                            min_value=30,
-                            max_value=600,
-                            value=int(cfg.grid_resolution),
-                            step=10,
-                            key=f"grid_res_{rev}",
-                        )
+                    cfg.grid_resolution = st.number_input(
+                        "Grid Resolution (N x N)",
+                        min_value=30,
+                        max_value=600,
+                        value=cfg.grid_resolution,
+                        step=10,
+                        key=f"grid_res_{rev}",
                     )
                 with r_c2:
                     cfg.output_fps = float(
@@ -1669,15 +1667,13 @@ def _render_autotuner_page() -> None:
             help="Stage 1 tunes upstream fluid/nozzle params; Stage 2 replays cached liquid trajectories for downstream kinetics.",
         )
     with mf3:
-        verify_top_k = int(
-            st.number_input(
-                "Multi-Fidelity Top-K Verification",
-                min_value=0,
-                max_value=10,
-                value=3,
-                step=1,
-                help="Re-evaluate Top-K coarse candidates at target grid_resolution (0 disables).",
-            )
+        verify_top_k = st.number_input(
+            "Multi-Fidelity Top-K Verification",
+            min_value=0,
+            max_value=10,
+            value=3,
+            step=1,
+            help="Re-evaluate Top-K coarse candidates at target grid_resolution (0 disables).",
         )
     with mf4:
         drift_threshold_pct = float(
@@ -1691,15 +1687,13 @@ def _render_autotuner_page() -> None:
             )
         )
     with mf5:
-        verify_local_refinement_trials = int(
-            st.number_input(
-                "Local Refinement Trials",
-                min_value=0,
-                max_value=50,
-                value=0,
-                step=1,
-                help="Optional high-resolution local refinement trials around the best Top-K candidate (0 disables).",
-            )
+        verify_local_refinement_trials = st.number_input(
+            "Local Refinement Trials",
+            min_value=0,
+            max_value=50,
+            value=0,
+            step=1,
+            help="Optional high-resolution local refinement trials around the best Top-K candidate (0 disables).",
         )
 
     st.divider()
@@ -1925,7 +1919,7 @@ def _render_autotuner_page() -> None:
                 initial_film_thickness_um=initial_film_um,
                 seed=optuna_seed,
                 pre_seed=fixed_pre_seed,
-                hierarchical=bool(include_upstream and hierarchical_mode),
+                hierarchical=include_upstream and hierarchical_mode,
                 verify_top_k=verify_top_k,
                 drift_warning_threshold=drift_threshold_pct / 100.0,
                 verify_local_refinement_trials=verify_local_refinement_trials,
