@@ -881,12 +881,49 @@ class TestPlotlyFigures:
         expander_map = {e.label: e for e in at.expander}
         for label in (
             "Import / Export Recipe",
-            "Tool Settings",
             "Render Settings",
         ):
             assert label in expander_map
             assert expander_map[label].proto.expanded is False
+        assert "Tool Settings" not in expander_map
         assert "Recipe Settings" not in expander_map
+
+        # Active Setup bar (Tool, Wafer, Environment, Spin Direction)
+        sb_map = {sb.label: sb for sb in at.selectbox}
+        for label in ("Tool", "Wafer", "Environment", "Spin Direction", "Fluid"):
+            assert label in sb_map
+        assert sb_map["Spin Direction"].value == "ccw"
+
+        # 6 Fluid numeric inputs removed; Render Settings exposes Grid Resolution, Output FPS, Keyframe FPS
+        num_labels = {ni.label for ni in at.number_input}
+        for removed_label in (
+            "Viscosity (mPa*s)",
+            "Surface Tension (mN/m)",
+            "Evaporation Rate (um/s)",
+            "Density (kg/m3)",
+            "Conductivity (S/m)",
+            "Relative Permittivity",
+        ):
+            assert removed_label not in num_labels
+        for render_label in ("Grid Resolution (N x N)", "Output FPS", "Keyframe FPS"):
+            assert render_label in num_labels
+
+        # Changing Fluid, Environment, Wafer, and Spin Direction updates session_state immediately
+        sb_map["Fluid"].select("SC1").run()
+        assert not at.exception
+        assert at.session_state["recipe"].processes[0].fluid.name == "SC1"
+        assert at.session_state["recipe"].processes[0].fluid.temperature_c == pytest.approx(60.0)
+        assert at.session_state["recipe"].processes[0].fluid.etch_activity == pytest.approx(0.4)
+
+        sb_map = {sb.label: sb for sb in at.selectbox}
+        sb_map["Environment"].select("Dry N2 Purge").run()
+        assert not at.exception
+        assert at.session_state["active_environment"].name == "Dry N2 Purge"
+
+        sb_map = {sb.label: sb for sb in at.selectbox}
+        sb_map["Spin Direction"].select("cw").run()
+        assert not at.exception
+        assert at.session_state["recipe"].spin_dir == "cw"
 
         subheaders = [sh.value for sh in at.subheader]
         idx_live = subheaders.index("Simulator")

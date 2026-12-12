@@ -16,7 +16,12 @@ from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfig
 from eos_sim.core.kinematics import ArmState, build_kinematics_timeline
-from eos_sim.core.models import MachineConfig, Recipe
+from eos_sim.core.models import (
+    EnvironmentProperties,
+    MachineConfig,
+    Recipe,
+    resolve_physics_context,
+)
 from eos_sim.physics.film_solver import ContinuumFilmSolver
 from eos_sim.physics.radial import RadialBinner, WaferGrid, build_wafer_grid
 from eos_sim.physics.runner import FluidSICache, step_film_interval
@@ -257,6 +262,7 @@ class _PendingPreviewJob:
     machine: MachineConfig
     sim_config: SimConfig
     preview_grid_resolution: int
+    environment: EnvironmentProperties | None = None
 
 
 def _encode_preview_film_data(
@@ -465,6 +471,7 @@ def _compute_preview_film_data(
     cancel_event: threading.Event | None = None,
     progress_callback: Callable[[float], None] | None = None,
     trajectory_cache: LiquidTrajectoryCache | None = None,
+    environment: EnvironmentProperties | None = None,
 ) -> PreviewFilmData | None:
     """Run authoritative ContinuumFilmSolver at preview resolution and encode uint8 keyframes."""
     gn = max(24, min(preview_grid_resolution, sim_config.grid_resolution))
@@ -477,6 +484,7 @@ def _compute_preview_film_data(
             grid_resolution=gn,
             cancel_event=cancel_event,
             on_progress=progress_callback,
+            environment=environment,
         )
         if traj is None:
             return None
@@ -493,11 +501,18 @@ def _compute_preview_film_data(
     t_start = time.perf_counter()
     effective_max_frames = min(max_film_frames, 240) if gn >= 96 else max_film_frames
     effective_fps = min(float(film_fps), 15.0) if gn >= 96 else float(film_fps)
-    machine_si = machine.to_si()
+    eff_machine, eff_env = resolve_physics_context(machine, environment=environment)
+    machine_si = eff_machine.to_si()
     cfg_si = sim_config.to_si()
     grid = build_wafer_grid(resolution=gn, wafer_radius_m=machine_si.wafer.radius_m)
-    timeline = build_kinematics_timeline(recipe, machine, sim_config)
-    solver = ContinuumFilmSolver(grid=grid, sim_config_si=cfg_si)
+    timeline = build_kinematics_timeline(recipe, eff_machine, sim_config)
+    solver = ContinuumFilmSolver(
+        grid=grid,
+        sim_config_si=cfg_si,
+        wafer_si=machine_si.wafer,
+        environment_si=eff_env.to_si(),
+        machine_si=machine_si,
+    )
     fluid_cache = FluidSICache()
 
     total_dur = max(0.0, float(timeline.total_duration_s))
@@ -629,6 +644,7 @@ def compute_live_preview_film_data(
     cancel_event: threading.Event | None = None,
     progress_callback: Callable[[float], None] | None = None,
     trajectory_cache: LiquidTrajectoryCache | None = None,
+    environment: EnvironmentProperties | None = None,
 ) -> PreviewFilmData | None:
     """Compute preview film keyframes and return a typed PreviewFilmData (or None if cancelled)."""
     return _compute_preview_film_data(
@@ -641,6 +657,7 @@ def compute_live_preview_film_data(
         cancel_event=cancel_event,
         progress_callback=progress_callback,
         trajectory_cache=trajectory_cache,
+        environment=environment,
     )
 
 
@@ -716,10 +733,16 @@ class LivePreviewFilmManager:
         session_id: str = "default",
         force: bool = False,
         preview_grid_resolution: int = 56,
+        environment: EnvironmentProperties | None = None,
     ) -> None:
         rec_copy = Recipe.from_dict(recipe.to_dict())
         mach_copy = MachineConfig.from_dict(machine.to_dict())
         cfg_copy = SimConfig.from_dict(sim_config.to_dict())
+        env_copy = (
+            EnvironmentProperties.from_dict(environment.to_dict())
+            if environment is not None
+            else None
+        )
         with self._cond:
             if not force:
                 if key in self._cache:
@@ -740,6 +763,7 @@ class LivePreviewFilmManager:
                 machine=mach_copy,
                 sim_config=cfg_copy,
                 preview_grid_resolution=preview_grid_resolution,
+                environment=env_copy,
             )
             self._pending_by_session.move_to_end(session_id)
             self._cond.notify()
@@ -798,6 +822,7 @@ class LivePreviewFilmManager:
                     cancel_event=cancel_ev,
                     progress_callback=on_prog,
                     trajectory_cache=self._trajectory_cache,
+                    environment=job.environment,
                 )
             except Exception as exc:
                 err_msg = str(exc)

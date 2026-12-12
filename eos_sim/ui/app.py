@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import MutableMapping
 from dataclasses import replace
 import io
 import json
@@ -10,7 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, cast
 import uuid
 import zipfile
 
@@ -38,13 +39,17 @@ from eos_sim.calibration import (
 )
 from eos_sim.core.config import PARAMETER_REGISTRY, SimConfig
 from eos_sim.core.models import (
+    EnvironmentProperties,
     FluidProperties,
     MachineConfig,
     Process,
     Recipe,
     SpinParams,
     Step,
+    WaferGeometry,
+    resolve_physics_context,
 )
+from eos_sim.core.presets import PresetCategory, PresetLibrary
 from eos_sim.core.recipe_io import (
     load_legacy_recipe,
     parse_recipe_bytes,
@@ -87,6 +92,7 @@ from eos_sim.reporting.live_export import (
     render_live_preview_video_mp4,
 )
 from eos_sim.ui.live_preview import render_live_preview_component
+from eos_sim.ui.physics_setup import apply_active_selection, render_physics_setup_page
 from eos_sim.ui.physics_explorer import EXPLORER_SPECS, render_physics_explorer
 from eos_sim.ui.process_strip import (
     apply_process_strip_action,
@@ -170,15 +176,51 @@ def _set_active_bundle(recipe: Recipe, machine: MachineConfig, cfg: SimConfig) -
     st.session_state.recipe = recipe
     st.session_state.machine_config = machine
     st.session_state.sim_config = cfg
+    st.session_state.active_tool = machine
+    st.session_state.active_wafer = machine.wafer
     st.session_state.selected_process_idx = 0
     st.session_state.recipe_editor_rev = int(st.session_state.get("recipe_editor_rev", 0)) + 1
+
+
+def _resolve_active_context() -> tuple[MachineConfig, EnvironmentProperties]:
+    """Return effective (MachineConfig with active Wafer, active EnvironmentProperties)."""
+    raw_machine: MachineConfig = st.session_state.machine_config
+    active_wafer: WaferGeometry | None = st.session_state.get("active_wafer")
+    active_env: EnvironmentProperties | None = st.session_state.get("active_environment")
+    return resolve_physics_context(raw_machine, wafer=active_wafer, environment=active_env)
 
 
 def _init_session_state() -> None:
     if "recipe_editor_rev" not in st.session_state:
         st.session_state.recipe_editor_rev = 0
+    if "preset_library" not in st.session_state:
+        st.session_state.preset_library = PresetLibrary()
     if "recipe" not in st.session_state:
         _set_active_bundle(*_default_bundle())
+    lib: PresetLibrary = st.session_state.preset_library
+    state_map = cast(MutableMapping[str, Any], st.session_state)
+    if "active_wafer" not in st.session_state:
+        wafer_names = lib.list_preset_names("wafer")
+        cur_w = st.session_state.machine_config.wafer.name
+        w_name = cur_w if cur_w in wafer_names else wafer_names[0]
+        apply_active_selection(state_map, "wafer", lib.get_preset("wafer", w_name))
+    if "active_tool" not in st.session_state:
+        tool_names = lib.list_preset_names("tool")
+        cur_m = st.session_state.machine_config
+
+        def _tool_speed(name: str) -> float:
+            tool = lib.get_preset("tool", name)
+            assert isinstance(tool, MachineConfig)
+            return tool.max_nozzle_speed_mms
+
+        t_name = cur_m.name if cur_m.name in tool_names else next(
+            (n for n in tool_names if abs(_tool_speed(n) - cur_m.max_nozzle_speed_mms) < 0.5),
+            tool_names[0],
+        )
+        apply_active_selection(state_map, "tool", lib.get_preset("tool", t_name))
+    if "active_environment" not in st.session_state:
+        env_names = lib.list_preset_names("environment")
+        apply_active_selection(state_map, "environment", lib.get_preset("environment", env_names[0]))
     # Temporarily force dry wafer start (0.0 um) across all pages/sessions.
     st.session_state.initial_film_um = 0.0
     if "active_job_id" not in st.session_state:
@@ -301,16 +343,6 @@ def _register_library_result(res: SimulationResult) -> str:
     return unique_name
 
 
-def _sync_fluid_widget_keys(idx: int, fluid: FluidProperties, rev: int) -> None:
-    """Sync Streamlit widget keys when applying a FluidProperties preset."""
-    st.session_state[f"fvisc_{rev}_{idx}"] = float(fluid.viscosity_mpa_s)
-    st.session_state[f"fst_{rev}_{idx}"] = float(fluid.surface_tension_mn_m)
-    st.session_state[f"fevap_{rev}_{idx}"] = float(fluid.evaporation_rate_um_s)
-    st.session_state[f"fdens_{rev}_{idx}"] = float(fluid.density_kg_m3)
-    st.session_state[f"fcond_{rev}_{idx}"] = float(fluid.conductivity_s_m)
-    st.session_state[f"feps_{rev}_{idx}"] = float(fluid.relative_permittivity)
-
-
 def _prompt_save_file_path(
     default_name: str,
     *,
@@ -392,6 +424,7 @@ def _render_live_preview_section(
     recipe: Recipe,
     machine: MachineConfig,
     cfg: SimConfig,
+    environment: EnvironmentProperties | None = None,
 ) -> None:
     """Render 60 FPS HTML5 live recipe simulation, Moving Pattern, and Water Film Analysis."""
     st.markdown(
@@ -437,8 +470,14 @@ def _render_live_preview_section(
         """,
         unsafe_allow_html=True,
     )
+    _, eff_env = resolve_physics_context(machine, environment=environment)
     base_key = json.dumps(
-        {"recipe": recipe.to_dict(), "machine": machine.to_dict(), "cfg": cfg.to_dict()},
+        {
+            "recipe": recipe.to_dict(),
+            "machine": machine.to_dict(),
+            "environment": eff_env.to_dict(),
+            "cfg": cfg.to_dict(),
+        },
         sort_keys=True,
     )
     fast_res = min(56, cfg.grid_resolution)
@@ -476,6 +515,7 @@ def _render_live_preview_section(
             session_id=session_id,
             force=True,
             preview_grid_resolution=sim_res,
+            environment=eff_env,
         )
     elif refresh_clicked:
         mgr.submit(
@@ -486,6 +526,7 @@ def _render_live_preview_section(
             session_id=session_id,
             force=True,
             preview_grid_resolution=fast_res,
+            environment=eff_env,
         )
     elif auto_update and mgr.get_cached(sim_key) is None and mgr.get_cached(fast_key) is None:
         mgr.submit(
@@ -496,6 +537,7 @@ def _render_live_preview_section(
             session_id=session_id,
             force=False,
             preview_grid_resolution=fast_res,
+            environment=eff_env,
         )
 
     cached_sim = mgr.get_cached_data(sim_key)
@@ -600,6 +642,7 @@ def _render_live_preview_section(
                     cfg,
                     preview_grid_resolution=fast_res,
                     trajectory_cache=get_unified_sim_manager().trajectory_cache,
+                    environment=eff_env,
                 )
             return bundle.with_film(film_data)
 
@@ -776,14 +819,33 @@ def _render_live_preview_section(
                 st.rerun()
 
 
-def _render_process_controls(idx: int, proc: Process, *, compact: bool, rev: int) -> None:
-    """Render process kinematics, spin, and fluid property controls."""
-    if compact:
-        p_c1, p_c2 = st.columns(2)
-        p_c3, p_c4 = st.columns(2)
-    else:
-        p_c1, p_c2, p_c3, p_c4 = st.columns(4)
+def _format_fluid_option(
+    fluid_name: str, library: PresetLibrary, fallback: FluidProperties
+) -> str:
+    """Format a Fluid dropdown label with temperature and etch status."""
+    raw_item = (
+        library.get_preset("fluid", fluid_name)
+        if fluid_name in library.list_preset_names("fluid")
+        else fallback
+    )
+    assert isinstance(raw_item, FluidProperties)
+    etch_tag = f"Etch {raw_item.etch_activity:g}" if raw_item.etch_activity > 0.0 else "Non-etch"
+    return f"{raw_item.name} ({raw_item.temperature_c:g}°C, {etch_tag})"
 
+
+def _render_process_controls(
+    idx: int,
+    proc: Process,
+    *,
+    compact: bool,
+    rev: int,
+    library: PresetLibrary | None = None,
+) -> None:
+    """Render process kinematics, fluid preset, and spin controls."""
+    del compact  # Unified compact 3-row layout fits both Arm and Dry Spin modes cleanly
+    lib = library or st.session_state.get("preset_library") or PresetLibrary()
+
+    p_c1, p_c2, p_c3 = st.columns(3, gap="small")
     with p_c1:
         proc.arm_id = st.selectbox(
             "Dispense Arm",
@@ -813,7 +875,25 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool, rev: int
                 key=f"dur_{rev}_{idx}",
             )
         )
-    with p_c4:
+
+    f_col, sfc_col = st.columns([1.6, 1.0], gap="small", vertical_alignment="bottom")
+    with f_col:
+        fluid_names = lib.list_preset_names("fluid")
+        fluid_options = (
+            fluid_names if proc.fluid.name in fluid_names else [proc.fluid.name, *fluid_names]
+        )
+        selected_fluid = st.selectbox(
+            "Fluid",
+            options=fluid_options,
+            index=fluid_options.index(proc.fluid.name),
+            format_func=lambda n: _format_fluid_option(n, lib, proc.fluid),
+            key=f"fpreset_{rev}_{idx}",
+        )
+        if selected_fluid in fluid_names and selected_fluid != proc.fluid.name:
+            chosen_fluid = lib.get_preset("fluid", selected_fluid)
+            assert isinstance(chosen_fluid, FluidProperties)
+            proc.fluid = chosen_fluid
+    with sfc_col:
         proc.start_from_center = st.checkbox(
             "Start from Center",
             value=proc.start_from_center,
@@ -821,7 +901,7 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool, rev: int
             key=f"sfc_{rev}_{idx}",
         )
 
-    s_c1, s_c2, s_c3 = st.columns(3)
+    s_c1, s_c2, s_c3 = st.columns(3, gap="small")
     with s_c1:
         spin_mode = st.selectbox(
             "Spin Mode",
@@ -864,110 +944,63 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool, rev: int
             )
         proc.spin_params = SpinParams(mode="Speed Ramp", start_rpm=sr_val, end_rpm=er_val)
 
-    st.markdown("**Fluid Properties**")
-    if compact:
-        p_sel, p_btn = st.columns([1.4, 1.0], vertical_alignment="bottom")
-    else:
-        p_sel, p_btn, _ = st.columns([1.2, 1.0, 2.8], vertical_alignment="bottom")
-    with p_sel:
-        fluid_options = ["DIW", "IPA", "DHF"]
-        fluid_idx = (
-            fluid_options.index(proc.fluid.name)
-            if proc.fluid.name in fluid_options
-            else 0
-        )
-        preset_choice = st.selectbox(
-            "Fluid",
-            options=fluid_options,
-            index=fluid_idx,
-            key=f"fpreset_{rev}_{idx}",
-        )
-    with p_btn:
-        if st.button("Apply", key=f"fapply_{rev}_{idx}"):
-            if preset_choice == "DIW":
-                proc.fluid = FluidProperties.diw()
-            elif preset_choice == "IPA":
-                proc.fluid = FluidProperties.ipa()
-            else:
-                proc.fluid = FluidProperties.dhf()
-            _sync_fluid_widget_keys(idx, proc.fluid, rev)
-            st.rerun()
 
-    if compact:
-        f_c1, f_c2, f_c3 = st.columns(3)
-        f_c4, f_c5, f_c6 = st.columns(3)
-    else:
-        f_c1, f_c2, f_c3, f_c4, f_c5, f_c6 = st.columns(6)
+def _render_preset_selector(
+    label: str,
+    category: PresetCategory,
+    library: PresetLibrary,
+    widget_key: str,
+    sync_key: str,
+) -> None:
+    """Render a preset selectbox synchronized bidirectionally with active session state."""
+    active_key = f"active_{category}"
+    names = library.list_preset_names(category)
+    active_item = st.session_state.get(active_key)
+    cur_name = getattr(active_item, "name", names[0])
+    options = names if cur_name in names else [cur_name, *names]
+    if st.session_state.get(sync_key) != cur_name:
+        st.session_state[widget_key] = cur_name
+        st.session_state[sync_key] = cur_name
+    elif st.session_state.get(widget_key) not in options:
+        st.session_state[widget_key] = cur_name
+    selected = st.selectbox(label, options=options, key=widget_key)
+    if selected in names and selected != cur_name:
+        apply_active_selection(
+            cast(MutableMapping[str, Any], st.session_state),
+            category,
+            library.get_preset(category, selected),
+        )
+        st.session_state[sync_key] = selected
 
-    with f_c1:
-        proc.fluid.viscosity_mpa_s = float(
-            st.number_input(
-                "Viscosity (mPa*s)",
-                min_value=0.1,
-                max_value=50.0,
-                value=float(proc.fluid.viscosity_mpa_s),
-                key=f"fvisc_{rev}_{idx}",
+
+def _render_active_setup_bar(recipe: Recipe, library: PresetLibrary, rev: int) -> None:
+    """Render the single-row Active Setup bar (Tool, Wafer, Environment, Spin Direction)."""
+    with st.container(key="active_setup_bar"):
+        c_tool, c_wafer, c_env, c_spin = st.columns([1.0, 1.4, 1.2, 0.8], gap="small")
+        with c_tool:
+            _render_preset_selector("Tool", "tool", library, "active_bar_tool", "_synced_active_tool")
+        with c_wafer:
+            _render_preset_selector("Wafer", "wafer", library, "active_bar_wafer", "_synced_active_wafer")
+        with c_env:
+            _render_preset_selector(
+                "Environment", "environment", library, "active_bar_env", "_synced_active_env"
             )
-        )
-    with f_c2:
-        proc.fluid.surface_tension_mn_m = float(
-            st.number_input(
-                "Surface Tension (mN/m)",
-                min_value=1.0,
-                max_value=120.0,
-                value=float(proc.fluid.surface_tension_mn_m),
-                key=f"fst_{rev}_{idx}",
+        with c_spin:
+            spin_dir_choice = st.selectbox(
+                "Spin Direction",
+                options=["ccw", "cw"],
+                index=0 if recipe.spin_dir != "cw" else 1,
+                key=f"spin_dir_{rev}",
             )
-        )
-    with f_c3:
-        proc.fluid.evaporation_rate_um_s = float(
-            st.number_input(
-                "Evaporation Rate (um/s)",
-                min_value=0.0,
-                max_value=100.0,
-                value=float(proc.fluid.evaporation_rate_um_s),
-                key=f"fevap_{rev}_{idx}",
-            )
-        )
-    with f_c4:
-        proc.fluid.density_kg_m3 = float(
-            st.number_input(
-                "Density (kg/m3)",
-                min_value=100.0,
-                max_value=3000.0,
-                value=float(proc.fluid.density_kg_m3),
-                key=f"fdens_{rev}_{idx}",
-            )
-        )
-    with f_c5:
-        proc.fluid.conductivity_s_m = float(
-            st.number_input(
-                "Conductivity (S/m)",
-                min_value=0.0,
-                max_value=10.0,
-                value=float(proc.fluid.conductivity_s_m),
-                format="%.2e",
-                key=f"fcond_{rev}_{idx}",
-            )
-        )
-    with f_c6:
-        proc.fluid.relative_permittivity = float(
-            st.number_input(
-                "Relative Permittivity",
-                min_value=1.0,
-                max_value=200.0,
-                value=float(proc.fluid.relative_permittivity),
-                key=f"feps_{rev}_{idx}",
-            )
-        )
+            recipe.spin_dir = "cw" if spin_dir_choice == "cw" else "ccw"
 
 
 def _render_recipe_editor_page() -> None:
     st.header("Recipe Editor")
 
     recipe: Recipe = st.session_state.recipe
-    machine: MachineConfig = st.session_state.machine_config
     cfg: SimConfig = st.session_state.sim_config
+    library: PresetLibrary = st.session_state.preset_library
     rev = int(st.session_state.get("recipe_editor_rev", 0))
     # Temporarily force dry wafer start (0.0 um) for all simulations.
     st.session_state.initial_film_um = 0.0
@@ -975,8 +1008,15 @@ def _render_recipe_editor_page() -> None:
     st.markdown(
         """
         <style>
+        .st-key-settings_row [data-testid="stExpander"] summary {
+            padding-top: 0.35rem !important;
+            padding-bottom: 0.35rem !important;
+        }
         .st-key-settings_row details[open] {
-            min-height: 205px;
+            min-height: 165px;
+        }
+        .st-key-active_setup_bar [data-testid="stElementContainer"] {
+            margin-bottom: 0.25rem !important;
         }
         .st-key-recipe_file_uploader [data-testid="stFileUploaderDropzoneInstructions"] {
             display: none !important;
@@ -1000,7 +1040,7 @@ def _render_recipe_editor_page() -> None:
     )
 
     with st.container(key="settings_row"):
-        col_ie, col_tool, col_rendor = st.columns(3, gap="small")
+        col_ie, col_render = st.columns(2, gap="small")
         with col_ie:
             with st.expander("Import / Export Recipe", expanded=False):
                 col_up, col_apply = st.columns(
@@ -1038,74 +1078,46 @@ def _render_recipe_editor_page() -> None:
                 with col_exp_btn:
                     export_slot = st.container()
 
-        with col_tool:
-            with st.expander("Tool Settings", expanded=False):
-                preset_options = ["EOS (250 mm/s)", "DNS (366 mm/s)", "Custom"]
-                current_idx = (
-                    0 if abs(machine.max_nozzle_speed_mms - 250.0) < 0.5 else
-                    1 if abs(machine.max_nozzle_speed_mms - 366.0) < 0.5 else 2
-                )
-                choice = st.selectbox(
-                    "Tool",
-                    preset_options,
-                    index=current_idx,
-                    key=f"machine_preset_{rev}",
-                )
-                if choice.startswith("EOS"):
-                    machine = MachineConfig.eos()
-                elif choice.startswith("DNS"):
-                    machine = MachineConfig.dns()
-                else:
-                    custom_spd = st.number_input(
-                        "Max Nozzle Speed (mm/s)",
-                        min_value=10.0,
-                        max_value=1000.0,
-                        value=float(machine.max_nozzle_speed_mms),
-                        key=f"custom_nozzle_spd_{rev}",
-                    )
-                    machine = machine.with_max_nozzle_speed(custom_spd, name="Custom")
-                st.session_state.machine_config = machine
-
-                spin_dir_choice = st.selectbox(
-                    "Spin Direction",
-                    options=["ccw", "cw"],
-                    index=0 if recipe.spin_dir == "ccw" else 1,
-                    key=f"spin_dir_{rev}",
-                )
-                recipe.spin_dir = "ccw" if spin_dir_choice == "ccw" else "cw"
-
-        with col_rendor:
+        with col_render:
             with st.expander("Render Settings", expanded=False):
-                cfg.grid_resolution = st.number_input(
-                    "Grid Resolution (N x N)",
-                    min_value=30,
-                    max_value=300,
-                    value=cfg.grid_resolution,
-                    step=10,
-                    key=f"grid_res_{rev}",
-                )
-                cfg.critical_dewetting_thickness_um = float(
-                    st.number_input(
-                        "Critical Dewetting Thickness (um)",
-                        min_value=0.05,
-                        max_value=50.0,
-                        value=float(cfg.critical_dewetting_thickness_um),
-                        step=0.5,
-                        key=f"h_crit_{rev}",
+                r_c1, r_c2, r_c3 = st.columns(3, gap="small")
+                with r_c1:
+                    cfg.grid_resolution = int(
+                        st.number_input(
+                            "Grid Resolution (N x N)",
+                            min_value=50,
+                            max_value=600,
+                            value=int(cfg.grid_resolution),
+                            step=10,
+                            key=f"grid_res_{rev}",
+                        )
                     )
-                )
-                cfg.edge_exclusion_mm = float(
-                    st.number_input(
-                        "Edge Exclusion (mm)",
-                        min_value=0.0,
-                        max_value=50.0,
-                        value=float(cfg.edge_exclusion_mm),
-                        step=0.5,
-                        key=f"edge_excl_{rev}",
-                        help="Outer radial margin excluded from uniformity/metrology statistics and marked on radial plots.",
+                with r_c2:
+                    cfg.output_fps = float(
+                        st.number_input(
+                            "Output FPS",
+                            min_value=1.0,
+                            max_value=240.0,
+                            value=float(cfg.output_fps),
+                            step=5.0,
+                            key=f"output_fps_{rev}",
+                        )
                     )
-                )
+                with r_c3:
+                    cfg.keyframe_fps = float(
+                        st.number_input(
+                            "Keyframe FPS",
+                            min_value=1.0,
+                            max_value=60.0,
+                            value=float(cfg.keyframe_fps),
+                            step=1.0,
+                            key=f"keyframe_fps_{rev}",
+                        )
+                    )
                 st.session_state.sim_config = cfg
+
+    _render_active_setup_bar(recipe, library, rev)
+    machine, env = _resolve_active_context()
 
     st.subheader(f"Process Flow ({len(recipe.processes)})")
     process_strip_slot = st.container()
@@ -1128,7 +1140,9 @@ def _render_recipe_editor_page() -> None:
             if proc.arm_id != 0:
                 left_col, right_col = st.columns([1.25, 1.0], gap="medium")
                 with left_col:
-                    _render_process_controls(selected_idx, proc, compact=True, rev=rev)
+                    _render_process_controls(
+                        selected_idx, proc, compact=True, rev=rev, library=library
+                    )
                 if proc.arm_id == 0:
                     st.rerun()
                 with right_col:
@@ -1144,7 +1158,9 @@ def _render_recipe_editor_page() -> None:
                         if apply_sweep_steps_update(proc, sweep_update):
                             st.rerun()
             else:
-                _render_process_controls(selected_idx, proc, compact=False, rev=rev)
+                _render_process_controls(
+                    selected_idx, proc, compact=False, rev=rev, library=library
+                )
                 if prev_arm_id == 0 and proc.arm_id != 0:
                     if not proc.steps:
                         proc.steps = [Step(pos=0.0, speed=0.0)]
@@ -1176,7 +1192,7 @@ def _render_recipe_editor_page() -> None:
             width="stretch",
         )
 
-    _render_live_preview_section(recipe, machine, cfg)
+    _render_live_preview_section(recipe, machine, cfg, env)
 
 
 def _render_etching_explorer_page() -> None:
@@ -1216,7 +1232,7 @@ def _render_por_comparison_page() -> None:
     st.header("POR Relative Comparison & 2D Diff Dashboard :gray[（待完成）]")
     mgr = get_job_manager()
     recipe: Recipe = st.session_state.recipe
-    machine: MachineConfig = st.session_state.machine_config
+    machine, _ = _resolve_active_context()
     cfg: SimConfig = st.session_state.sim_config
 
     with st.expander("Run or Load Recipes into Comparison Library", expanded=True):
@@ -1520,7 +1536,7 @@ def _render_autotuner_page() -> None:
 
     cfg: SimConfig = st.session_state.sim_config
     recipe: Recipe = st.session_state.recipe
-    machine: MachineConfig = st.session_state.machine_config
+    machine, active_env = _resolve_active_context()
     initial_film_um = float(st.session_state.initial_film_um)
     cal_mgr = get_calibration_manager()
 
@@ -1697,6 +1713,8 @@ def _render_autotuner_page() -> None:
                                 split=split_choice,
                                 weight=entry_weight,
                                 machine_config=entry_machine,
+                                wafer=entry_machine.wafer,
+                                environment=active_env,
                             )
                         )
                         st.success(f"Added `{entry_name}` ({len(r_arr)} pts, split={split_choice}).")
@@ -1713,6 +1731,8 @@ def _render_autotuner_page() -> None:
                     sim_config=cfg,
                     split=split_choice,
                     initial_film_thickness_um=initial_film_um,
+                    wafer=machine.wafer,
+                    environment=active_env,
                 )
                 st.session_state.cal_dataset.append(demo_entry)
                 st.rerun()
@@ -2136,7 +2156,7 @@ def _render_batch_export_page() -> None:
 
     cfg: SimConfig = st.session_state.sim_config
     recipe: Recipe = st.session_state.recipe
-    machine: MachineConfig = st.session_state.machine_config
+    machine, active_env = _resolve_active_context()
     initial_film_um = float(st.session_state.initial_film_um)
     batch_mgr = get_batch_manager()
     queue: list[BatchRecipeInput] = st.session_state.batch_queue
@@ -2170,6 +2190,7 @@ def _render_batch_export_page() -> None:
                     recipe=recipe,
                     machine_config=machine,
                     sim_config=cfg,
+                    environment=active_env,
                 )
             )
             st.rerun()
@@ -2270,6 +2291,7 @@ def _render_batch_export_page() -> None:
                 max_workers=max_workers,
                 initial_film_thickness_um=initial_film_um,
                 grid_resolution_override=grid_override,
+                environment=active_env,
             )
             st.session_state.batch_job_id = batch_mgr.submit_batch(
                 queue,
@@ -2370,6 +2392,22 @@ def _render_batch_export_page() -> None:
         )
 
 
+WORKSPACE_PAGES: list[str] = [
+    "Physics Setup",
+    "Recipe Editor",
+    "Etching Amount Explorer",
+    "PRE & Defect Map Explorer",
+    "Charging (KPFM) Explorer",
+    "POR Comparison & 2D Diff（待完成）",
+    "AutoTuner v2 (DOE Calibration)",
+    "Batch Export Console（待完成）",
+]
+
+
+def _render_physics_setup_page() -> None:
+    render_physics_setup_page(st)
+
+
 def main() -> None:
     st.set_page_config(page_title="EOS Simulator v2", layout="wide")
     _init_session_state()
@@ -2377,7 +2415,7 @@ def main() -> None:
     st.sidebar.markdown(
         """
         <style>
-        [data-testid="stSidebar"] [data-testid="stRadio"] div[role="radiogroup"] > label:nth-child(n+5) p {
+        [data-testid="stSidebar"] [data-testid="stRadio"] div[role="radiogroup"] > label:nth-child(n+6) p {
             color: #8b949e !important;
             opacity: 0.68 !important;
         }
@@ -2388,19 +2426,13 @@ def main() -> None:
     st.sidebar.title("EOS Simulator v2")
     page = st.sidebar.radio(
         "Workspace",
-        options=[
-            "Recipe Editor",
-            "Etching Amount Explorer",
-            "PRE & Defect Map Explorer",
-            "Charging (KPFM) Explorer",
-            "POR Comparison & 2D Diff（待完成）",
-            "AutoTuner v2 (DOE Calibration)",
-            "Batch Export Console（待完成）",
-        ],
-        index=0,
+        options=WORKSPACE_PAGES,
+        index=WORKSPACE_PAGES.index("Recipe Editor"),
     )
 
-    if page == "Recipe Editor":
+    if page == "Physics Setup":
+        _render_physics_setup_page()
+    elif page == "Recipe Editor":
         _render_recipe_editor_page()
     elif page == "Etching Amount Explorer":
         _render_etching_explorer_page()

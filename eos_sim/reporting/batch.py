@@ -13,7 +13,7 @@ from typing import Any, Callable, Literal, Sequence
 
 from eos_sim.core.config import SimConfig
 from eos_sim.core.jobs import JobLauncher, ThreadJobRecord, ThreadJobStore
-from eos_sim.core.models import MachineConfig, Recipe
+from eos_sim.core.models import EnvironmentProperties, MachineConfig, Recipe
 from eos_sim.core.recipe_io import load_recipe_bundle
 from eos_sim.physics.runner import SimulationResult
 from eos_sim.reporting.comparison import (
@@ -62,6 +62,7 @@ class BatchRecipeInput:
     recipe_path: Path | None = None
     machine_config: MachineConfig | None = None
     sim_config: SimConfig | None = None
+    environment: EnvironmentProperties | None = None
 
     def __post_init__(self) -> None:
         if self.recipe is None and self.recipe_path is None:
@@ -89,6 +90,7 @@ class BatchExportOptions:
     initial_film_thickness_um: float = 0.0
     initial_freshness: float = 0.0
     grid_resolution_override: int | None = None
+    environment: EnvironmentProperties | None = None
 
     def __post_init__(self) -> None:
         if self.max_workers < 1:
@@ -176,6 +178,8 @@ def simulate_and_export_recipe(
     sim_config: SimConfig,
     recipe_output_dir: Path,
     options: BatchExportOptions,
+    *,
+    environment: EnvironmentProperties | None = None,
 ) -> tuple[SimulationResult, dict[str, Path]]:
     """Simulate a single recipe and export all selected CSV, PNG, and streaming MP4 artifacts."""
     recipe_output_dir.mkdir(parents=True, exist_ok=True)
@@ -225,6 +229,7 @@ def simulate_and_export_recipe(
             initial_film_thickness_um=options.initial_film_thickness_um,
             initial_freshness=options.initial_freshness,
             record_keyframes=False,
+            environment=environment if environment is not None else options.environment,
         )
     )
 
@@ -309,6 +314,7 @@ def _run_batch_recipe_worker(
             sim_config=sim_cfg,
             recipe_output_dir=recipe_output_dir,
             options=options,
+            environment=item.environment if item.environment is not None else options.environment,
         )
         outcome = BatchRecipeOutcome(
             recipe_name=item.name,

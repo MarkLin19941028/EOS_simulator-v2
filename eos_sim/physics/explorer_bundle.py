@@ -20,7 +20,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfig
-from eos_sim.core.models import MachineConfig, Recipe
+from eos_sim.core.models import EnvironmentProperties, MachineConfig, Recipe, resolve_physics_context
 from eos_sim.physics.charging import ChargingResult
 from eos_sim.physics.etching import EtchingResult
 from eos_sim.physics.pre import PREResult
@@ -703,13 +703,16 @@ def compute_explorer_cache_key(
     *,
     grid_resolution: int,
     initial_film_thickness_um: float = 0.0,
+    environment: EnvironmentProperties | None = None,
 ) -> str:
     """Compute a deterministic cache key for a module + mode + full SimConfig."""
+    eff_machine, eff_env = resolve_physics_context(machine_config, environment=environment)
     payload = {
         "module_name": module_name,
         "mode": mode,
         "recipe": recipe.to_dict(),
-        "machine": machine_config.to_dict(),
+        "machine": eff_machine.to_dict(),
+        "environment": eff_env.to_dict(),
         "sim_config": sim_config.to_dict(),
         "grid_resolution": grid_resolution,
         "initial_film_thickness_um": initial_film_thickness_um,
@@ -852,6 +855,7 @@ class UnifiedSimulationManager:
         *,
         grid_resolution: int,
         initial_film_thickness_um: float = 0.0,
+        environment: EnvironmentProperties | None = None,
     ) -> bool:
         """Return True when the Liquid trajectory for these parameters is already cached."""
         lkey = compute_liquid_cache_key(
@@ -860,6 +864,7 @@ class UnifiedSimulationManager:
             sim_config,
             grid_resolution=grid_resolution,
             initial_film_thickness_um=initial_film_thickness_um,
+            environment=environment,
         )
         return self.trajectory_cache.get(lkey) is not None
 
@@ -886,11 +891,17 @@ class UnifiedSimulationManager:
         initial_film_thickness_um: float = 0.0,
         session_id: str = "default",
         force: bool = False,
+        environment: EnvironmentProperties | None = None,
     ) -> None:
         """Submit an asynchronous explorer Preview or Full Simulation task."""
         rec_copy = Recipe.from_dict(recipe.to_dict())
         mach_copy = MachineConfig.from_dict(machine_config.to_dict())
         cfg_copy = SimConfig.from_dict(sim_config.to_dict())
+        env_copy = (
+            EnvironmentProperties.from_dict(environment.to_dict())
+            if environment is not None
+            else None
+        )
         eff_res = max(24, min(grid_resolution, cfg_copy.grid_resolution))
 
         with self._lock:
@@ -935,6 +946,7 @@ class UnifiedSimulationManager:
                     cfg_copy,
                     grid_resolution=eff_res,
                     initial_film_thickness_um=initial_film_thickness_um,
+                    environment=env_copy,
                 )
                 cache_hit = self.trajectory_cache.get(lkey) is not None
 
@@ -958,6 +970,7 @@ class UnifiedSimulationManager:
                         grid_resolution=eff_res,
                         initial_film_thickness_um=initial_film_thickness_um,
                         cancel_event=cancel_ev,
+                        environment=env_copy,
                     )
                 else:
                     _update_stage(f"Computing Liquid Film ({eff_res}×{eff_res})", 0.0)
@@ -972,6 +985,7 @@ class UnifiedSimulationManager:
                             f"Computing Liquid Film ({eff_res}×{eff_res})",
                             0.75 * p,
                         ),
+                        environment=env_copy,
                     )
 
                 if traj is None or cancel_ev.is_set():

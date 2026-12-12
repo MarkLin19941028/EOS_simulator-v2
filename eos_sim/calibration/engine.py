@@ -387,6 +387,8 @@ def build_synthetic_dataset_entry(
     scale_factor: float = 1.25,
     grid_resolution: int = 40,
     initial_film_thickness_um: float = 0.0,
+    wafer: WaferGeometry | None = None,
+    environment: EnvironmentProperties | None = None,
 ) -> CalibrationDatasetEntry:
     """Simulate a quick synthetic radial curve entry for interactive DOE testing."""
     demo_cfg = replace(
@@ -399,6 +401,8 @@ def build_synthetic_dataset_entry(
         target=target,
         dt_macro_s=None,
         initial_film_thickness_um=initial_film_thickness_um,
+        wafer=wafer,
+        environment=environment,
     )
     valid = np.isfinite(profile.mean)
     return CalibrationDatasetEntry(
@@ -410,6 +414,8 @@ def build_synthetic_dataset_entry(
         weight=weight,
         machine_config=machine_config,
         target=target,
+        wafer=wafer,
+        environment=environment,
     )
 
 

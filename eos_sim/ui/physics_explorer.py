@@ -13,7 +13,12 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from eos_sim.core.config import PARAMETER_REGISTRY, SimConfig
-from eos_sim.core.models import MachineConfig, Recipe
+from eos_sim.core.models import (
+    EnvironmentProperties,
+    MachineConfig,
+    Recipe,
+    resolve_physics_context,
+)
 from eos_sim.physics.charging import ChargingResult
 from eos_sim.physics.etching import EtchingResult
 from eos_sim.physics.explorer_bundle import (
@@ -612,7 +617,12 @@ def render_physics_explorer(
     mod = spec.module_name
     st.header(spec.header)
     recipe: Recipe = st.session_state.recipe
-    machine: MachineConfig = st.session_state.machine_config
+    raw_machine: MachineConfig = st.session_state.machine_config
+    active_wafer = st.session_state.get("active_wafer")
+    active_env: EnvironmentProperties | None = st.session_state.get("active_environment")
+    machine, env = resolve_physics_context(
+        raw_machine, wafer=active_wafer, environment=active_env
+    )
     cfg: SimConfig = st.session_state.sim_config
     init_film_um = float(st.session_state.get("initial_film_um", 0.0))
     session_id = str(st.session_state.get("live_preview_session_id", "default"))
@@ -634,6 +644,7 @@ def render_physics_explorer(
         cfg,
         grid_resolution=fast_res,
         initial_film_thickness_um=init_film_um,
+        environment=env,
     )
     sim_key = compute_explorer_cache_key(
         mod,
@@ -643,6 +654,7 @@ def render_physics_explorer(
         cfg,
         grid_resolution=sim_res,
         initial_film_thickness_um=init_film_um,
+        environment=env,
     )
 
     btn_prev_key = f"btn_{mod}_refresh_preview"
@@ -712,6 +724,7 @@ def render_physics_explorer(
             initial_film_thickness_um=init_film_um,
             session_id=session_id,
             force=True,
+            environment=env,
         )
     elif refresh_clicked:
         unified_mgr.submit_explorer(
@@ -725,6 +738,7 @@ def render_physics_explorer(
             initial_film_thickness_um=init_film_um,
             session_id=session_id,
             force=True,
+            environment=env,
         )
 
     cached_sim = unified_mgr.get_cached_explorer(sim_key)
@@ -792,6 +806,7 @@ def render_physics_explorer(
                 cfg,
                 grid_resolution=sim_res,
                 initial_film_thickness_um=init_film_um,
+                environment=env,
             )
             has_fast_liq = unified_mgr.has_liquid_cache(
                 recipe,
@@ -799,6 +814,7 @@ def render_physics_explorer(
                 cfg,
                 grid_resolution=fast_res,
                 initial_film_thickness_um=init_film_um,
+                environment=env,
             )
             if has_sim_liq or has_fast_liq:
                 st.caption(

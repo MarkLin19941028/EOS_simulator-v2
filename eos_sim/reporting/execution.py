@@ -11,7 +11,7 @@ from typing import Any
 
 from eos_sim.core.config import SimConfig
 from eos_sim.core.kinematics import build_kinematics_timeline
-from eos_sim.core.models import MachineConfig, Recipe
+from eos_sim.core.models import EnvironmentProperties, MachineConfig, Recipe
 from eos_sim.physics.runner import (
     CoupledPhysicsModule,
     FilmKeyframe,
@@ -58,6 +58,7 @@ class SimulationRunSpec:
     enabled_modules: tuple[str, ...] = ()
     extra_modules: tuple[CoupledPhysicsModule, ...] = ()
     video: VideoOutputSpec = field(default_factory=VideoOutputSpec)
+    environment: EnvironmentProperties | None = None
     dt_macro_s: float | None = None
     initial_film_thickness_um: float = 0.0
     initial_freshness: float = 0.0
@@ -159,4 +160,5 @@ def execute_simulation(spec: SimulationRunSpec) -> SimulationResult:
             frame_callback=_on_frame if need_callback else None,
             record_keyframes=spec.record_keyframes,
             track_chemistry=effective_track_chemistry,
+            environment=spec.environment,
         )
