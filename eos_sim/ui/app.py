@@ -545,7 +545,7 @@ def _render_live_preview_section(
     cached_fast = mgr.get_cached_data(fast_key)
     cached_film = cached_sim if cached_sim is not None else cached_fast
 
-    @st.fragment(run_every="0.5s")
+    @st.fragment(run_every="0.25s")
     def _poll_live_preview_film() -> None:
         sim_st = mgr.status(sim_key, session_id=session_id)
         fast_st = mgr.status(fast_key, session_id=session_id)
@@ -555,14 +555,14 @@ def _render_live_preview_section(
                 text=f"Simulating {sim_res}×{sim_res} ({int(sim_st.progress * 100)}%)...",
             )
         elif sim_st.state == PreviewJobState.READY and sim_st.data is not None and cached_sim is None:
-            st.rerun()
+            st.rerun(scope="app")
         elif fast_st.state == PreviewJobState.RUNNING:
             st.progress(
                 max(0.0, min(1.0, fast_st.progress)),
                 text=f"Preview {fast_res}×{fast_res} ({int(fast_st.progress * 100)}%)...",
             )
         elif fast_st.state == PreviewJobState.READY and fast_st.data is not None and cached_film is None:
-            st.rerun()
+            st.rerun(scope="app")
         elif sim_st.state == PreviewJobState.ERROR:
             st.warning(f"Simulation error: {sim_st.error}")
         elif fast_st.state == PreviewJobState.ERROR:
@@ -845,8 +845,9 @@ def _render_process_controls(
     """Render process kinematics, fluid preset, and spin controls."""
     lib = library or st.session_state.get("preset_library") or PresetLibrary()
 
-    p_c1, p_c2, p_c3 = st.columns(3, gap="small")
-    with p_c1:
+    # Row 1: Dispense Arm | Fluid | Flow Rate
+    r1_c1, r1_c2, r1_c3 = st.columns([0.95, 1.35, 1.0], gap="small")
+    with r1_c1:
         proc.arm_id = st.selectbox(
             "Dispense Arm",
             options=[0, 1, 2, 3],
@@ -854,30 +855,7 @@ def _render_process_controls(
             format_func=lambda a: "None (Dry Spin)" if a == 0 else f"Arm {a}",
             key=f"arm_{rev}_{idx}",
         )
-    with p_c2:
-        proc.flow_rate_ml_min = float(
-            st.number_input(
-                "Flow Rate (mL/min)",
-                min_value=0.0,
-                max_value=5000.0,
-                value=float(proc.flow_rate_ml_min if proc.arm_id != 0 else 0.0),
-                disabled=(proc.arm_id == 0),
-                key=f"flow_{rev}_{idx}",
-            )
-        )
-    with p_c3:
-        proc.total_duration_s = float(
-            st.number_input(
-                "Process Time (s)",
-                min_value=0.1,
-                max_value=300.0,
-                value=float(proc.total_duration_s),
-                key=f"dur_{rev}_{idx}",
-            )
-        )
-
-    f_col, sfc_col = st.columns([1.6, 1.0], gap="small", vertical_alignment="bottom")
-    with f_col:
+    with r1_c2:
         fluid_names = lib.list_preset_names("fluid")
         fluid_options = (
             fluid_names if proc.fluid.name in fluid_names else [proc.fluid.name, *fluid_names]
@@ -893,16 +871,21 @@ def _render_process_controls(
             chosen_fluid = lib.get_preset("fluid", selected_fluid)
             assert isinstance(chosen_fluid, FluidProperties)
             proc.fluid = chosen_fluid
-    with sfc_col:
-        proc.start_from_center = st.checkbox(
-            "Start from Center",
-            value=proc.start_from_center,
-            disabled=(proc.arm_id == 0),
-            key=f"sfc_{rev}_{idx}",
+    with r1_c3:
+        proc.flow_rate_ml_min = float(
+            st.number_input(
+                "Flow Rate (mL/min)",
+                min_value=0.0,
+                max_value=5000.0,
+                value=float(proc.flow_rate_ml_min if proc.arm_id != 0 else 0.0),
+                disabled=(proc.arm_id == 0),
+                key=f"flow_{rev}_{idx}",
+            )
         )
 
-    s_c1, s_c2, s_c3 = st.columns(3, gap="small")
-    with s_c1:
+    # Row 2: Spin Mode | RPM (or Start RPM / End RPM), aligned with Row 1 columns
+    r2_c1, r2_c2, r2_c3 = st.columns([0.95, 1.35, 1.0], gap="small")
+    with r2_c1:
         spin_mode = st.selectbox(
             "Spin Mode",
             options=["Simple", "Speed Ramp"],
@@ -910,7 +893,7 @@ def _render_process_controls(
             key=f"spin_mode_{rev}_{idx}",
         )
     if spin_mode == "Simple":
-        with s_c2:
+        with r2_c2:
             rpm_val = float(
                 st.number_input(
                     "RPM",
@@ -922,7 +905,7 @@ def _render_process_controls(
             )
         proc.spin_params = SpinParams(mode="Simple", rpm=rpm_val)
     else:
-        with s_c2:
+        with r2_c2:
             sr_val = float(
                 st.number_input(
                     "Start RPM",
@@ -932,7 +915,7 @@ def _render_process_controls(
                     key=f"srpm_{rev}_{idx}",
                 )
             )
-        with s_c3:
+        with r2_c3:
             er_val = float(
                 st.number_input(
                     "End RPM",
@@ -943,6 +926,19 @@ def _render_process_controls(
                 )
             )
         proc.spin_params = SpinParams(mode="Speed Ramp", start_rpm=sr_val, end_rpm=er_val)
+
+    # Row 3: Process Time, aligned with Dispense Arm / Spin Mode
+    r3_c1, _, _ = st.columns([0.95, 1.35, 1.0], gap="small")
+    with r3_c1:
+        proc.total_duration_s = float(
+            st.number_input(
+                "Process Time (s)",
+                min_value=0.1,
+                max_value=300.0,
+                value=float(proc.total_duration_s),
+                key=f"dur_{rev}_{idx}",
+            )
+        )
 
 
 def _render_preset_selector(
@@ -1033,6 +1029,43 @@ def _render_recipe_editor_page() -> None:
             content: "Import";
             font-size: 0.875rem;
             line-height: 1.4;
+        }
+        .st-key-arm_profile_header {
+            margin-bottom: -0.75rem !important;
+        }
+        .st-key-arm_profile_header [data-testid="stElementContainer"] {
+            margin-bottom: 0 !important;
+        }
+        .st-key-arm_profile_header .arm-profile-label {
+            font-size: 0.875rem;
+            font-weight: 400;
+            line-height: 1.6;
+            min-height: 1.5rem;
+            display: flex;
+            align-items: center;
+            white-space: nowrap;
+            margin: 0;
+        }
+        .st-key-arm_profile_header [data-testid="stCheckbox"] {
+            min-height: 1.5rem !important;
+            height: 1.5rem !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            display: flex !important;
+            align-items: center !important;
+            transform: translateY(-2px);
+        }
+        .st-key-arm_profile_header [data-testid="stCheckbox"] label {
+            min-height: 1.5rem !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            display: flex !important;
+            align-items: center !important;
+        }
+        .st-key-arm_profile_header [data-testid="stCheckbox"] p {
+            margin: 0 !important;
+            line-height: 1.6 !important;
+            font-size: 0.875rem !important;
         }
         </style>
         """,
@@ -1138,7 +1171,7 @@ def _render_recipe_editor_page() -> None:
         ):
             prev_arm_id = proc.arm_id
             if proc.arm_id != 0:
-                left_col, right_col = st.columns([1.25, 1.0], gap="medium")
+                left_col, right_col = st.columns([1.0, 1.55], gap="medium")
                 with left_col:
                     _render_process_controls(
                         selected_idx, proc, rev=rev, library=library
@@ -1146,7 +1179,19 @@ def _render_recipe_editor_page() -> None:
                 if proc.arm_id == 0:
                     st.rerun()
                 with right_col:
-                    st.markdown("**Arm Profile**")
+                    with st.container(key="arm_profile_header"):
+                        ap_c1, ap_c2 = st.columns([0.24, 1.0], gap="small", vertical_alignment="top")
+                        with ap_c1:
+                            st.markdown(
+                                '<div class="arm-profile-label">Arm Profile</div>',
+                                unsafe_allow_html=True,
+                            )
+                        with ap_c2:
+                            proc.start_from_center = st.checkbox(
+                                "Start from Center",
+                                value=proc.start_from_center,
+                                key=f"sfc_{rev}_{selected_idx}",
+                            )
                     sweep_update = render_sweep_steps_editor(
                         proc.steps,
                         selected_idx,

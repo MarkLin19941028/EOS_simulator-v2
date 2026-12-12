@@ -23,7 +23,10 @@ from eos_sim.core.models import (
     clone_environment,
     resolve_physics_context,
 )
-from eos_sim.physics.film_solver import ContinuumFilmSolver
+from eos_sim.physics.film_solver import (
+    ContinuumFilmSolver,
+    resolve_critical_dewetting_thickness_m,
+)
 from eos_sim.physics.radial import RadialBinner, WaferGrid, build_wafer_grid
 from eos_sim.physics.runner import FluidSICache, step_film_interval
 
@@ -374,7 +377,12 @@ def build_preview_film_data_from_trajectory(
         interval_mm=max(1e-6, float(sim_config.report_interval_mm)),
         edge_exclusion_mm=0.0,
     )
-    h_crit_um = float(sim_config.critical_dewetting_thickness_um)
+    h_crit_um = (
+        resolve_critical_dewetting_thickness_m(
+            sim_config.to_si(), trajectory.wafer.to_si()
+        )
+        * 1.0e6
+    )
     edge_excl_mm = max(0.0, float(sim_config.edge_exclusion_mm))
     valid_mask = grid.wafer_mask & (
         grid.r_m <= max(0.0, grid.wafer_radius_m - edge_excl_mm * 1.0e-3)
@@ -536,7 +544,12 @@ def _compute_preview_film_data(
         interval_mm=max(1e-6, float(sim_config.report_interval_mm)),
         edge_exclusion_mm=0.0,
     )
-    h_crit_um = float(sim_config.critical_dewetting_thickness_um)
+    h_crit_um = (
+        resolve_critical_dewetting_thickness_m(
+            cfg_si, machine_si.wafer
+        )
+        * 1.0e6
+    )
     edge_excl_mm = max(0.0, float(sim_config.edge_exclusion_mm))
     valid_mask = grid.wafer_mask & (
         grid.r_m <= max(0.0, grid.wafer_radius_m - edge_excl_mm * 1.0e-3)
@@ -1182,6 +1195,12 @@ def build_live_preview_bundle(
     else:
         resolved_film = None
 
+    resolved_h_crit_um = (
+        resolve_critical_dewetting_thickness_m(
+            sim_config.to_si(), machine.wafer.to_si()
+        )
+        * 1.0e6
+    )
     return LivePreviewBundle(
         recipe_name=recipe.name,
         spin_dir=recipe.spin_dir,
@@ -1191,6 +1210,7 @@ def build_live_preview_bundle(
             "notch_depth_mm": float(machine.wafer.notch_depth_mm),
             "notch_half_width_mm": float(machine.wafer.notch_half_width_mm),
             "nozzle_impact_radius_mm": float(sim_config.nozzle_impact_radius_mm),
+            "h_crit_um": round(float(resolved_h_crit_um), 4),
         },
         arms=tuple(
             {

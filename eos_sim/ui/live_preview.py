@@ -382,7 +382,8 @@ function initLivePreview(rootEl, DATA, opts) {
   const filmTimes = (FILM && Array.isArray(FILM.times)) ? FILM.times : [];
   const filmAngs = (FILM && Array.isArray(FILM.angs)) ? FILM.angs : [];
   const filmVmaxUm = FILM ? Math.max(1.0, Number(FILM.vmax_um || 10.0)) : 10.0;
-  const filmHCritUm = (FILM && FILM.h_crit_um !== undefined && FILM.h_crit_um !== null) ? Number(FILM.h_crit_um) : 3.0;
+  const waferHCritUm = (DATA && DATA.wafer && DATA.wafer.h_crit_um !== undefined && DATA.wafer.h_crit_um !== null) ? Number(DATA.wafer.h_crit_um) : 3.0;
+  const filmHCritUm = (FILM && FILM.h_crit_um !== undefined && FILM.h_crit_um !== null) ? Number(FILM.h_crit_um) : waferHCritUm;
   const finalCov = (F.cov && F.cov.length > 0) ? Number(F.cov[F.cov.length - 1] || 0) : 0.0;
   const filmWetArr = (FILM && Array.isArray(FILM.wet_coverage_pct)) ? FILM.wet_coverage_pct : [];
   const filmMinArr = (FILM && Array.isArray(FILM.min_thickness_um)) ? FILM.min_thickness_um : [];

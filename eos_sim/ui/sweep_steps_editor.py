@@ -32,7 +32,23 @@ _EDITOR_CSS = """
     user-select: none;
 }
 
+.sweep-content {
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+    gap: 10px;
+    width: 100%;
+}
+
+@media (max-width: 620px) {
+    .sweep-content {
+        flex-direction: column;
+    }
+}
+
 .chart-card {
+    flex: 1.25 1 0;
+    min-width: 0;
     background: var(--st-secondary-background-color, #111622);
     border: 1px solid rgba(148, 163, 184, 0.24);
     border-radius: 10px;
@@ -48,7 +64,7 @@ _EDITOR_CSS = """
 }
 
 .chart-title {
-    font-size: 13px;
+    font-size: 15px;
     font-weight: 700;
     color: var(--st-text-color, #f8fafc);
 }
@@ -90,12 +106,12 @@ _EDITOR_CSS = """
 
 .axis-tick {
     fill: rgba(203, 213, 225, 0.72);
-    font-size: 10px;
+    font-size: 13px;
 }
 
 .axis-label {
     fill: rgba(226, 232, 240, 0.85);
-    font-size: 11px;
+    font-size: 14px;
     font-weight: 600;
 }
 
@@ -142,7 +158,7 @@ _EDITOR_CSS = """
 
 .pt-label {
     fill: #f8fafc;
-    font-size: 10px;
+    font-size: 13px;
     font-weight: 700;
     text-anchor: middle;
     pointer-events: none;
@@ -184,6 +200,8 @@ _EDITOR_CSS = """
 }
 
 .table-card {
+    flex: 0.95 1 0;
+    min-width: 220px;
     background: var(--st-secondary-background-color, #111622);
     border: 1px solid rgba(148, 163, 184, 0.24);
     border-radius: 10px;
@@ -207,12 +225,12 @@ _EDITOR_CSS = """
 }
 
 .steps-table th.col-del {
-    width: 36px;
+    width: 30px;
     text-align: center;
 }
 
 .steps-table th.col-idx {
-    width: 34px;
+    width: 28px;
     text-align: center;
 }
 
@@ -371,11 +389,11 @@ export default function(component) {
 
     const SVG_NS = "http://www.w3.org/2000/svg";
     const VB_W = 560;
-    const VB_H = 216;
-    const PAD_L = 44;
+    const VB_H = 224;
+    const PAD_L = 50;
     const PAD_R = 16;
-    const PAD_T = 14;
-    const PAD_B = 34;
+    const PAD_T = 18;
+    const PAD_B = 40;
     const PLOT_W = VB_W - PAD_L - PAD_R;
     const PLOT_H = VB_H - PAD_T - PAD_B;
 
@@ -435,6 +453,10 @@ export default function(component) {
     }
 
     root.replaceChildren();
+
+    const contentRow = document.createElement("div");
+    contentRow.className = "sweep-content";
+    root.appendChild(contentRow);
 
     // Chart Card
     const chartCard = document.createElement("div");
@@ -497,7 +519,7 @@ export default function(component) {
         const tick = createSvgEl("text", {
             class: "axis-tick",
             x: x,
-            y: PAD_T + PLOT_H + 14,
+            y: PAD_T + PLOT_H + 16,
             "text-anchor": "middle",
         });
         tick.textContent = String(pos);
@@ -529,7 +551,6 @@ export default function(component) {
     const pointsLayer = createSvgEl("g", {});
     svg.appendChild(pointsLayer);
     chartCard.appendChild(svg);
-    root.appendChild(chartCard);
 
     // Validation banner
     const valMsg = document.createElement("div");
@@ -628,7 +649,8 @@ export default function(component) {
 
     footer.appendChild(addBtn);
     tableCard.appendChild(footer);
-    root.appendChild(tableCard);
+    contentRow.appendChild(tableCard);
+    contentRow.appendChild(chartCard);
 
     let pointRefs = [];
     let rowRefs = [];

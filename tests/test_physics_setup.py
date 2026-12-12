@@ -204,6 +204,89 @@ class TestPageRegistryAndRender:
         assert not at.exception
         assert [t.label for t in at.tabs] == ["Wafer", "Fluid", "Tool", "Environment"]
 
+    def test_physics_setup_buttons_do_not_raise_widget_state_exception(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        at = AppTest.from_function(_physics_setup_script, default_timeout=30)
+        at.run()
+        assert not at.exception
+
+        # Click "+ New" on the Wafer tab -> appends _1
+        base_name = at.tabs[0].selectbox[0].value
+        at.tabs[0].button[0].click().run()
+        assert not at.exception
+        assert at.tabs[0].selectbox[0].value == f"{base_name}_1"
+
+        # Click "Save" without changing name -> auto-renames to avoid overwrite
+        at.tabs[0].button[1].click().run()
+        assert not at.exception
+        assert at.tabs[0].selectbox[0].value == f"{base_name}_1_1"
+
+        # Click "Delete" on the newly created Wafer preset
+        at.tabs[0].button[2].click().run()
+        assert not at.exception
+
+        # Check "Confirm reset" and click "Reset to Original Presets"
+        at.tabs[0].checkbox[0].check().run()
+        at.tabs[0].button[3].click().run()
+        assert not at.exception
+        assert at.tabs[0].checkbox[0].value is False
+
+    def test_live_preview_bundle_updates_h_crit_um_with_wafer(self) -> None:
+        from eos_sim.core import MachineConfig, Process, Recipe, SimConfig, SpinParams, Step, WaferGeometry
+        from eos_sim.physics.preview import build_live_preview_bundle
+
+        recipe = Recipe(
+            name="test",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1000.0,
+                    total_duration_s=1.0,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=-50.0, speed=50.0), Step(pos=50.0, speed=50.0)],
+                )
+            ],
+        )
+        cfg = SimConfig()
+        m_hydrophilic = MachineConfig.eos()
+        m_hydrophobic = MachineConfig(
+            name="EOS",
+            wafer=WaferGeometry(name="Bare Si", contact_angle_deg=75.0),
+        )
+
+        b1 = build_live_preview_bundle(recipe, m_hydrophilic, cfg, include_film=False)
+        b2 = build_live_preview_bundle(recipe, m_hydrophobic, cfg, include_film=False)
+
+        assert b2.wafer["h_crit_um"] > b1.wafer["h_crit_um"]
+        assert b1.wafer["h_crit_um"] != pytest.approx(3.0)
+
+    def test_physics_setup_inputs_and_readouts_have_help_tooltips(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        at = AppTest.from_function(_physics_setup_script, default_timeout=30)
+        at.run()
+        assert not at.exception
+
+        for tab in at.tabs:
+            for sb in tab.selectbox:
+                assert sb.help, f"Missing help on selectbox {sb.label}"
+            for ti in tab.text_input:
+                assert ti.help, f"Missing help on text_input {ti.label}"
+            for ni in tab.number_input:
+                assert ni.help, f"Missing help on number_input {ni.label}"
+            for cb in tab.checkbox:
+                assert cb.help, f"Missing help on checkbox {cb.label}"
+            for mt in tab.metric:
+                assert mt.help, f"Missing help on metric {mt.label}"
+
 
 def _physics_setup_script() -> None:
     from eos_sim.ui.app import _init_session_state, _render_physics_setup_page
