@@ -70,7 +70,7 @@ class PREResult:
 def _coord_to_grid_idx(
     coord_m: float, wafer_radius_m: float, inv_dx: float, n_grid: int
 ) -> int:
-    idx = int(math.floor((coord_m + wafer_radius_m) * inv_dx))
+    idx = math.floor((coord_m + wafer_radius_m) * inv_dx)
     if idx < 0:
         return 0
     if idx >= n_grid:
@@ -273,11 +273,11 @@ class PREModule:
         )
 
     def _init_particles(self, grid: WaferGrid, sim_config_si: SimConfigSI) -> None:
-        self._seed = int(sim_config_si.pre_seed)
+        self._seed = sim_config_si.pre_seed
         rng = np.random.default_rng(self._seed)
         self._rng = rng
 
-        count = int(sim_config_si.pre_defect_count)
+        count = sim_config_si.pre_defect_count
         phis = rng.uniform(0.0, 2.0 * math.pi, size=count)
         radii_m = grid.wafer_radius_m * np.sqrt(rng.uniform(0.0, 1.0, size=count))
         self._px_m = (radii_m * np.cos(phis)).astype(np.float64)
@@ -367,8 +367,7 @@ class PREModule:
         surface_tension_factor = math.sqrt(_REF_SURFACE_TENSION_MN_M / max(st_mn_m, 1.0))
 
         u_rand = self._rng.random((self._state.shape[0],))
-        removed = int(
-            _update_defects_kernel(
+        removed = _update_defects_kernel(
                 self._px_m,
                 self._py_m,
                 self._adhesion_resistance,
@@ -386,7 +385,6 @@ class PREModule:
                 sim_config_si.pre_trans_sensitivity,
                 sim_config_si.pre_redep_coeff,
                 surface_tension_factor,
-            )
         )
         self._removed_count = removed
         total_n = self._state.shape[0]

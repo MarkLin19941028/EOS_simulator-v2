@@ -184,7 +184,7 @@ def simulate_and_export_recipe(
     """Simulate a single recipe and export all selected CSV, PNG, and streaming MP4 artifacts."""
     recipe_output_dir.mkdir(parents=True, exist_ok=True)
     effective_cfg = (
-        replace(sim_config, grid_resolution=int(options.grid_resolution_override))
+        replace(sim_config, grid_resolution=options.grid_resolution_override)
         if options.grid_resolution_override is not None
         else sim_config
     )

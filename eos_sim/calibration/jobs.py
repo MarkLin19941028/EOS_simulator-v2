@@ -117,9 +117,9 @@ class CalibrationJobManager:
             for p in effective_params
         )
         planned_total = (
-            (int(upstream_trials) + int(n_trials))
+            (upstream_trials + n_trials)
             if (hierarchical and upstream_trials is not None and has_stage1 and has_stage2)
-            else int(n_trials)
+            else n_trials
         )
         meta = _CalibrationJobMeta(job_kind="calibration", total_trials=planned_total)
 

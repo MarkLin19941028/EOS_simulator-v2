@@ -623,7 +623,7 @@ class SimConfig:
     def to_si(self) -> SimConfigSI:
         """Convert engineering-unit parameters to internal SI units."""
         return SimConfigSI(
-            grid_resolution=int(self.grid_resolution),
+            grid_resolution=self.grid_resolution,
             cfl_max=float(self.cfl_max),
             output_fps=float(self.output_fps),
             keyframe_fps=float(self.keyframe_fps),
@@ -648,11 +648,11 @@ class SimConfig:
             pre_grid_size_m=mm_to_m(self.pre_grid_size_mm),
             pre_q_ref_m3_s=ml_per_min_to_m3_per_s(self.pre_q_ref_ml_min),
             pre_gamma_base_per_m=per_mm_to_per_m(self.pre_gamma_base),
-            pre_defect_count=int(self.pre_defect_count),
+            pre_defect_count=self.pre_defect_count,
             pre_defect_cali=float(self.pre_defect_cali),
             pre_trans_sensitivity=float(self.pre_trans_sensitivity),
             pre_redep_coeff=float(self.pre_redep_coeff),
-            pre_seed=int(self.pre_seed),
+            pre_seed=self.pre_seed,
             charging_efficiency=float(self.charging_efficiency),
             charging_rpm_factor=float(self.charging_rpm_factor),
             surface_diffusion_coeff=float(self.surface_diffusion_coeff),
@@ -660,8 +660,8 @@ class SimConfig:
             charging_spray_radius_m=mm_to_m(self.charging_spray_radius_mm),
             charging_base_spin_decay_per_s=float(self.charging_base_spin_decay_per_s),
             kpfm_capacitance=float(self.kpfm_capacitance),
-            critical_dewetting_override=bool(self.critical_dewetting_override),
-            edge_exclusion_override=bool(self.edge_exclusion_override),
+            critical_dewetting_override=self.critical_dewetting_override,
+            edge_exclusion_override=self.edge_exclusion_override,
         )
 
     def to_dict(self) -> dict[str, Any]:

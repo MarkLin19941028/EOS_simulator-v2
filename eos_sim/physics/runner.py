@@ -424,7 +424,7 @@ def run_simulation(
     next_log_t = cfg.report_log_interval_s
 
     dry_tracker = _DryOutTracker(cfg.dry_out_threshold_pct, film_0.wet_coverage_pct, kin_0)
-    effective_track_chemistry = bool(
+    effective_track_chemistry = (
         track_chemistry or any(getattr(m, "name", "") == "etching" for m in (modules or ()))
     )
 

@@ -787,4 +787,4 @@ def recommended_kinematic_substeps(
         )
         n_ang = max(1, math.ceil((omega_max * dt_seg_s) / dtheta_lim))
 
-    return max(1, min(int(max_substeps), max(n_time, n_ang)))
+    return max(1, min(max_substeps, max(n_time, n_ang)))

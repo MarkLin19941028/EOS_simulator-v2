@@ -144,7 +144,7 @@ def execute_simulation(spec: SimulationRunSpec) -> SimulationResult:
                     last_prog_write = now
 
         need_callback = (film_writer is not None) or (prog_path is not None)
-        effective_track_chemistry = bool(
+        effective_track_chemistry = (
             spec.track_chemistry
             or "etching" in enabled_set
             or spec.video.etching_path is not None

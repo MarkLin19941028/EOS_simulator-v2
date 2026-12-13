@@ -9,7 +9,8 @@ from eos_sim.core.kinematics import KinematicsState
 
 
 class _HasTime(Protocol):
-    time_s: float
+    @property
+    def time_s(self) -> float: ...
 
 
 TKeyframe = TypeVar("TKeyframe", bound=_HasTime)

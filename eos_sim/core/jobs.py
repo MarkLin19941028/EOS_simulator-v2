@@ -61,7 +61,7 @@ class ThreadJobStore(Generic[TMeta, TResult]):
     ) -> str:
         """Create a job record, launch run_fn asynchronously, and return job_id."""
         job_id = uuid.uuid4().hex[:12]
-        record = ThreadJobRecord(
+        record: ThreadJobRecord[TMeta, TResult] = ThreadJobRecord(
             job_id=job_id,
             submitted_at=time.monotonic(),
             cancel_event=threading.Event(),

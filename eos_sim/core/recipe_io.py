@@ -47,7 +47,7 @@ _LEGACY_CONFIG_KEY_MAP: dict[str, tuple[str, Callable[[float], float | int]]] = 
     "PRE_GRID_SIZE": ("pre_grid_size_mm", float),
     "PRE_Q_REF": ("pre_q_ref_ml_min", float),
     "PRE_GAMMA_BASE": ("pre_gamma_base", float),
-    "PRE_DEFECT_COUNT": ("pre_defect_count", lambda v: int(round(v))),
+    "PRE_DEFECT_COUNT": ("pre_defect_count", lambda v: round(v)),
     "PRE_DEFECT_CALI": ("pre_defect_cali", float),
     "PRE_TRANS_SENSITIVITY": ("pre_trans_sensitivity", float),
     "PRE_REDEP_COEFF": ("pre_redep_coeff", float),
@@ -603,7 +603,7 @@ def _build_legacy_recipe_rows(
         ("evaporation_rate", str(base_fluid.evaporation_rate_um_s)),
         ("", None),
         ("[WAFER]", None),
-        ("name", str(active_wafer.name)),
+        ("name", active_wafer.name),
         ("diameter_mm", str(active_wafer.diameter_mm)),
         ("edge_exclusion_mm", str(active_wafer.edge_exclusion_mm)),
         ("notch_depth_mm", str(active_wafer.notch_depth_mm)),
@@ -614,13 +614,13 @@ def _build_legacy_recipe_rows(
         ("surface_charge_polarity", str(active_wafer.surface_charge_polarity)),
         ("", None),
         ("[ENVIRONMENT]", None),
-        ("name", str(active_env.name)),
+        ("name", active_env.name),
         ("ambient_temp_c", str(active_env.ambient_temp_c)),
         ("relative_humidity_pct", str(active_env.relative_humidity_pct)),
         ("exhaust_airflow_m_s", str(active_env.exhaust_airflow_m_s)),
         ("", None),
         ("[TOOL]", None),
-        ("name", str(machine.name)),
+        ("name", machine.name),
         ("max_nozzle_speed_mms", str(machine.max_nozzle_speed_mms)),
         ("nozzle_radius_mm", str(machine.nozzle_radius_mm)),
         ("nozzle_z_height_mm", str(machine.nozzle_z_height_mm)),
@@ -662,7 +662,7 @@ def _build_legacy_recipe_rows(
         if legacy_key == "ETCHING_SATURATION_THICKNESS":
             formatted_val: Any = float(val) / 1000.0
         elif legacy_key == "PRE_DEFECT_COUNT":
-            formatted_val = int(round(float(val)))
+            formatted_val = round(float(val))
         else:
             formatted_val = val
         rows.append((legacy_key, str(formatted_val)))
@@ -677,7 +677,7 @@ def _build_legacy_recipe_rows(
                 ("flow_rate", str(proc.flow_rate_ml_min)),
                 ("total_duration", str(proc.total_duration_s)),
                 ("start_from_center", str(proc.start_from_center)),
-                ("spin_mode", str(proc.spin_params.mode)),
+                ("spin_mode", proc.spin_params.mode),
             ]
         )
         if proc.spin_params.mode == "Speed Ramp":
@@ -687,7 +687,7 @@ def _build_legacy_recipe_rows(
             rows.append(("simple_rpm", str(proc.spin_params.rpm)))
         rows.extend(
             [
-                ("fluid_name", str(proc.fluid.name)),
+                ("fluid_name", proc.fluid.name),
                 ("fluid_density_kg_m3", str(proc.fluid.density_kg_m3)),
                 ("fluid_viscosity_mpa_s", str(proc.fluid.viscosity_mpa_s)),
                 ("fluid_surface_tension_mn_m", str(proc.fluid.surface_tension_mn_m)),
@@ -695,7 +695,7 @@ def _build_legacy_recipe_rows(
                 ("fluid_conductivity_s_m", str(proc.fluid.conductivity_s_m)),
                 ("fluid_relative_permittivity", str(proc.fluid.relative_permittivity)),
                 ("fluid_temperature_c", str(proc.fluid.temperature_c)),
-                ("fluid_solvent_type", str(proc.fluid.solvent_type)),
+                ("fluid_solvent_type", proc.fluid.solvent_type),
                 ("fluid_auto_temp_scaling", str(proc.fluid.auto_temp_scaling)),
                 ("fluid_etch_activity", str(proc.fluid.etch_activity)),
             ]

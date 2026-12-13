@@ -1646,7 +1646,7 @@ class ContinuumFilmSolver:
         self.injected_volume_m3 += inj_vol
         self.spun_off_volume_m3 += spun_vol
         self.evaporated_volume_m3 += evap_vol
-        self.substeps_taken += int(steps)
+        self.substeps_taken += steps
 
         if update_derived:
             self.update_derived_fields(omega_rad_s=omega_rad_s, fluid_si=fluid_si)

@@ -46,7 +46,7 @@ def should_use_log_scale(low: float, high: float, meta_log_scale: bool = False) 
         return False
     if (high / low) >= 100.0:
         return True
-    return bool(meta_log_scale)
+    return meta_log_scale
 
 
 def apply_edge_exclusion_mask(

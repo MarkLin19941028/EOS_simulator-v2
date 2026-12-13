@@ -424,7 +424,7 @@ class FluidProperties:
             relative_permittivity=float(self.relative_permittivity),
             temperature_k=c_to_k(self.temperature_c),
             solvent_type=self.solvent_type,
-            auto_temp_scaling=bool(self.auto_temp_scaling),
+            auto_temp_scaling=self.auto_temp_scaling,
             etch_activity=float(self.etch_activity),
         )
 

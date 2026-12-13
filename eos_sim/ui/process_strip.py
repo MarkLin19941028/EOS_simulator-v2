@@ -507,7 +507,7 @@ def default_new_process() -> Process:
 def clone_process(proc: Process) -> Process:
     """Deep-copy a Process including SpinParams, sweep steps, and FluidProperties."""
     return Process(
-        arm_id=int(proc.arm_id),
+        arm_id=proc.arm_id,
         flow_rate_ml_min=float(proc.flow_rate_ml_min),
         total_duration_s=float(proc.total_duration_s),
         spin_params=SpinParams(
@@ -516,7 +516,7 @@ def clone_process(proc: Process) -> Process:
             start_rpm=float(proc.spin_params.start_rpm),
             end_rpm=float(proc.spin_params.end_rpm),
         ),
-        start_from_center=bool(proc.start_from_center),
+        start_from_center=proc.start_from_center,
         steps=[Step(pos=float(s.pos), speed=float(s.speed)) for s in proc.steps],
         fluid=proc.fluid.copy(),
     )
@@ -527,7 +527,7 @@ def build_process_cards_payload(
 ) -> dict[str, Any]:
     """Build JSON-serializable summary cards for the horizontal process strip."""
     n = len(processes)
-    clamped = 0 if n == 0 else max(0, min(int(selected_idx), n - 1))
+    clamped = 0 if n == 0 else max(0, min(selected_idx, n - 1))
     cards: list[dict[str, Any]] = []
     for idx, proc in enumerate(processes):
         if proc.spin_params.mode == "Speed Ramp":
@@ -555,7 +555,7 @@ def apply_process_strip_action(
 ) -> tuple[int, bool]:
     """Apply a process strip interaction event and return (new_selected_idx, structure_changed)."""
     n = len(processes)
-    clamped = 0 if n == 0 else max(0, min(int(selected_idx), n - 1))
+    clamped = 0 if n == 0 else max(0, min(selected_idx, n - 1))
     act_type = action.get("type")
 
     if act_type == "select":
@@ -610,9 +610,9 @@ def _get_process_strip_component() -> Any:
     """Lazily register and return the singleton Streamlit v2 process strip component."""
     global _PROCESS_STRIP_COMPONENT
     if _PROCESS_STRIP_COMPONENT is None:
-        import streamlit as st
+        import streamlit.components.v2 as components_v2
 
-        _PROCESS_STRIP_COMPONENT = st.components.v2.component(
+        _PROCESS_STRIP_COMPONENT = components_v2.component(
             "eos_sim_process_strip",
             html=_STRIP_HTML,
             css=_STRIP_CSS,

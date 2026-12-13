@@ -110,7 +110,7 @@ def compute_liquid_cache_key(
         "wafer": eff_machine.wafer.to_dict(),
         "environment": eff_env.to_dict(),
         "cfg_liquid": cfg_subset,
-        "grid_resolution": int(grid_resolution),
+        "grid_resolution": grid_resolution,
         "initial_film_thickness_um": float(initial_film_thickness_um),
         "initial_freshness": float(initial_freshness),
         "dt_macro_s": None if dt_macro_s is None else float(dt_macro_s),
@@ -271,7 +271,7 @@ def _read_progress_json(progress_path: Path | None, fallback: float) -> float:
     try:
         data = json.loads(progress_path.read_text(encoding="utf-8"))
         return float(data.get("progress", fallback))
-    except (OSError, ValueError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return fallback
 
 
@@ -340,7 +340,7 @@ class LiquidTrajectoryCache:
     ) -> None:
         if max_entries <= 0:
             raise ValueError(f"max_entries must be > 0, got {max_entries}")
-        self._max_entries = int(max_entries)
+        self._max_entries = max_entries
         self._owns_dir = cache_dir is None
         self._dir = (
             Path(tempfile.mkdtemp(prefix="eos_sim_liquid_cache_"))
@@ -577,7 +577,7 @@ def _compute_and_store_trajectory(
     import time
 
     t_start = time.perf_counter()
-    gn = max(24, int(grid_resolution))
+    gn = max(24, grid_resolution)
     eff_machine, eff_env = resolve_physics_context(machine_config, wafer, environment)
     cfg_si = sim_config.to_si()
     machine_si = eff_machine.to_si()
@@ -667,9 +667,9 @@ def _compute_and_store_trajectory(
                         t_end_s=float(sub_t_end),
                         dt_s=float(sub_dt_s),
                         state=kin_sub.state,
-                        process_index=int(kin_sub.process_index),
-                        active_arm_id=int(kin_sub.active_arm_id),
-                        is_spraying=bool(kin_sub.is_spraying),
+                        process_index=kin_sub.process_index,
+                        active_arm_id=kin_sub.active_arm_id,
+                        is_spraying=kin_sub.is_spraying,
                         flow_rate_ml_min=float(kin_sub.flow_rate_ml_min),
                         flow_rate_m3_s=float(kin_sub.flow_rate_m3_s),
                         rpm=float(kin_sub.rpm),
@@ -678,7 +678,7 @@ def _compute_and_store_trajectory(
                         nozzle_pos_chamber_mm=_point_tuple_from_arr(kin_sub.nozzle_pos_chamber_mm),
                         nozzle_pos_wafer_mm=_point_tuple_from_arr(kin_sub.nozzle_pos_wafer_mm),
                         nozzle_speed_mms=float(kin_sub.nozzle_speed_mms),
-                        step_label=str(kin_sub.step_label),
+                        step_label=kin_sub.step_label,
                         fluid_idx=_intern_fluid(kin_sub.fluid),
                         wet_coverage_pct=float(film_sub.wet_coverage_pct),
                         remaining_volume_m3=float(film_sub.remaining_volume_m3),

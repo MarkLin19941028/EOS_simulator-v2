@@ -182,7 +182,7 @@ class BackgroundJobManager:
             try:
                 data = json.loads(entry.progress_path.read_text(encoding="utf-8"))
                 return float(data.get("progress", entry.progress))
-            except (OSError, ValueError, json.JSONDecodeError):
+            except (OSError, ValueError):
                 pass
         return entry.progress
 

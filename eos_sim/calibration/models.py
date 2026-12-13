@@ -48,7 +48,7 @@ def apply_params_to_sim_config(
     updates: dict[str, Any] = dict(extra_updates)
     for name, val in params.items():
         meta = PARAMETER_REGISTRY[name]
-        updates[name] = int(round(val)) if meta.param_type == "int" else float(val)
+        updates[name] = round(val) if meta.param_type == "int" else float(val)
     return replace(config, **updates)
 
 

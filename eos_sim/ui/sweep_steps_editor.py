@@ -1110,7 +1110,7 @@ def build_sweep_editor_payload(steps: list[Step], process_index: int) -> dict[st
     """Build JSON-serializable payload for the interactive sweep steps editor."""
     display_steps = steps if steps else [Step(pos=0.0, speed=0.0)]
     return {
-        "process_index": int(process_index),
+        "process_index": process_index,
         "steps": [{"pos": float(s.pos), "speed": float(s.speed)} for s in display_steps],
     }
 
@@ -1128,9 +1128,9 @@ def _get_sweep_editor_component() -> Any:
     """Lazily register and return the singleton Streamlit v2 sweep steps editor component."""
     global _SWEEP_EDITOR_COMPONENT
     if _SWEEP_EDITOR_COMPONENT is None:
-        import streamlit as st
+        import streamlit.components.v2 as components_v2
 
-        _SWEEP_EDITOR_COMPONENT = st.components.v2.component(
+        _SWEEP_EDITOR_COMPONENT = components_v2.component(
             "eos_sim_sweep_steps_editor",
             html=_EDITOR_HTML,
             css=_EDITOR_CSS,

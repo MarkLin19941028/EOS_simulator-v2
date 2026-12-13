@@ -324,7 +324,7 @@ def compute_uniformity_stats(
         center_mean=_safe_masked_mean(arr, center_mask),
         middle_mean=_safe_masked_mean(arr, middle_mask),
         edge_mean=_safe_masked_mean(arr, edge_mask),
-        valid_cell_count=int(vals.size),
+        valid_cell_count=vals.size,
     )
 
 

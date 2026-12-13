@@ -162,7 +162,7 @@ def resolve_parameter_space(
                 raise ValueError(
                     f"Parameter {spec.name!r} cannot use log_scale=True with low={low} <= 0"
                 )
-            use_log = bool(spec.log_scale)
+            use_log = spec.log_scale
 
         raw_base = float(getattr(base_config, spec.name))
         clamped_base = min(max(raw_base, low), high)
@@ -197,7 +197,7 @@ def _resolve_run_context(
         else float(edge_exclusion_mm)
     )
     eff_pre_seed = (
-        int(pre_seed if pre_seed is not None else base_config.pre_seed)
+        (pre_seed if pre_seed is not None else base_config.pre_seed)
         if target == "pre"
         else None
     )
@@ -227,7 +227,7 @@ def _make_trial_config(
     if ctx.pre_seed is not None:
         extra["pre_seed"] = ctx.pre_seed
     if grid_resolution is not None:
-        extra["grid_resolution"] = int(grid_resolution)
+        extra["grid_resolution"] = grid_resolution
     return apply_params_to_sim_config(base_config, params, **extra)
 
 
@@ -572,8 +572,8 @@ def _oat_perturbation_values(spec: ResolvedParameterSpec) -> tuple[float, float]
         val_hi = min(spec.high, spec.baseline_value + step)
 
     if spec.param_type == "int":
-        val_lo = float(int(round(val_lo)))
-        val_hi = float(int(round(val_hi)))
+        val_lo = float(round(val_lo))
+        val_hi = float(round(val_hi))
     return float(val_lo), float(val_hi)
 
 
@@ -838,8 +838,8 @@ def _suggest_params(
         if spec.param_type == "int":
             val_int = trial.suggest_int(
                 spec.name,
-                int(round(spec.low)),
-                int(round(spec.high)),
+                round(spec.low),
+                round(spec.high),
                 log=spec.use_log_scale,
             )
             params[spec.name] = float(val_int)
@@ -887,7 +887,7 @@ def _run_optuna_stage(
     study.enqueue_trial(
         {
             spec.name: (
-                int(round(initial_stage_params[spec.name]))
+                round(initial_stage_params[spec.name])
                 if spec.param_type == "int"
                 else float(initial_stage_params[spec.name])
             )
@@ -1245,7 +1245,7 @@ def _run_multi_fidelity_verification(
     )
     report = MultiFidelityReport(
         coarse_grid_resolution=coarse_grid_resolution,
-        fine_grid_resolution=int(base_config.grid_resolution),
+        fine_grid_resolution=base_config.grid_resolution,
         top_k_requested=verify_top_k,
         candidates=tuple(candidates),
         selected_rank_coarse=chosen.rank_coarse,
@@ -1366,12 +1366,12 @@ def run_calibration(
 
         if use_hierarchical:
             s1_trials = (
-                int(upstream_trials)
+                upstream_trials
                 if upstream_trials is not None
                 else max(1, n_trials // 2)
             )
             s2_trials = (
-                int(n_trials)
+                n_trials
                 if upstream_trials is not None
                 else max(1, n_trials - s1_trials)
             )
@@ -1492,7 +1492,7 @@ def run_calibration(
         ) = None
         should_verify_mf = (
             calibration_grid_resolution is not None
-            and int(calibration_grid_resolution) < int(base_config.grid_resolution)
+            and calibration_grid_resolution < base_config.grid_resolution
             and verify_top_k > 0
             and any(math.isfinite(rec.train_loss) for rec in trial_history)
             and not (cancel_event is not None and cancel_event.is_set())
@@ -1519,7 +1519,7 @@ def run_calibration(
                 target=target,
                 normalization=normalization,
                 spatial_weighting=spatial_weighting,
-                coarse_grid_resolution=int(calibration_grid_resolution),
+                coarse_grid_resolution=calibration_grid_resolution,
                 dt_macro_s=dt_macro_s,
                 initial_film_thickness_um=initial_film_thickness_um,
                 verify_top_k=verify_top_k,

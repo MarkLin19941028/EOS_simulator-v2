@@ -186,7 +186,7 @@ def _diffuse_surface_charge_kernel(
     if fo_total <= 0.0:
         return
 
-    n_sub = max(1, int(math.ceil(fo_total / alpha_cap)))
+    n_sub = max(1, math.ceil(fo_total / alpha_cap))
     alpha = fo_total / float(n_sub)
 
     for _ in range(n_sub):

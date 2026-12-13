@@ -71,7 +71,7 @@ def build_wafer_grid(resolution: int, wafer_radius_m: float = 0.15) -> WaferGrid
     n_wafer_cells = int(np.count_nonzero(wafer_mask))
 
     return WaferGrid(
-        resolution=int(resolution),
+        resolution=resolution,
         dx_m=dx_m,
         cell_area_m2=dx_m * dx_m,
         wafer_radius_m=float(wafer_radius_m),
@@ -86,7 +86,7 @@ def build_wafer_grid(resolution: int, wafer_radius_m: float = 0.15) -> WaferGrid
 def _radial_bin_centers(
     valid_radius_mm: float, interval_mm: float
 ) -> tuple[int, NDArray[np.float64]]:
-    n_bins = max(1, int(math.ceil(valid_radius_mm / float(interval_mm) - 1.0e-9)))
+    n_bins = max(1, math.ceil(valid_radius_mm / float(interval_mm) - 1.0e-9))
     r_centers_mm = (np.arange(n_bins, dtype=np.float64) + 0.5) * float(interval_mm)
     return n_bins, r_centers_mm
 

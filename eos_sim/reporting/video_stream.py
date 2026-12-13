@@ -84,7 +84,7 @@ class _BaseWaferVideoWriter:
         self.filepath = Path(filepath)
         self.filepath.parent.mkdir(parents=True, exist_ok=True)
         self.fps = float(fps)
-        self.width, self.height = int(frame_size[0]), int(frame_size[1])
+        self.width, self.height = frame_size
         self.wafer_radius_mm = float(wafer_radius_mm)
         self.frames_written = 0
 
@@ -135,8 +135,8 @@ class _BaseWaferVideoWriter:
 
     def _mm_to_px(self, x_mm: float, y_mm: float) -> tuple[int, int]:
         scale = self._plot_size / (2.0 * self.wafer_radius_mm)
-        px = int(round(self._x0 + (x_mm + self.wafer_radius_mm) * scale))
-        py = int(round(self._y0 + (self.wafer_radius_mm - y_mm) * scale))
+        px = round(self._x0 + (x_mm + self.wafer_radius_mm) * scale)
+        py = round(self._y0 + (self.wafer_radius_mm - y_mm) * scale)
         return px, py
 
     def _render_scalar_tile(
@@ -152,10 +152,13 @@ class _BaseWaferVideoWriter:
         norm = np.clip((flipped - vmin) / span, 0.0, 1.0)
         indices = (norm * 255.0).astype(np.uint8)
         rgb_small = lut[indices]
-        tile = cv2.resize(
-            rgb_small,
-            (self._plot_size, self._plot_size),
-            interpolation=cv2.INTER_NEAREST,
+        tile = np.asarray(
+            cv2.resize(
+                rgb_small,
+                (self._plot_size, self._plot_size),
+                interpolation=cv2.INTER_NEAREST,
+            ),
+            dtype=np.uint8,
         )
         wafer_px = self._ensure_wafer_mask_px(field_2d.shape[0])
         tile[~wafer_px] = _BG_COLOR_BGR
