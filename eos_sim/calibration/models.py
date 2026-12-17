@@ -35,7 +35,7 @@ VALID_SPATIAL_WEIGHTING_MODES: tuple[SpatialWeightingMode, ...] = ("area", "unif
 DEFAULT_SPATIAL_WEIGHTING_MODE: SpatialWeightingMode = "area"
 _GLOBAL_SCALE_FIELD_BY_TARGET: dict[CalibrationTarget, tuple[str, bool]] = {
     "etching": ("etching_global_scale", False),
-    "charging": ("kpfm_capacitance", True),
+    "charging": ("charging_efficiency", False),
 }
 
 

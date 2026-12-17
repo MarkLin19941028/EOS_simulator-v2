@@ -50,15 +50,18 @@ class TestPhysicsExplorerConfigBinding:
                     assert kwargs["min_value"] == caster(meta.bounds[0])
                     assert kwargs["max_value"] == caster(meta.bounds[1])
 
-        assert len(seen_names) == len(set(seen_names)) == 18
+        assert len(seen_names) == len(set(seen_names)) == 15
 
         # Explicitly verify previously drifted bounds now match PARAMETER_REGISTRY
         shear_spec = next(
             f for f in EXPLORER_SPECS["etching"].param_fields if f.param_name == "etching_shear_coeff"
         )
-        shear_kwargs = resolve_param_input_kwargs(SimConfig(etching_shear_coeff=0.5), shear_spec)
-        assert shear_kwargs["max_value"] == pytest.approx(0.1)
-        assert shear_kwargs["value"] == pytest.approx(0.1)
+        assert shear_spec.label == "Shear Coeff (Pa^-1/3)"
+        assert PARAMETER_REGISTRY["etching_shear_coeff"].unit == "Pa^-1/3"
+        assert PARAMETER_REGISTRY["etching_shear_coeff"].bounds == (0.0, 1.0)
+        shear_kwargs = resolve_param_input_kwargs(SimConfig(etching_shear_coeff=1.5), shear_spec)
+        assert shear_kwargs["max_value"] == pytest.approx(1.0)
+        assert shear_kwargs["value"] == pytest.approx(1.0)
 
         alpha_spec = next(
             f for f in EXPLORER_SPECS["pre"].param_fields if f.param_name == "pre_alpha"
@@ -66,6 +69,17 @@ class TestPhysicsExplorerConfigBinding:
         alpha_kwargs = resolve_param_input_kwargs(SimConfig(pre_alpha=0.0), alpha_spec)
         assert alpha_kwargs["min_value"] == pytest.approx(1.0e-6)
         assert alpha_kwargs["value"] == pytest.approx(1.0e-6)
+
+        pre_param_names = [f.param_name for f in EXPLORER_SPECS["pre"].param_fields]
+        assert pre_param_names == [
+            "pre_alpha",
+            "pre_beta",
+            "pre_redep_coeff",
+            "pre_undercut_coeff",
+            "pre_defect_size_nm",
+            "pre_defect_count",
+            "pre_seed",
+        ]
 
     def test_spec_kpi_and_figure_builders_across_all_three_modules(self) -> None:
         cfg = SimConfig(grid_resolution=40, pre_defect_count=200, keyframe_fps=10.0)

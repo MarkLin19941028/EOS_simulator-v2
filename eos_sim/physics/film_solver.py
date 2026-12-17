@@ -462,6 +462,7 @@ def _advance_film_cfl_kernel(
     nozzle_y_m: float,
     sigma_m: float,
     jet_accel_scale: float,
+    inlet_activity: float = 1.0,
 ) -> tuple[float, float, float, int]:
     """Advance thin-film PDE by dt_total inside parallel Numba with adaptive CFL."""
     n = h.shape[0]
@@ -577,10 +578,8 @@ def _advance_film_cfl_kernel(
                         if w > 0.0:
                             dh = dh_total * (w * inv_total_w)
                             h_next = hij + dh
-                            c_val = (hij * c[i, j] + dh) / h_next
-                            if c_val > 1.0:
-                                c_val = 1.0
-                            elif c_val < 0.0:
+                            c_val = (hij * c[i, j] + dh * inlet_activity) / h_next
+                            if c_val < 0.0:
                                 c_val = 0.0
                             h[i, j] = h_next
                             c[i, j] = c_val
@@ -674,8 +673,6 @@ def _advance_film_cfl_kernel(
                         c_aged = (m_c_post / h_post) * age_decay
                         if c_aged < 0.0:
                             c_aged = 0.0
-                        elif c_aged > 1.0:
-                            c_aged = 1.0
                         c_buf[i, j] = c_aged
                     else:
                         c_buf[i, j] = 0.0
@@ -755,6 +752,7 @@ def _advance_film_cfl_kernel_serial(
     nozzle_y_m: float,
     sigma_m: float,
     jet_accel_scale: float,
+    inlet_activity: float = 1.0,
 ) -> tuple[float, float, float, int]:
     """Face-based serial Numba CFL kernel avoiding duplicate interior face work on small grids."""
     n = h.shape[0]
@@ -850,10 +848,8 @@ def _advance_film_cfl_kernel_serial(
                         if w > 0.0:
                             dh = dh_total * (w * inv_total_w)
                             h_next = hij + dh
-                            c_val = (hij * c[i, j] + dh) / h_next
-                            if c_val > 1.0:
-                                c_val = 1.0
-                            elif c_val < 0.0:
+                            c_val = (hij * c[i, j] + dh * inlet_activity) / h_next
+                            if c_val < 0.0:
                                 c_val = 0.0
                             h[i, j] = h_next
                             c[i, j] = c_val
@@ -1017,8 +1013,6 @@ def _advance_film_cfl_kernel_serial(
                         c_aged = (c_nxt[i, j] / h_post) * age_decay
                         if c_aged < 0.0:
                             c_aged = 0.0
-                        elif c_aged > 1.0:
-                            c_aged = 1.0
                         c_nxt[i, j] = c_aged
                     else:
                         c_nxt[i, j] = 0.0
@@ -2140,6 +2134,7 @@ class ContinuumFilmSolver:
                 ny,
                 sigma_m,
                 jet_accel_scale,
+                max(0.0, float(fluid_si.etch_activity)),
             )
         self.injected_volume_m3 += inj_vol
         self.spun_off_volume_m3 += spun_vol

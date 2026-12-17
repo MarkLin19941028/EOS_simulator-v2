@@ -82,7 +82,7 @@ def _spin_dry_recipe(
 
 
 class TestEtchingActivityCoupling:
-    def test_multi_step_dhf_diw_ipa_produces_zero_additional_etch_during_rinse_and_dry(
+    def test_multi_step_dhf_diw_ipa_exhibits_rinse_tail_and_decays_to_zero(
         self,
     ) -> None:
         dhf = DEFAULT_FLUID_PRESETS["DHF (1:500)"]
@@ -91,25 +91,19 @@ class TestEtchingActivityCoupling:
         cfg = SimConfig(grid_resolution=32, output_fps=20.0, keyframe_fps=20.0)
         machine = MachineConfig.eos()
 
-        dhf_only = Recipe(
-            name="dhf_only",
-            spin_dir="ccw",
-            processes=[
-                Process(
-                    arm_id=1,
-                    flow_rate_ml_min=1200.0,
-                    total_duration_s=0.25,
-                    spin_params=SpinParams(mode="Simple", rpm=400.0),
-                    steps=[Step(pos=-30.0, speed=50.0), Step(pos=10.0, speed=50.0)],
-                    fluid=dhf,
-                )
-            ],
+        dhf_proc = Process(
+            arm_id=1,
+            flow_rate_ml_min=1200.0,
+            total_duration_s=0.25,
+            spin_params=SpinParams(mode="Simple", rpm=400.0),
+            steps=[Step(pos=-30.0, speed=50.0), Step(pos=10.0, speed=50.0)],
+            fluid=dhf,
         )
         multi_step = Recipe(
             name="dhf_diw_ipa",
             spin_dir="ccw",
             processes=[
-                dhf_only.processes[0],
+                dhf_proc,
                 Process(
                     arm_id=1,
                     flow_rate_ml_min=1200.0,
@@ -138,8 +132,8 @@ class TestEtchingActivityCoupling:
         ).module_outputs["etching"]
 
         assert res_multi.mean_etch_amount > 0.0
-        # Find the timestamp when DIW process starts; from there onward (DIW + IPA),
-        # cumulative mean etching must remain strictly flat (zero additional etching).
+        # Find the timestamp when DIW process starts; residual Rinse-tail etching continues
+        # briefly during initial DIW displacement and decays toward zero as DIW dilutes & spins off.
         from eos_sim.core.kinematics import build_kinematics_timeline
 
         timeline = build_kinematics_timeline(multi_step, machine, cfg)
@@ -147,7 +141,9 @@ class TestEtchingActivityCoupling:
         post_dhf_mask = res_multi.time_s >= t_diw_start
         post_dhf_etch = res_multi.mean_etch_history[post_dhf_mask]
         assert len(post_dhf_etch) >= 3
-        assert np.allclose(post_dhf_etch, post_dhf_etch[0], rtol=0.0, atol=1e-12)
+        increments = np.diff(post_dhf_etch)
+        assert increments[0] > 0.0
+        assert increments[-1] < increments[0] * 0.25
 
     @pytest.mark.parametrize("preset_name", ["DIW", "DI-NH3", "IPA"])
     def test_non_etching_fluids_produce_strictly_zero_etching(self, preset_name: str) -> None:
@@ -447,12 +443,24 @@ class TestWaferWettingDielectricAndFootprintCoupling:
         # Doubling oxide thickness halves C_kpfm -> doubles potential magnitude
         assert chg_200.mean_potential_v == pytest.approx(2.0 * chg_100.mean_potential_v, rel=1e-6)
 
-        # AutoTuner scale folding on SimConfig.kpfm_capacitance scales potential inversely
+        # KPFM capacitance is derived exclusively from Wafer oxide stack; SimConfig.kpfm_capacitance is ignored
         cfg_half_cap = replace(cfg, kpfm_capacitance=cfg.kpfm_capacitance * 0.5)
-        chg_scaled: ChargingResult = run_simulation(
+        chg_unscaled: ChargingResult = run_simulation(
             recipe,
             machine,
             cfg_half_cap,
+            wafer=teos_100,
+            modules=[ChargingModule(record_keyframes=False)],
+            dt_macro_s=0.05,
+        ).module_outputs["charging"]
+        assert chg_unscaled.mean_potential_v == pytest.approx(chg_100.mean_potential_v, rel=1e-12)
+
+        # Charging efficiency scales potential linearly
+        cfg_double_eff = replace(cfg, charging_efficiency=cfg.charging_efficiency * 2.0)
+        chg_scaled: ChargingResult = run_simulation(
+            recipe,
+            machine,
+            cfg_double_eff,
             wafer=teos_100,
             modules=[ChargingModule(record_keyframes=False)],
             dt_macro_s=0.05,

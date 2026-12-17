@@ -240,36 +240,36 @@ PARAMETER_REGISTRY: dict[str, ParameterMeta] = {
         name="etching_shear_coeff",
         label="Shear Coeff",
         category="Etching Amount",
-        default=0.0001,
+        default=0.01,
         param_type="float",
-        unit="1/Pa",
-        bounds=(0.0, 0.1),
+        unit="Pa^-1/3",
+        bounds=(0.0, 1.0),
         is_tunable=True,
-        description="Wall shear stress mass-transfer enhancement coefficient.",
+        description="Lévêque laminar boundary-layer wall shear stress (tau_w^(1/3)) mass-transfer enhancement coefficient.",
     ),
     # --- Particle Removal Efficiency (PRE) ---
     "pre_alpha": ParameterMeta(
         name="pre_alpha",
         label="Alpha (Shear)",
         category="Particle Removal",
-        default=0.001,
+        default=0.05,
         param_type="float",
-        unit="-",
-        bounds=(1e-6, 1.0),
+        unit="1/(Pa*s)",
+        bounds=(1e-6, 10.0),
         is_tunable=True,
         log_scale=True,
         description="Hydrodynamic wall-shear detachment coefficient.",
     ),
     "pre_beta": ParameterMeta(
         name="pre_beta",
-        label="Beta (Impact)",
+        label="Beta (Jet Pressure)",
         category="Particle Removal",
-        default=0.5,
+        default=1.0e-3,
         param_type="float",
-        unit="-",
-        bounds=(0.0, 10.0),
+        unit="1/(Pa*s)",
+        bounds=(0.0, 0.1),
         is_tunable=True,
-        description="Nozzle impingement detachment coefficient.",
+        description="Nozzle jet dynamic pressure detachment coefficient.",
     ),
     "pre_grid_size_mm": ParameterMeta(
         name="pre_grid_size_mm",
@@ -299,9 +299,9 @@ PARAMETER_REGISTRY: dict[str, ParameterMeta] = {
         param_type="float",
         unit="1/mm",
         bounds=(1e-6, 1.0),
-        is_tunable=True,
+        is_tunable=False,
         log_scale=True,
-        description="Base re-deposition attenuation coefficient.",
+        description="Deprecated legacy base re-deposition attenuation coefficient.",
     ),
     "pre_defect_count": ParameterMeta(
         name="pre_defect_count",
@@ -321,9 +321,9 @@ PARAMETER_REGISTRY: dict[str, ParameterMeta] = {
         param_type="float",
         unit="-",
         bounds=(0.01, 10000.0),
-        is_tunable=True,
+        is_tunable=False,
         log_scale=True,
-        description="Calibration factor for defect removal rate.",
+        description="Deprecated legacy calibration factor for defect removal rate.",
     ),
     "pre_trans_sensitivity": ParameterMeta(
         name="pre_trans_sensitivity",
@@ -333,19 +333,40 @@ PARAMETER_REGISTRY: dict[str, ParameterMeta] = {
         param_type="float",
         unit="-",
         bounds=(0.0, 1000.0),
-        is_tunable=True,
-        description="Sensitivity of detached particle transport to local fluid velocity.",
+        is_tunable=False,
+        description="Deprecated legacy sensitivity of detached particle transport to local fluid velocity.",
     ),
     "pre_redep_coeff": ParameterMeta(
         name="pre_redep_coeff",
         label="Re-deposition Coeff",
         category="Particle Removal",
-        default=0.01,
+        default=0.2,
         param_type="float",
         unit="1/s",
-        bounds=(0.0, 1.0),
+        bounds=(0.0, 5.0),
         is_tunable=True,
         description="Rate constant for secondary particle re-deposition.",
+    ),
+    "pre_undercut_coeff": ParameterMeta(
+        name="pre_undercut_coeff",
+        label="Undercut Coeff",
+        category="Particle Removal",
+        default=0.5,
+        param_type="float",
+        unit="1/s",
+        bounds=(0.0, 20.0),
+        is_tunable=True,
+        description="Chemical undercut desorption rate coefficient coupled to advected activity.",
+    ),
+    "pre_defect_size_nm": ParameterMeta(
+        name="pre_defect_size_nm",
+        label="Median Defect Size (nm)",
+        category="Particle Removal",
+        default=30.0,
+        param_type="float",
+        unit="nm",
+        bounds=(5.0, 500.0),
+        description="Median log-normal initial defect particle diameter.",
     ),
     "pre_seed": ParameterMeta(
         name="pre_seed",
@@ -360,14 +381,27 @@ PARAMETER_REGISTRY: dict[str, ParameterMeta] = {
     # --- Charging (KPFM) ---
     "charging_efficiency": ParameterMeta(
         name="charging_efficiency",
-        label="Base Efficiency",
+        label="Charging Efficiency",
         category="Charging Simulation",
-        default=-1.0e-7,
+        default=1.0e-4,
         param_type="float",
-        unit="C/(m^3*Pa)",
-        bounds=(-1.0, 1.0),
+        unit="A/(m^2*Pa)",
+        bounds=(1.0e-8, 1.0),
         is_tunable=True,
-        description="Flow-induced charge separation efficiency (negative for TEOS oxide).",
+        log_scale=True,
+        description="Non-negative Helmholtz-Smoluchowski charge separation efficiency (polarity governed solely by Wafer surface_charge_polarity).",
+    ),
+    "charging_interfacial_relax_coeff": ParameterMeta(
+        name="charging_interfacial_relax_coeff",
+        label="Interfacial Relax Coeff",
+        category="Charging Simulation",
+        default=1.0e-4,
+        param_type="float",
+        unit="-",
+        bounds=(1.0e-7, 1.0),
+        is_tunable=True,
+        log_scale=True,
+        description="Solid-liquid interfacial trap discharge barrier multiplier on Maxwell relaxation.",
     ),
     "charging_rpm_factor": ParameterMeta(
         name="charging_rpm_factor",
@@ -377,8 +411,8 @@ PARAMETER_REGISTRY: dict[str, ParameterMeta] = {
         param_type="float",
         unit="-",
         bounds=(0.0, 50.0),
-        is_tunable=True,
-        description="Shear-enhanced nonlinear charge separation multiplier.",
+        is_tunable=False,
+        description="Deprecated legacy shear-enhanced nonlinear charge separation multiplier.",
     ),
     "surface_diffusion_coeff": ParameterMeta(
         name="surface_diffusion_coeff",
@@ -386,10 +420,10 @@ PARAMETER_REGISTRY: dict[str, ParameterMeta] = {
         category="Charging Simulation",
         default=0.1,
         param_type="float",
-        unit="-",
-        bounds=(0.0, 1.0),
+        unit="mm^2/s",
+        bounds=(0.0, 100.0),
         is_tunable=True,
-        description="Lateral surface charge diffusion smoothing coefficient.",
+        description="Lateral surface charge diffusivity at 45% RH (scaled by chamber relative humidity).",
     ),
     "charging_diffusion_stability_limit": ParameterMeta(
         name="charging_diffusion_stability_limit",
@@ -419,9 +453,9 @@ PARAMETER_REGISTRY: dict[str, ParameterMeta] = {
         param_type="float",
         unit="1/s",
         bounds=(1e-3, 10.0),
-        is_tunable=True,
+        is_tunable=False,
         log_scale=True,
-        description="Spin-off loss rate for mobile liquid charge.",
+        description="Deprecated legacy spin-off loss rate for mobile liquid charge.",
     ),
     "kpfm_capacitance": ParameterMeta(
         name="kpfm_capacitance",
@@ -431,9 +465,9 @@ PARAMETER_REGISTRY: dict[str, ParameterMeta] = {
         param_type="float",
         unit="F/m^2",
         bounds=(1e-12, 1e-8),
-        is_tunable=True,
+        is_tunable=False,
         log_scale=True,
-        description="Equivalent areal capacitance mapping surface charge density to KPFM Volts.",
+        description="Deprecated legacy equivalent areal capacitance (replaced by Wafer oxide stack capacitance).",
     ),
 }
 
@@ -479,11 +513,14 @@ class SimConfigSI:
     pre_defect_cali: float
     pre_trans_sensitivity: float
     pre_redep_coeff: float
+    pre_undercut_coeff: float
+    pre_defect_size_m: float
     pre_seed: int
 
     charging_efficiency: float
+    charging_interfacial_relax_coeff: float
     charging_rpm_factor: float
-    surface_diffusion_coeff: float
+    surface_diffusion_coeff_m2_s: float
     charging_diffusion_stability_limit: float
     charging_spray_radius_m: float
     charging_base_spin_decay_per_s: float
@@ -552,10 +589,15 @@ class SimConfig:
         default_factory=lambda: float(_default("pre_trans_sensitivity"))
     )
     pre_redep_coeff: float = field(default_factory=lambda: float(_default("pre_redep_coeff")))
+    pre_undercut_coeff: float = field(default_factory=lambda: float(_default("pre_undercut_coeff")))
+    pre_defect_size_nm: float = field(default_factory=lambda: float(_default("pre_defect_size_nm")))
     pre_seed: int = field(default_factory=lambda: int(_default("pre_seed")))
 
     charging_efficiency: float = field(
         default_factory=lambda: float(_default("charging_efficiency"))
+    )
+    charging_interfacial_relax_coeff: float = field(
+        default_factory=lambda: float(_default("charging_interfacial_relax_coeff"))
     )
     charging_rpm_factor: float = field(
         default_factory=lambda: float(_default("charging_rpm_factor"))
@@ -617,8 +659,27 @@ class SimConfig:
             raise ValueError(f"etching_tau_s must be > 0, got {self.etching_tau_s}")
         if self.pre_defect_count <= 0:
             raise ValueError(f"pre_defect_count must be > 0, got {self.pre_defect_count}")
+        if self.pre_redep_coeff < 0.0:
+            raise ValueError(f"pre_redep_coeff must be >= 0, got {self.pre_redep_coeff}")
+        if self.pre_undercut_coeff < 0.0:
+            raise ValueError(f"pre_undercut_coeff must be >= 0, got {self.pre_undercut_coeff}")
+        if self.pre_defect_size_nm <= 0.0:
+            raise ValueError(f"pre_defect_size_nm must be > 0, got {self.pre_defect_size_nm}")
         if self.kpfm_capacitance <= 0.0:
             raise ValueError(f"kpfm_capacitance must be > 0, got {self.kpfm_capacitance}")
+        if self.charging_efficiency < 0.0:
+            raise ValueError(
+                f"charging_efficiency must be >= 0, got {self.charging_efficiency}"
+            )
+        if self.charging_interfacial_relax_coeff < 0.0:
+            raise ValueError(
+                "charging_interfacial_relax_coeff must be >= 0, "
+                f"got {self.charging_interfacial_relax_coeff}"
+            )
+        if self.surface_diffusion_coeff < 0.0:
+            raise ValueError(
+                f"surface_diffusion_coeff must be >= 0, got {self.surface_diffusion_coeff}"
+            )
 
     def to_si(self) -> SimConfigSI:
         """Convert engineering-unit parameters to internal SI units."""
@@ -652,10 +713,13 @@ class SimConfig:
             pre_defect_cali=float(self.pre_defect_cali),
             pre_trans_sensitivity=float(self.pre_trans_sensitivity),
             pre_redep_coeff=float(self.pre_redep_coeff),
+            pre_undercut_coeff=float(self.pre_undercut_coeff),
+            pre_defect_size_m=float(self.pre_defect_size_nm) * 1.0e-9,
             pre_seed=self.pre_seed,
             charging_efficiency=float(self.charging_efficiency),
+            charging_interfacial_relax_coeff=float(self.charging_interfacial_relax_coeff),
             charging_rpm_factor=float(self.charging_rpm_factor),
-            surface_diffusion_coeff=float(self.surface_diffusion_coeff),
+            surface_diffusion_coeff_m2_s=float(self.surface_diffusion_coeff) * 1.0e-6,
             charging_diffusion_stability_limit=float(self.charging_diffusion_stability_limit),
             charging_spray_radius_m=mm_to_m(self.charging_spray_radius_mm),
             charging_base_spin_decay_per_s=float(self.charging_base_spin_decay_per_s),

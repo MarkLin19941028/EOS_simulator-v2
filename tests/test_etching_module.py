@@ -274,3 +274,272 @@ class TestEtchingExportsVideoAndJobs:
             bg_res = mgr.get_result(jid)
             assert bg_res is not None
             assert isinstance(bg_res.module_outputs.get("etching"), EtchingResult)
+
+
+class TestRinseTailAndThermalLeveque:
+    def test_dhf_to_diw_rinse_tail_etches_outer_wafer_while_center_quenches_first(self) -> None:
+        cfg = SimConfig(
+            grid_resolution=48,
+            output_fps=20.0,
+            keyframe_fps=20.0,
+            etching_global_scale=2.0,
+            etching_tau_s=1.0,
+            etching_saturation_thickness_um=20.0,
+            etching_shear_coeff=0.0,
+            etching_impingement_bonus=1.0,
+        )
+        machine = MachineConfig.eos()
+        center_pos = machine.arms[1].center_pos_percent
+        dhf_proc = Process(
+            arm_id=1,
+            flow_rate_ml_min=1500.0,
+            total_duration_s=0.4,
+            spin_params=SpinParams(mode="Simple", rpm=500.0),
+            start_from_center=False,
+            steps=[Step(pos=center_pos, speed=100.0)],
+            fluid=FluidProperties.dhf(),
+        )
+        diw_proc = Process(
+            arm_id=1,
+            flow_rate_ml_min=1500.0,
+            total_duration_s=0.6,
+            spin_params=SpinParams(mode="Simple", rpm=500.0),
+            start_from_center=False,
+            steps=[Step(pos=center_pos, speed=100.0)],
+            fluid=FluidProperties.diw(),
+        )
+        from eos_sim.core.kinematics import build_kinematics_timeline
+        from eos_sim.physics.radial import build_wafer_grid
+
+        recipe = Recipe(name="dhf_to_diw", spin_dir="ccw", processes=[dhf_proc, diw_proc])
+        timeline = build_kinematics_timeline(recipe, machine, cfg)
+        res_dhf_diw = run_simulation(
+            recipe,
+            machine,
+            cfg,
+            modules=[EtchingModule()],
+            dt_macro_s=0.05,
+        )
+        e_rinse: EtchingResult = res_dhf_diw.module_outputs["etching"]
+        kfs = e_rinse.keyframes
+        diw_kfs = [
+            k
+            for k in kfs
+            if (st := timeline.sample(k.time_s)).fluid is not None and st.fluid.name == "DIW"
+        ]
+        assert len(diw_kfs) >= 2
+        kf_switch = diw_kfs[0]
+        kf_end = diw_kfs[-1]
+        kf_prev = diw_kfs[-2]
+
+        grid = build_wafer_grid(resolution=48, wafer_radius_m=0.15)
+        r_mm = np.hypot(grid.x_m, grid.y_m) * 1000.0
+        center_mask = grid.wafer_mask & (r_mm <= 20.0)
+        outer_mask = grid.wafer_mask & (r_mm >= 90.0)
+
+        delta_map = kf_end.etch_amount.astype(np.float64) - kf_switch.etch_amount.astype(np.float64)
+        outer_delta = float(np.mean(delta_map[outer_mask]))
+        center_delta = float(np.mean(delta_map[center_mask]))
+
+        # Outer wafer continues etching during DIW displacement (rinse-tail), more than center
+        assert outer_delta > 0.01
+        assert outer_delta > center_delta
+        # By the end of DIW rinse, etching decays to ~0
+        assert (kf_end.mean_etch_amount - kf_prev.mean_etch_amount) < 1e-3
+
+    def test_leveque_one_third_shear_scaling(self) -> None:
+        from eos_sim.core.kinematics import build_kinematics_timeline
+        from eos_sim.physics.film_solver import FilmSolverState
+        from eos_sim.physics.radial import build_wafer_grid
+
+        grid = build_wafer_grid(resolution=24, wafer_radius_m=0.15)
+        shape = (24, 24)
+        h_m = np.full(shape, 50e-6, dtype=np.float64)
+        c = np.ones(shape, dtype=np.float64)
+        t_film_k = np.full(shape, 296.15, dtype=np.float64)
+        zeros = np.zeros(shape, dtype=np.float64)
+        wet_mask = grid.wafer_mask.copy()
+
+        kin = build_kinematics_timeline(
+            _dispense_recipe("k", flow_rate_ml_min=0.0, rpm=500.0, duration_s=0.2),
+            MachineConfig.eos(),
+            SimConfig(grid_resolution=24),
+        ).sample(0.0)
+
+        def _run_with_tau(tau_val: float, shear_coeff: float) -> float:
+            cfg_si = SimConfig(
+                grid_resolution=24,
+                etching_global_scale=1.0,
+                etching_saturation_thickness_um=1.0,
+                etching_shear_coeff=shear_coeff,
+                etching_impingement_bonus=1.0,
+            ).to_si()
+            mod = EtchingModule(record_keyframes=False)
+            film = FilmSolverState(
+                h_m=h_m,
+                ux_m_s=zeros,
+                uy_m_s=zeros,
+                tau_w_pa=np.full(shape, tau_val, dtype=np.float64),
+                c=c,
+                wet_mask=wet_mask,
+                wet_coverage_pct=100.0,
+                remaining_volume_m3=1e-6,
+                t_film_k=t_film_k,
+            )
+            mod.on_step(0.1, film, kin, grid, cfg_si)
+            return mod.finalize(grid, cfg_si).mean_etch_amount
+
+        e_0 = _run_with_tau(0.0, 0.25)
+        e_1 = _run_with_tau(1.0, 0.25)
+        e_8 = _run_with_tau(8.0, 0.25)
+        # Lévêque tau_w^(1/3): 8^(1/3) = 2.0 -> (e_8 - e_0) / (e_1 - e_0) == 2.0
+        assert (e_8 - e_0) / (e_1 - e_0) == pytest.approx(2.0, rel=1e-6)
+
+    def test_local_film_temperature_arrhenius_modulation(self) -> None:
+        from eos_sim.core.kinematics import build_kinematics_timeline
+        from eos_sim.core.models import ARRHENIUS_B_ETCH_K, REF_TEMP_K
+        from eos_sim.physics.film_solver import FilmSolverState
+        from eos_sim.physics.radial import build_wafer_grid
+
+        grid = build_wafer_grid(resolution=24, wafer_radius_m=0.15)
+        shape = (24, 24)
+        h_m = np.full(shape, 50e-6, dtype=np.float64)
+        c = np.ones(shape, dtype=np.float64)
+        zeros = np.zeros(shape, dtype=np.float64)
+        r_m = np.hypot(grid.x_m, grid.y_m)
+        t_hot = 333.15  # 60 C
+        t_cold = REF_TEMP_K  # 23 C
+        t_film_k = np.where(r_m <= 0.05, t_hot, t_cold)
+
+        cfg = SimConfig(
+            grid_resolution=24,
+            etching_global_scale=1.0,
+            etching_saturation_thickness_um=1.0,
+            etching_shear_coeff=0.0,
+            etching_impingement_bonus=1.0,
+        )
+        cfg_si = cfg.to_si()
+        kin = build_kinematics_timeline(
+            _dispense_recipe("k", flow_rate_ml_min=0.0, rpm=500.0, duration_s=0.2),
+            MachineConfig.eos(),
+            cfg,
+        ).sample(0.0)
+        film = FilmSolverState(
+            h_m=h_m,
+            ux_m_s=zeros,
+            uy_m_s=zeros,
+            tau_w_pa=zeros,
+            c=c,
+            wet_mask=grid.wafer_mask.copy(),
+            wet_coverage_pct=100.0,
+            remaining_volume_m3=1e-6,
+            t_film_k=t_film_k,
+        )
+        mod = EtchingModule(record_keyframes=False)
+        mod.on_step(0.1, film, kin, grid, cfg_si)
+        res = mod.finalize(grid, cfg_si).final_etch_amount
+
+        hot_val = float(np.mean(res[grid.wafer_mask & (r_m <= 0.04)]))
+        cold_val = float(np.mean(res[grid.wafer_mask & (r_m >= 0.08)]))
+        expected_ratio = float(np.exp(ARRHENIUS_B_ETCH_K * (1.0 / REF_TEMP_K - 1.0 / t_hot)))
+        assert hot_val / cold_val == pytest.approx(expected_ratio, rel=1e-6)
+
+    def test_pure_non_etching_recipe_produces_zero_etching(self) -> None:
+        cfg = SimConfig(grid_resolution=40, output_fps=10.0, keyframe_fps=10.0)
+        diw_recipe = Recipe(
+            name="pure_diw",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1500.0,
+                    total_duration_s=0.3,
+                    spin_params=SpinParams(mode="Simple", rpm=500.0),
+                    steps=[Step(pos=0.0, speed=0.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        res = run_simulation(
+            diw_recipe,
+            MachineConfig.eos(),
+            cfg,
+            modules=[EtchingModule()],
+            dt_macro_s=0.05,
+        )
+        e_res: EtchingResult = res.module_outputs["etching"]
+        assert e_res.mean_etch_amount == 0.0
+        assert e_res.max_etch_amount == 0.0
+        assert np.all(e_res.final_etch_amount == 0.0)
+
+    def test_arrhenius_fallback_when_t_film_k_is_none(self) -> None:
+        from eos_sim.core.kinematics import KinematicsState
+        from eos_sim.physics.film_solver import FilmSolverState
+        from eos_sim.physics.radial import build_wafer_grid
+
+        grid = build_wafer_grid(resolution=16, wafer_radius_m=0.15)
+        cfg_si = SimConfig(grid_resolution=16).to_si()
+        n = grid.resolution
+        h_m = np.full((n, n), 2.0e-5, dtype=np.float64)
+        tau_w = np.zeros((n, n), dtype=np.float64)
+        ux = np.zeros((n, n), dtype=np.float64)
+        uy = np.zeros((n, n), dtype=np.float64)
+        c = np.ones((n, n), dtype=np.float64)
+
+        film_state = FilmSolverState(
+            h_m=h_m,
+            ux_m_s=ux,
+            uy_m_s=uy,
+            tau_w_pa=tau_w,
+            c=c,
+            wet_mask=grid.wafer_mask.copy(),
+            wet_coverage_pct=100.0,
+            remaining_volume_m3=float(np.sum(h_m[grid.wafer_mask])) * grid.cell_area_m2,
+            t_film_k=None,
+        )
+
+        f_cold = FluidProperties(name="DHF_23", etch_activity=1.0, temperature_c=23.0)
+        f_hot = FluidProperties(name="DHF_60", etch_activity=1.0, temperature_c=60.0)
+
+        mod_cold = EtchingModule(record_keyframes=False)
+        mod_hot = EtchingModule(record_keyframes=False)
+        kin_cold = KinematicsState(
+            time_s=0.1,
+            state="IDLE",
+            process_index=0,
+            active_arm_id=0,
+            is_spraying=False,
+            flow_rate_ml_min=0.0,
+            flow_rate_m3_s=0.0,
+            rpm=0.0,
+            omega_rad_s=0.0,
+            wafer_angle_rad=0.0,
+            nozzle_pos_chamber_mm=None,
+            nozzle_pos_wafer_mm=None,
+            nozzle_speed_mms=0.0,
+            step_label="test",
+            fluid=f_cold,
+        )
+        kin_hot = KinematicsState(
+            time_s=0.1,
+            state="IDLE",
+            process_index=0,
+            active_arm_id=0,
+            is_spraying=False,
+            flow_rate_ml_min=0.0,
+            flow_rate_m3_s=0.0,
+            rpm=0.0,
+            omega_rad_s=0.0,
+            wafer_angle_rad=0.0,
+            nozzle_pos_chamber_mm=None,
+            nozzle_pos_wafer_mm=None,
+            nozzle_speed_mms=0.0,
+            step_label="test",
+            fluid=f_hot,
+        )
+        mod_cold.on_step(0.1, film_state, kin_cold, grid, cfg_si)
+        mod_hot.on_step(0.1, film_state, kin_hot, grid, cfg_si)
+        res_cold = mod_cold.finalize(grid, cfg_si)
+        res_hot = mod_hot.finalize(grid, cfg_si)
+        assert res_hot.mean_etch_amount > res_cold.mean_etch_amount * 2.0
+

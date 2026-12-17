@@ -18,6 +18,7 @@ from eos_sim.core.kinematics import (
 )
 from eos_sim.core.models import (
     EnvironmentProperties,
+    EnvironmentPropertiesSI,
     FluidProperties,
     FluidPropertiesSI,
     MachineConfig,
@@ -65,13 +66,14 @@ class CoupledPhysicsModule(Protocol):
 
 @runtime_checkable
 class ContextAwarePhysicsModule(CoupledPhysicsModule, Protocol):
-    """Optional extension: modules that need Wafer/Tool SI context before stepping."""
+    """Optional extension: modules that need Wafer/Tool/Environment SI context before stepping."""
 
     def configure_context(
         self,
         *,
         wafer_si: WaferGeometrySI | None = None,
         machine_si: MachineConfigSI | None = None,
+        environment_si: EnvironmentPropertiesSI | None = None,
     ) -> None: ...
 
 
@@ -266,6 +268,7 @@ def build_coupled_module(
     frame_callback_fps: float | None = None,
     wafer_si: WaferGeometrySI | None = None,
     machine_si: MachineConfigSI | None = None,
+    environment_si: EnvironmentPropertiesSI | None = None,
 ) -> CoupledPhysicsModule:
     """Instantiate a registered CoupledPhysicsModule ('etching', 'pre', or 'charging') by name."""
     if name == "etching":
@@ -297,6 +300,7 @@ def build_coupled_module(
             frame_callback_fps=frame_callback_fps,
             wafer_si=wafer_si,
             machine_si=machine_si,
+            environment_si=environment_si,
         )
     raise ValueError(f"Unsupported coupled physics module: {name!r}")
 
@@ -375,7 +379,9 @@ def run_simulation(
     if modules:
         for mod in modules:
             if isinstance(mod, ContextAwarePhysicsModule):
-                mod.configure_context(wafer_si=wafer_si, machine_si=machine_si)
+                mod.configure_context(
+                    wafer_si=wafer_si, machine_si=machine_si, environment_si=env_si
+                )
 
     macro_dt = (1.0 / cfg.output_fps) if dt_macro_s is None else float(dt_macro_s)
     if macro_dt <= 0.0:
@@ -425,7 +431,8 @@ def run_simulation(
 
     dry_tracker = _DryOutTracker(cfg.dry_out_threshold_pct, film_0.wet_coverage_pct, kin_0)
     effective_track_chemistry = (
-        track_chemistry or any(getattr(m, "name", "") == "etching" for m in (modules or ()))
+        track_chemistry
+        or any(getattr(m, "name", "") in ("etching", "pre") for m in (modules or ()))
     )
 
     def _handle_substep(

@@ -285,10 +285,24 @@ class TestLivePreviewExports:
         film_mp4 = tmp_path / "film.mp4"
         etch_mp4 = tmp_path / "etch.mp4"
         prog_json = tmp_path / "progress.json"
+        etch_recipe = Recipe(
+            name="export_etch_test",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1000.0,
+                    total_duration_s=0.4,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=-40.0, speed=50.0), Step(pos=10.0, speed=50.0)],
+                    fluid=FluidProperties.dhf(),
+                ),
+            ],
+        )
 
         res = execute_simulation(
             SimulationRunSpec(
-                recipe=_sample_recipe(),
+                recipe=etch_recipe,
                 machine_config=MachineConfig.eos(),
                 sim_config=cfg,
                 enabled_modules=("pre",),

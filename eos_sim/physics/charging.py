@@ -10,27 +10,34 @@ from numba import njit, prange  # type: ignore[import-untyped]
 import numpy as np
 from numpy.typing import NDArray
 
-from eos_sim.core.config import PARAMETER_REGISTRY, SimConfigSI
+from eos_sim.core.config import SimConfigSI
 from eos_sim.core.kinematics import KinematicsState
-from eos_sim.core.models import MachineConfigSI, WaferGeometrySI
+from eos_sim.core.models import (
+    EnvironmentPropertiesSI,
+    MachineConfig,
+    MachineConfigSI,
+    WaferGeometry,
+    WaferGeometrySI,
+)
 from eos_sim.core.runtime import numba_cache_enabled
-from eos_sim.core.units import m_to_mm, rpm_to_rad_per_s
+from eos_sim.core.units import m_to_mm
 from eos_sim.physics.cadence import StepCadenceRecorder
 from eos_sim.physics.film_solver import (
     CriticalThicknessCache,
     FilmSolverState,
     resolve_edge_exclusion_mm,
-    resolve_nozzle_footprint_m,
 )
 from eos_sim.physics.radial import RadialProfile, WaferGrid, compute_radial_profile
 
 _VACUUM_PERMITTIVITY_F_M = 8.8541878128e-12
 _DRY_EPS_M = 1.0e-12
-_OMEGA_REF_RAD_S = rpm_to_rad_per_s(1000.0)
-_DEFAULT_CONDUCTIVITY_S_M = 5.0e-12
+_DEFAULT_CONDUCTIVITY_S_M = 5.5e-6
 _DEFAULT_REL_PERMITTIVITY = 80.0
-_DEFAULT_KPFM_CAP_F_M2 = float(PARAMETER_REGISTRY["kpfm_capacitance"].default)
-_SURFACE_DIFFUSIVITY_SCALE_M2_S = 1.0e-6  # maps dimensionless SimConfig.surface_diffusion_coeff to m^2/s
+_DEFAULT_IMPINGEMENT_BASE_M = MachineConfig.eos().to_si().impingement_radius_m()
+_DEFAULT_WAFER_KPFM_CAP_F_M2 = WaferGeometry().to_si().kpfm_capacitance_f_m2
+_MAX_TRANSPORT_SUBSTEPS = 256
+_REF_RH_FRAC = 0.45
+_RH_DIFFUSION_BETA = 6.0
 _NUMBA_CACHE = numba_cache_enabled(__file__)
 
 
@@ -85,20 +92,14 @@ def _evolve_charging_kernel(
     sigma_s: NDArray[np.float64],
     sigma_l: NDArray[np.float64],
     h_m: NDArray[np.float64],
-    ux_m_s: NDArray[np.float64],
-    uy_m_s: NDArray[np.float64],
     tau_w_pa: NDArray[np.float64],
     x_m: NDArray[np.float64],
     y_m: NDArray[np.float64],
-    r_m: NDArray[np.float64],
     wafer_mask: NDArray[np.bool_],
-    wafer_radius_m: float,
     h_crit_m: float,
     dt_s: float,
-    omega_rad_s: float,
     eff_base: float,
-    rpm_factor: float,
-    base_spin_decay_per_s: float,
+    interfacial_relax_coeff: float,
     spray_radius_m: float,
     conductivity_s_m: float,
     rel_permittivity: float,
@@ -106,22 +107,24 @@ def _evolve_charging_kernel(
     nozzle_x_m: float,
     nozzle_y_m: float,
 ) -> None:
-    """Evolve charge separation, dielectric relaxation, and liquid spin-off in SI units."""
+    """Evolve charge separation and separated bulk vs. interfacial relaxation in SI units."""
     n = sigma_s.shape[0]
-    omega_abs = abs(omega_rad_s)
-    omega_ratio = omega_abs / _OMEGA_REF_RAD_S
-    dynamic_eff = eff_base * (1.0 + rpm_factor * omega_ratio * omega_ratio)
 
     eps = max(1.0, rel_permittivity) * _VACUUM_PERMITTIVITY_F_M
     cond = max(conductivity_s_m, 1.0e-16)
-    k_relax = cond / eps
-    relax_factor = math.exp(-k_relax * dt_s)
-    phi1_relax = _phi1_neg(k_relax * dt_s)
+    k_bulk = cond / eps
+    x_bulk = k_bulk * dt_s
+    relax_bulk = math.exp(-x_bulk)
+    phi1_bulk = _phi1_neg(x_bulk)
+
+    k_int = max(0.0, interfacial_relax_coeff) * k_bulk
+    x_int = k_int * dt_s
+    relax_int = math.exp(-x_int)
+    phi1_int = _phi1_neg(x_int)
 
     use_spray = has_nozzle and (spray_radius_m > 0.0)
     inv_two_sig2 = (1.0 / (2.0 * spray_radius_m * spray_radius_m)) if use_spray else 0.0
     cutoff_r2 = (4.5 * spray_radius_m) ** 2 if use_spray else 0.0
-    inv_r_wafer = 1.0 / max(1.0e-6, wafer_radius_m)
 
     for i in prange(n):
         for j in range(n):
@@ -135,7 +138,6 @@ def _evolve_charging_kernel(
             ql = sigma_l[i, j]
 
             if hij > _DRY_EPS_M:
-                u_mag = math.hypot(ux_m_s[i, j], uy_m_s[i, j])
                 imp = 1.0
                 if use_spray:
                     dx_n = x_m[i, j] - nozzle_x_m
@@ -144,24 +146,130 @@ def _evolve_charging_kernel(
                     if r2 <= cutoff_r2:
                         imp = 1.0 + math.exp(-r2 * inv_two_sig2)
 
-                j_sep = dynamic_eff * tau_w_pa[i, j] * u_mag * imp
+                j_sep = eff_base * tau_w_pa[i, j] * imp
                 if hij >= h_crit_m:
-                    qs = qs * relax_factor + j_sep * dt_s * phi1_relax
+                    qs = qs * relax_int + j_sep * dt_s * phi1_int
                 else:
                     qs = qs + j_sep * dt_s
 
-                k_spin = (
-                    base_spin_decay_per_s * (1.0 + r_m[i, j] * inv_r_wafer) * (1.0 + omega_ratio)
-                    + u_mag * inv_r_wafer
-                )
-                k_l = k_relax + k_spin
-                x_l = k_l * dt_s
-                ql = ql * math.exp(-x_l) - j_sep * dt_s * _phi1_neg(x_l)
+                ql = ql * relax_bulk - j_sep * dt_s * phi1_bulk
             else:
                 ql = 0.0
 
             sigma_s[i, j] = qs
             sigma_l[i, j] = ql
+
+
+@njit(parallel=True, cache=_NUMBA_CACHE)  # type: ignore[untyped-decorator]
+def _advect_liquid_charge_kernel(
+    sigma_l: NDArray[np.float64],
+    sigma_l_buf: NDArray[np.float64],
+    h_m: NDArray[np.float64],
+    ux_m_s: NDArray[np.float64],
+    uy_m_s: NDArray[np.float64],
+    wafer_mask: NDArray[np.bool_],
+    dx_m: float,
+    dt_s: float,
+    cfl_max: float,
+) -> None:
+    """Advect liquid charge sigma_l with 2D conservative first-order upwind and wafer-rim outflow."""
+    if dt_s <= 0.0 or dx_m <= 0.0:
+        return
+
+    n = sigma_l.shape[0]
+    row_max_u = np.zeros(n, dtype=np.float64)
+    row_max_q = np.zeros(n, dtype=np.float64)
+    for i in prange(n):
+        mu = 0.0
+        mq = 0.0
+        for j in range(n):
+            if wafer_mask[i, j] and h_m[i, j] > _DRY_EPS_M:
+                u_sum = abs(ux_m_s[i, j]) + abs(uy_m_s[i, j])
+                if u_sum > mu:
+                    mu = u_sum
+                aq = abs(sigma_l[i, j])
+                if aq > mq:
+                    mq = aq
+        row_max_u[i] = mu
+        row_max_q[i] = mq
+
+    max_u = 0.0
+    max_q = 0.0
+    for i in range(n):
+        if row_max_u[i] > max_u:
+            max_u = row_max_u[i]
+        if row_max_q[i] > max_q:
+            max_q = row_max_q[i]
+
+    if max_u <= 1.0e-15 or max_q <= 1.0e-30:
+        return
+
+    cfl_cap = min(0.45, max(0.05, cfl_max))
+    n_sub = min(_MAX_TRANSPORT_SUBSTEPS, max(1, math.ceil(max_u * dt_s / (cfl_cap * dx_m))))
+    sub_dt = dt_s / float(n_sub)
+    inv_dx = 1.0 / dx_m
+
+    src = sigma_l
+    dst = sigma_l_buf
+    for _ in range(n_sub):
+        for i in prange(n):
+            for j in range(n):
+                if not wafer_mask[i, j] or h_m[i, j] <= _DRY_EPS_M:
+                    dst[i, j] = 0.0
+                    continue
+
+                q_c = src[i, j]
+                u_x = ux_m_s[i, j]
+                u_y = uy_m_s[i, j]
+
+                # East face (i, j + 1/2)
+                if j + 1 < n and wafer_mask[i, j + 1]:
+                    if h_m[i, j + 1] > _DRY_EPS_M:
+                        ue = 0.5 * (u_x + ux_m_s[i, j + 1])
+                        fe = ue * q_c if ue >= 0.0 else ue * src[i, j + 1]
+                    else:
+                        fe = 0.0
+                else:
+                    fe = u_x * q_c if u_x > 0.0 else 0.0
+
+                # West face (i, j - 1/2)
+                if j - 1 >= 0 and wafer_mask[i, j - 1]:
+                    if h_m[i, j - 1] > _DRY_EPS_M:
+                        uw = 0.5 * (ux_m_s[i, j - 1] + u_x)
+                        fw = uw * src[i, j - 1] if uw >= 0.0 else uw * q_c
+                    else:
+                        fw = 0.0
+                else:
+                    fw = u_x * q_c if u_x < 0.0 else 0.0
+
+                # North face (i + 1/2, j)
+                if i + 1 < n and wafer_mask[i + 1, j]:
+                    if h_m[i + 1, j] > _DRY_EPS_M:
+                        un = 0.5 * (u_y + uy_m_s[i + 1, j])
+                        fn = un * q_c if un >= 0.0 else un * src[i + 1, j]
+                    else:
+                        fn = 0.0
+                else:
+                    fn = u_y * q_c if u_y > 0.0 else 0.0
+
+                # South face (i - 1/2, j)
+                if i - 1 >= 0 and wafer_mask[i - 1, j]:
+                    if h_m[i - 1, j] > _DRY_EPS_M:
+                        us = 0.5 * (uy_m_s[i - 1, j] + u_y)
+                        fs = us * src[i - 1, j] if us >= 0.0 else us * q_c
+                    else:
+                        fs = 0.0
+                else:
+                    fs = u_y * q_c if u_y < 0.0 else 0.0
+
+                dst[i, j] = q_c - sub_dt * inv_dx * ((fe - fw) + (fn - fs))
+
+        src, dst = dst, src
+
+    if n_sub % 2 == 1:
+        for i in prange(n):
+            for j in range(n):
+                sigma_l[i, j] = src[i, j]
 
 
 @njit(parallel=True, cache=_NUMBA_CACHE)  # type: ignore[untyped-decorator]
@@ -171,45 +279,49 @@ def _diffuse_surface_charge_kernel(
     wafer_mask: NDArray[np.bool_],
     dx_m: float,
     dt_s: float,
-    diff_coeff: float,
+    diffusivity_m2_s: float,
     alpha_limit: float,
 ) -> None:
     """Diffuse surface charge inside wafer_mask with adaptive CFL-safe sub-stepping."""
-    if diff_coeff <= 0.0 or dt_s <= 0.0:
+    if diffusivity_m2_s <= 0.0 or dt_s <= 0.0:
         return
 
     n = sigma_s.shape[0]
-    diffusivity_m2_s = diff_coeff * _SURFACE_DIFFUSIVITY_SCALE_M2_S
     alpha_cap = min(0.24, max(1.0e-3, alpha_limit))
     dx2 = dx_m * dx_m
     fo_total = diffusivity_m2_s * dt_s / dx2
     if fo_total <= 0.0:
         return
 
-    n_sub = max(1, math.ceil(fo_total / alpha_cap))
-    alpha = fo_total / float(n_sub)
+    n_sub = min(_MAX_TRANSPORT_SUBSTEPS, max(1, math.ceil(fo_total / alpha_cap)))
+    alpha = min(alpha_cap, fo_total / float(n_sub))
 
+    src = sigma_s
+    dst = sigma_s_buf
     for _ in range(n_sub):
         for i in prange(n):
             for j in range(n):
                 if not wafer_mask[i, j]:
-                    sigma_s_buf[i, j] = 0.0
+                    dst[i, j] = 0.0
                     continue
-                center = sigma_s[i, j]
+                center = src[i, j]
                 lap = 0.0
                 if j + 1 < n and wafer_mask[i, j + 1]:
-                    lap += sigma_s[i, j + 1] - center
+                    lap += src[i, j + 1] - center
                 if j - 1 >= 0 and wafer_mask[i, j - 1]:
-                    lap += sigma_s[i, j - 1] - center
+                    lap += src[i, j - 1] - center
                 if i + 1 < n and wafer_mask[i + 1, j]:
-                    lap += sigma_s[i + 1, j] - center
+                    lap += src[i + 1, j] - center
                 if i - 1 >= 0 and wafer_mask[i - 1, j]:
-                    lap += sigma_s[i - 1, j] - center
-                sigma_s_buf[i, j] = center + alpha * lap
+                    lap += src[i - 1, j] - center
+                dst[i, j] = center + alpha * lap
 
+        src, dst = dst, src
+
+    if n_sub % 2 == 1:
         for i in prange(n):
             for j in range(n):
-                sigma_s[i, j] = sigma_s_buf[i, j]
+                sigma_s[i, j] = src[i, j]
 
 
 @njit(parallel=True, cache=_NUMBA_CACHE)  # type: ignore[untyped-decorator]
@@ -291,6 +403,7 @@ class ChargingModule:
         frame_callback_fps: float | None = None,
         wafer_si: WaferGeometrySI | None = None,
         machine_si: MachineConfigSI | None = None,
+        environment_si: EnvironmentPropertiesSI | None = None,
     ) -> None:
         self._cadence = StepCadenceRecorder[ChargingKeyframe](
             record_keyframes=record_keyframes,
@@ -299,11 +412,13 @@ class ChargingModule:
         )
         self._wafer_si = wafer_si
         self._machine_si = machine_si
+        self._environment_si = environment_si
         self._h_crit_cache = CriticalThicknessCache()
 
         self._sigma_s: NDArray[np.float64] | None = None
         self._sigma_s_buf: NDArray[np.float64] | None = None
         self._sigma_l: NDArray[np.float64] | None = None
+        self._sigma_l_buf: NDArray[np.float64] | None = None
         self._potential_v: NDArray[np.float64] | None = None
 
         self._mean_v: float = 0.0
@@ -320,12 +435,15 @@ class ChargingModule:
         *,
         wafer_si: WaferGeometrySI | None = None,
         machine_si: MachineConfigSI | None = None,
+        environment_si: EnvironmentPropertiesSI | None = None,
     ) -> None:
-        """Bind Wafer and Tool SI properties before simulation stepping."""
+        """Bind Wafer, Tool, and Environment SI properties before simulation stepping."""
         if wafer_si is not None:
             self._wafer_si = wafer_si
         if machine_si is not None:
             self._machine_si = machine_si
+        if environment_si is not None:
+            self._environment_si = environment_si
 
     def _make_keyframe(
         self,
@@ -349,6 +467,7 @@ class ChargingModule:
         self._sigma_s = np.zeros((resolution, resolution), dtype=np.float64)
         self._sigma_s_buf = np.zeros((resolution, resolution), dtype=np.float64)
         self._sigma_l = np.zeros((resolution, resolution), dtype=np.float64)
+        self._sigma_l_buf = np.zeros((resolution, resolution), dtype=np.float64)
         self._potential_v = np.zeros((resolution, resolution), dtype=np.float64)
 
     def _ensure_initialized(
@@ -381,6 +500,7 @@ class ChargingModule:
         assert self._sigma_s is not None
         assert self._sigma_s_buf is not None
         assert self._sigma_l is not None
+        assert self._sigma_l_buf is not None
         assert self._potential_v is not None
 
         nozzle_m = kin_state.nozzle_pos_wafer_m
@@ -400,43 +520,35 @@ class ChargingModule:
         )
 
         h_crit_m = self._h_crit_cache.get(sim_config_si, self._wafer_si, kin_state.fluid)
-        spray_radius_m = resolve_nozzle_footprint_m(
-            sim_config_si.charging_spray_radius_m, self._machine_si
+        spray_radius_m = (
+            self._machine_si.impingement_radius_m()
+            if self._machine_si is not None
+            else _DEFAULT_IMPINGEMENT_BASE_M
         )
-        # Sign convention: legacy charging_efficiency > 0 corresponds to the default wafer polarity
-        # of -1, so the effective efficiency is -efficiency * polarity (unchanged for the default).
-        eff_base = (
-            -sim_config_si.charging_efficiency * self._wafer_si.surface_charge_polarity
-            if self._wafer_si is not None
-            else sim_config_si.charging_efficiency
+        # Polarity is governed solely by Wafer surface_charge_polarity with non-negative efficiency.
+        polarity = (
+            self._wafer_si.surface_charge_polarity if self._wafer_si is not None else -1.0
         )
-        # Wafer oxide stack sets the physical C_kpfm; the SimConfig value acts only as a relative
-        # AutoTuner scale (cfg / registry default), so the default config reproduces C_kpfm exactly.
+        eff_base = sim_config_si.charging_efficiency * polarity
+        # KPFM capacitance is derived exclusively from the Wafer oxide stack.
         eff_cap = (
             self._wafer_si.kpfm_capacitance_f_m2
-            * (sim_config_si.kpfm_capacitance / _DEFAULT_KPFM_CAP_F_M2)
             if self._wafer_si is not None
-            else sim_config_si.kpfm_capacitance
+            else _DEFAULT_WAFER_KPFM_CAP_F_M2
         )
 
         _evolve_charging_kernel(
             self._sigma_s,
             self._sigma_l,
             film_state.h_m,
-            film_state.ux_m_s,
-            film_state.uy_m_s,
             film_state.tau_w_pa,
             grid.x_m,
             grid.y_m,
-            grid.r_m,
             grid.wafer_mask,
-            grid.wafer_radius_m,
             h_crit_m,
             float(dt_s),
-            kin_state.omega_rad_s,
             eff_base,
-            sim_config_si.charging_rpm_factor,
-            sim_config_si.charging_base_spin_decay_per_s,
+            sim_config_si.charging_interfacial_relax_coeff,
             spray_radius_m,
             cond,
             rel_perm,
@@ -445,13 +557,33 @@ class ChargingModule:
             ny,
         )
 
+        _advect_liquid_charge_kernel(
+            self._sigma_l,
+            self._sigma_l_buf,
+            film_state.h_m,
+            film_state.ux_m_s,
+            film_state.uy_m_s,
+            grid.wafer_mask,
+            grid.dx_m,
+            float(dt_s),
+            sim_config_si.cfl_max,
+        )
+
+        rh_frac = (
+            self._environment_si.relative_humidity_frac
+            if self._environment_si is not None
+            else _REF_RH_FRAC
+        )
+        eff_diffusivity_m2_s = sim_config_si.surface_diffusion_coeff_m2_s * math.exp(
+            _RH_DIFFUSION_BETA * (rh_frac - _REF_RH_FRAC)
+        )
         _diffuse_surface_charge_kernel(
             self._sigma_s,
             self._sigma_s_buf,
             grid.wafer_mask,
             grid.dx_m,
             float(dt_s),
-            sim_config_si.surface_diffusion_coeff,
+            eff_diffusivity_m2_s,
             sim_config_si.charging_diffusion_stability_limit,
         )
 

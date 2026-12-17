@@ -12,7 +12,7 @@ from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfigSI
 from eos_sim.core.kinematics import KinematicsState
-from eos_sim.core.models import MachineConfigSI, WaferGeometrySI
+from eos_sim.core.models import EnvironmentPropertiesSI, MachineConfigSI, WaferGeometrySI
 from eos_sim.core.runtime import numba_cache_enabled
 from eos_sim.core.units import m_to_mm
 from eos_sim.physics.cadence import StepCadenceRecorder
@@ -25,7 +25,11 @@ from eos_sim.physics.film_solver import (
 from eos_sim.physics.radial import RadialProfile, WaferGrid, compute_radial_profile
 
 _DRY_EPS_M = 1.0e-12
-_REF_SURFACE_TENSION_MN_M = 72.8
+_REF_SURFACE_TENSION_MN_M = 72.3
+_PARTICLE_SLIP_FACTOR = 0.6
+_REF_PARTICLE_SIZE_NM = 30.0
+_DEFAULT_NOZZLE_RADIUS_M = 0.002
+_DLVO_SUPPRESSION_WEIGHT = 0.85
 _NUMBA_CACHE = numba_cache_enabled(__file__)
 
 
@@ -84,26 +88,26 @@ def _accumulate_cleaning_dose_kernel(
     instant_rate: NDArray[np.float64],
     h_m: NDArray[np.float64],
     tau_w_pa: NDArray[np.float64],
+    c: NDArray[np.float64],
     x_m: NDArray[np.float64],
     y_m: NDArray[np.float64],
-    r_m: NDArray[np.float64],
     wafer_mask: NDArray[np.bool_],
     dt_s: float,
     pre_alpha: float,
     pre_beta: float,
-    q_ratio: float,
-    gamma_base_per_m: float,
+    pre_undercut_coeff: float,
+    p_jet_pa: float,
     sigma_m: float,
     has_nozzle: bool,
     nozzle_x_m: float,
     nozzle_y_m: float,
 ) -> None:
-    """Compute instantaneous hydrodynamic + impingement cleaning rate and accumulate dose."""
+    """Compute instantaneous hydrodynamic, jet-impingement, and undercut rate and accumulate dose."""
     n = dose.shape[0]
-    use_imp = has_nozzle and (pre_beta > 0.0) and (q_ratio > 0.0) and (sigma_m > 0.0)
+    use_imp = has_nozzle and (pre_beta > 0.0) and (p_jet_pa > 0.0) and (sigma_m > 0.0)
     inv_two_sig2 = (1.0 / (2.0 * sigma_m * sigma_m)) if use_imp else 0.0
     cutoff_r2 = (4.5 * sigma_m) ** 2 if use_imp else 0.0
-    use_gamma = gamma_base_per_m > 0.0
+    use_undercut = pre_undercut_coeff > 0.0
 
     for i in prange(n):
         for j in range(n):
@@ -118,10 +122,15 @@ def _accumulate_cleaning_dose_kernel(
                 dy_n = y_m[i, j] - nozzle_y_m
                 r2 = dx_n * dx_n + dy_n * dy_n
                 if r2 <= cutoff_r2:
-                    r_imp = pre_beta * q_ratio * math.exp(-r2 * inv_two_sig2)
+                    r_imp = pre_beta * p_jet_pa * math.exp(-r2 * inv_two_sig2)
 
-            atten = math.exp(-gamma_base_per_m * r_m[i, j]) if use_gamma else 1.0
-            r_total = (r_shear + r_imp) * atten
+            r_undercut = 0.0
+            if use_undercut:
+                cij = c[i, j]
+                if cij > 0.0:
+                    r_undercut = pre_undercut_coeff * cij
+
+            r_total = r_shear + r_imp + r_undercut
             if r_total < 0.0:
                 r_total = 0.0
             instant_rate[i, j] = r_total
@@ -143,12 +152,10 @@ def _update_defects_kernel(
     dx_m: float,
     h_crit_m: float,
     dt_s: float,
-    defect_cali: float,
-    trans_sensitivity: float,
     redep_coeff: float,
-    surface_tension_factor: float,
+    redep_factor: float,
 ) -> int:
-    """Advance particle detachment, continuum-velocity transport, and re-deposition."""
+    """Advance particle detachment, near-wall slip transport, and re-deposition."""
     n_particles = state.shape[0]
     n_grid = instant_rate.shape[0]
     inv_dx = 1.0 / dx_m
@@ -169,13 +176,13 @@ def _update_defects_kernel(
 
         if st == 0:
             if local_rate > 0.0:
-                k_desorp = defect_cali * local_rate / adhesion_resistance[p]
+                k_desorp = local_rate / adhesion_resistance[p]
                 p_desorp = 1.0 - math.exp(-k_desorp * dt_s)
                 if u_rand[p] < p_desorp:
                     state[p] = 1
         elif st == 1:
-            x_new = x + trans_sensitivity * ux_m_s[row_i, col_j] * dt_s
-            y_new = y + trans_sensitivity * uy_m_s[row_i, col_j] * dt_s
+            x_new = x + _PARTICLE_SLIP_FACTOR * ux_m_s[row_i, col_j] * dt_s
+            y_new = y + _PARTICLE_SLIP_FACTOR * uy_m_s[row_i, col_j] * dt_s
             if (x_new * x_new + y_new * y_new) > r2_wafer:
                 px_m[p] = x_new
                 py_m[p] = y_new
@@ -192,7 +199,7 @@ def _update_defects_kernel(
                 state[p] = 0
             elif redep_coeff > 0.0:
                 rate_new = instant_rate[row_new, col_new]
-                k_redep = redep_coeff * surface_tension_factor * math.exp(-rate_new)
+                k_redep = redep_coeff * redep_factor * math.exp(-rate_new)
                 p_redep = 1.0 - math.exp(-k_redep * dt_s)
                 if u_rand[p] < p_redep:
                     state[p] = 0
@@ -243,8 +250,10 @@ class PREModule:
         *,
         wafer_si: WaferGeometrySI | None = None,
         machine_si: MachineConfigSI | None = None,
+        environment_si: EnvironmentPropertiesSI | None = None,
     ) -> None:
         """Bind Wafer and Tool SI properties before simulation stepping."""
+        del environment_si
         if wafer_si is not None:
             self._wafer_si = wafer_si
         if machine_si is not None:
@@ -284,11 +293,14 @@ class PREModule:
         self._py_m = (radii_m * np.sin(phis)).astype(np.float64)
         self._init_r_mm = (radii_m * m_to_mm(1.0)).astype(np.float64)
 
-        dp_nm = rng.lognormal(mean=2.8, sigma=0.4, size=count).astype(np.float64)
-        self._dp_nm = dp_nm
-        self._adhesion_resistance = np.clip(50.0 / np.maximum(dp_nm, 1.0), 0.2, 20.0).astype(
+        median_dp_nm = max(1.0, float(sim_config_si.pre_defect_size_m) * 1.0e9)
+        dp_nm = rng.lognormal(mean=math.log(median_dp_nm), sigma=0.4, size=count).astype(
             np.float64
         )
+        self._dp_nm = dp_nm
+        self._adhesion_resistance = np.clip(
+            _REF_PARTICLE_SIZE_NM / np.maximum(dp_nm, 1.0), 0.05, 20.0
+        ).astype(np.float64)
         self._state = np.zeros(count, dtype=np.int8)
 
     def _ensure_initialized(
@@ -328,29 +340,35 @@ class PREModule:
 
         nozzle_m = kin_state.nozzle_pos_wafer_m
         has_nozzle = (kin_state.flow_rate_m3_s > 0.0) and (nozzle_m is not None)
-        q_ratio = (
-            float(kin_state.flow_rate_m3_s) / max(1.0e-12, sim_config_si.pre_q_ref_m3_s)
-            if has_nozzle
-            else 0.0
+        nozzle_radius_m = (
+            self._machine_si.nozzle_radius_m
+            if self._machine_si is not None
+            else _DEFAULT_NOZZLE_RADIUS_M
         )
+        rho_kg_m3 = kin_state.fluid.density_kg_m3 if kin_state.fluid is not None else 998.0
+        if has_nozzle and nozzle_radius_m > 0.0:
+            v_jet = float(kin_state.flow_rate_m3_s) / (math.pi * nozzle_radius_m * nozzle_radius_m)
+            p_jet_pa = 0.5 * rho_kg_m3 * v_jet * v_jet
+        else:
+            p_jet_pa = 0.0
         nx = float(nozzle_m[0]) if nozzle_m is not None else 0.0
         ny = float(nozzle_m[1]) if nozzle_m is not None else 0.0
 
-        sigma_m = resolve_nozzle_footprint_m(sim_config_si.pre_grid_size_m, self._machine_si)
+        sigma_m = resolve_nozzle_footprint_m(sim_config_si.nozzle_impact_radius_m, self._machine_si)
         _accumulate_cleaning_dose_kernel(
             self._dose,
             self._instant_rate,
             film_state.h_m,
             film_state.tau_w_pa,
+            film_state.c,
             grid.x_m,
             grid.y_m,
-            grid.r_m,
             grid.wafer_mask,
             float(dt_s),
             sim_config_si.pre_alpha,
             sim_config_si.pre_beta,
-            q_ratio,
-            sim_config_si.pre_gamma_base_per_m,
+            sim_config_si.pre_undercut_coeff,
+            p_jet_pa,
             max(1.0e-6, sigma_m),
             has_nozzle,
             nx,
@@ -359,12 +377,14 @@ class PREModule:
 
         h_crit_m = self._h_crit_cache.get(sim_config_si, self._wafer_si, kin_state.fluid)
 
-        st_mn_m = (
-            kin_state.fluid.surface_tension_mn_m
-            if kin_state.fluid is not None
-            else _REF_SURFACE_TENSION_MN_M
-        )
-        surface_tension_factor = math.sqrt(_REF_SURFACE_TENSION_MN_M / max(st_mn_m, 1.0))
+        if kin_state.fluid is not None:
+            st_eff_mn_m = kin_state.fluid.effective_surface_tension_mn_m()
+            dlvo = kin_state.fluid.dlvo_repulsion_factor()
+        else:
+            st_eff_mn_m = _REF_SURFACE_TENSION_MN_M
+            dlvo = 0.5
+        st_factor = max(st_eff_mn_m, 0.0) / _REF_SURFACE_TENSION_MN_M
+        redep_factor = st_factor * (1.0 - _DLVO_SUPPRESSION_WEIGHT * dlvo)
 
         u_rand = self._rng.random((self._state.shape[0],))
         removed = _update_defects_kernel(
@@ -381,10 +401,8 @@ class PREModule:
                 grid.dx_m,
                 h_crit_m,
                 float(dt_s),
-                sim_config_si.pre_defect_cali,
-                sim_config_si.pre_trans_sensitivity,
                 sim_config_si.pre_redep_coeff,
-                surface_tension_factor,
+                redep_factor,
         )
         self._removed_count = removed
         total_n = self._state.shape[0]

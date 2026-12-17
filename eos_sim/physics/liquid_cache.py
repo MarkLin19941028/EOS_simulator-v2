@@ -849,6 +849,7 @@ def replay_coupled_modules(
     record_keyframes: bool = True,
     wafer: WaferGeometry | None = None,
     machine_config: MachineConfig | None = None,
+    environment: EnvironmentProperties | None = None,
     cancel_event: Any | None = None,
     on_progress: Callable[[float], None] | None = None,
 ) -> SimulationResult | None:
@@ -856,15 +857,18 @@ def replay_coupled_modules(
     cfg_si = sim_config.to_si()
     base_machine = machine_config if machine_config is not None else trajectory.machine_config
     eff_wafer = wafer if wafer is not None else trajectory.wafer
-    eff_machine, _ = resolve_physics_context(base_machine, eff_wafer)
+    eff_env_in = environment if environment is not None else trajectory.environment
+    eff_machine, eff_env = resolve_physics_context(base_machine, eff_wafer, eff_env_in)
     machine_si = eff_machine.to_si()
     wafer_si = machine_si.wafer
+    env_si = eff_env.to_si()
     modules: list[CoupledPhysicsModule] = [
         build_coupled_module(
             name,
             record_keyframes=record_keyframes,
             wafer_si=wafer_si,
             machine_si=machine_si,
+            environment_si=env_si,
         )
         for name in module_names
     ]

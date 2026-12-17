@@ -310,15 +310,14 @@ def test_pre_calibration_fixed_seed_and_auto_log_scale() -> None:
     assert result.best_config.pre_seed == fixed_seed
     spec_map = {s.name: s for s in result.resolved_parameters}
     assert spec_map["pre_alpha"].use_log_scale is True
-    assert spec_map["pre_defect_cali"].use_log_scale is True
     assert spec_map["pre_beta"].use_log_scale is False
     assert result.best_train_nrmse <= result.baseline_train_nrmse
 
-    # Charging normalized defaults exclude pure global divisor kpfm_capacitance
+    # Charging normalized defaults exclude pure global scale charging_efficiency
     chg_norm_names = [s.name for s in default_tuning_parameters("charging", normalization="mean")]
-    assert "kpfm_capacitance" not in chg_norm_names
+    assert "charging_efficiency" not in chg_norm_names
     chg_raw_names = [s.name for s in default_tuning_parameters("charging", normalization="none")]
-    assert "kpfm_capacitance" in chg_raw_names
+    assert "charging_efficiency" in chg_raw_names
 
     # Re-evaluating best_config produces identical PRE% output (zero stochastic seed drift)
     re_eval = run_simulation(
@@ -510,28 +509,30 @@ def test_default_tuning_parameters_identifiability() -> None:
     for mode in ("global_scale", "mean", "minmax", "none"):
         pre_names = [s.name for s in default_tuning_parameters("pre", normalization=mode)]  # type: ignore[arg-type]
         assert "pre_defect_cali" not in pre_names
-        assert {"pre_alpha", "pre_beta", "pre_gamma_base", "pre_redep_coeff"}.issubset(pre_names)
+        assert {"pre_alpha", "pre_beta", "pre_redep_coeff", "pre_undercut_coeff"}.issubset(
+            pre_names
+        )
 
-    # Default normalization for default_tuning_parameters("pre") also excludes pre_defect_cali
-    assert "pre_defect_cali" not in [s.name for s in default_tuning_parameters("pre")]
+    # Default normalization for default_tuning_parameters("pre") includes active PRE knobs
+    assert "pre_alpha" in [s.name for s in default_tuning_parameters("pre")]
 
     # Etching & Charging: pure global scale excluded for normalized/global_scale, included for none
     for mode in ("global_scale", "mean", "minmax"):
         etch_names = [s.name for s in default_tuning_parameters("etching", normalization=mode)]  # type: ignore[arg-type]
         assert "etching_global_scale" not in etch_names
         chg_names = [s.name for s in default_tuning_parameters("charging", normalization=mode)]  # type: ignore[arg-type]
-        assert "kpfm_capacitance" not in chg_names
-        assert "charging_rpm_factor" in chg_names
+        assert "charging_efficiency" not in chg_names
+        assert "charging_interfacial_relax_coeff" in chg_names
 
     assert "etching_global_scale" in [
         s.name for s in default_tuning_parameters("etching", normalization="none")
     ]
-    assert "kpfm_capacitance" in [
+    assert "charging_efficiency" in [
         s.name for s in default_tuning_parameters("charging", normalization="none")
     ]
 
 
-def test_multi_rpm_charging_global_scale_recovery_and_capacitance_fold() -> None:
+def test_multi_rpm_charging_global_scale_recovery_and_efficiency_fold() -> None:
     machine = MachineConfig.eos()
     train_low = _make_calibration_recipe("chg_300", rpm=300.0, fluid=FluidProperties.diw())
     train_high = _make_calibration_recipe("chg_1000", rpm=1000.0, fluid=FluidProperties.diw())
@@ -539,8 +540,8 @@ def test_multi_rpm_charging_global_scale_recovery_and_capacitance_fold() -> None
 
     true_cfg = SimConfig(
         grid_resolution=32,
-        charging_rpm_factor=8.0,
-        kpfm_capacitance=2.0e-11,  # 5x smaller than default 1.0e-10 -> K* = 5.0
+        charging_interfacial_relax_coeff=1.0e-3,
+        charging_efficiency=5.0e-4,  # 5x larger than base 1.0e-4 -> K* = 5.0
         edge_exclusion_mm=3.0,
     )
     entries: list[CalibrationDatasetEntry] = []
@@ -572,15 +573,19 @@ def test_multi_rpm_charging_global_scale_recovery_and_capacitance_fold() -> None
 
     base_cfg = SimConfig(
         grid_resolution=32,
-        charging_rpm_factor=1.0,
-        kpfm_capacitance=1.0e-10,
+        charging_interfacial_relax_coeff=1.0e-4,
+        charging_efficiency=1.0e-4,
         edge_exclusion_mm=3.0,
     )
     result = run_calibration(
         entries,
         base_cfg,
         target="charging",
-        parameters=[TuningParameterSpec("charging_rpm_factor", low=0.0, high=20.0)],
+        parameters=[
+            TuningParameterSpec(
+                "charging_interfacial_relax_coeff", low=1.0e-5, high=1.0e-1, log_scale=True
+            )
+        ],
         normalization="global_scale",
         edge_exclusion_mm=3.0,
         n_trials=12,
@@ -593,8 +598,10 @@ def test_multi_rpm_charging_global_scale_recovery_and_capacitance_fold() -> None
     assert result.normalization == "global_scale"
     assert result.global_scale_factor is not None
     assert result.global_scale_factor == pytest.approx(5.0, rel=0.15)
-    assert result.best_params["charging_rpm_factor"] == pytest.approx(8.0, rel=0.15)
-    assert result.best_config.kpfm_capacitance == pytest.approx(2.0e-11, rel=0.15)
+    assert result.best_params["charging_interfacial_relax_coeff"] == pytest.approx(
+        1.0e-3, rel=0.25
+    )
+    assert result.best_config.charging_efficiency == pytest.approx(5.0e-4, rel=0.15)
     assert result.best_train_nrmse < 0.05
     assert result.best_val_nrmse is not None and result.best_val_nrmse < 0.05
 
@@ -622,8 +629,8 @@ def test_multi_rpm_charging_global_scale_recovery_and_capacitance_fold() -> None
     applied_1 = result.apply_to_config(SimConfig(grid_resolution=150))
     applied_2 = result.apply_to_config(applied_1)
     assert applied_1.grid_resolution == 150
-    assert applied_1.kpfm_capacitance == pytest.approx(result.best_config.kpfm_capacitance)
-    assert applied_2.kpfm_capacitance == pytest.approx(applied_1.kpfm_capacitance)
+    assert applied_1.charging_efficiency == pytest.approx(result.best_config.charging_efficiency)
+    assert applied_2.charging_efficiency == pytest.approx(applied_1.charging_efficiency)
 
 
 def test_etching_global_scale_analytical_fold() -> None:
@@ -819,9 +826,11 @@ def test_fold_global_scale_and_apply_to_config_edge_cases() -> None:
             edge_exclusion_mm=3.0,
             used_pre_seed=None,
             resolved_parameters=(),
-            baseline_params={"charging_rpm_factor": 1.0},
-            best_params={"charging_rpm_factor": 2.0},
-            best_config=SimConfig(charging_rpm_factor=2.0, kpfm_capacitance=5.0e-11),
+            baseline_params={"charging_interfacial_relax_coeff": 1.0e-4},
+            best_params={"charging_interfacial_relax_coeff": 2.0e-4},
+            best_config=SimConfig(
+                charging_interfacial_relax_coeff=2.0e-4, charging_efficiency=2.0e-4
+            ),
             baseline_train_nrmse=0.5,
             best_train_nrmse=0.1,
             baseline_val_nrmse=None,
@@ -835,19 +844,17 @@ def test_fold_global_scale_and_apply_to_config_edge_cases() -> None:
             n_workers=1,
             global_scale_factor=2.0,
         )
-        applied = result.apply_to_config(SimConfig(kpfm_capacitance=1.0e-10))
-        assert applied.kpfm_capacitance == pytest.approx(1.0e-10)
-        assert applied.charging_rpm_factor == pytest.approx(2.0)
+        applied = result.apply_to_config(SimConfig(charging_efficiency=1.0e-4))
+        assert applied.charging_efficiency == pytest.approx(1.0e-4)
+        assert applied.charging_interfacial_relax_coeff == pytest.approx(2.0e-4)
 
 
 def test_default_tuning_parameters_edge_cases() -> None:
     for mode in ("global_scale", "mean", "minmax"):
         chg_names = [s.name for s in default_tuning_parameters("charging", normalization=mode)]  # type: ignore[arg-type]
-        assert "kpfm_capacitance" not in chg_names
         assert "charging_efficiency" not in chg_names
 
     raw_names = [s.name for s in default_tuning_parameters("charging", normalization="none")]
-    assert "kpfm_capacitance" in raw_names
     assert "charging_efficiency" in raw_names
 
     with pytest.raises(ValueError, match="Unsupported normalization mode"):

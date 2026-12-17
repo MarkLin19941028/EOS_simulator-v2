@@ -51,7 +51,7 @@ _LEGACY_CONFIG_KEY_MAP: dict[str, tuple[str, Callable[[float], float | int]]] = 
     "PRE_DEFECT_CALI": ("pre_defect_cali", float),
     "PRE_TRANS_SENSITIVITY": ("pre_trans_sensitivity", float),
     "PRE_REDEP_COEFF": ("pre_redep_coeff", float),
-    "CHARGING_EFFICIENCY": ("charging_efficiency", float),
+    "CHARGING_EFFICIENCY": ("charging_efficiency", lambda v: abs(float(v))),
     "CHARGING_RPM_FACTOR": ("charging_rpm_factor", float),
     "SURFACE_DIFFUSION_COEFF": ("surface_diffusion_coeff", float),
     "DIFFUSION_STABILITY_LIMIT": ("charging_diffusion_stability_limit", float),
@@ -305,7 +305,7 @@ def _sim_config_from_legacy(merged_params: dict[str, str]) -> SimConfig:
             config_kwargs[field_name] = converter(float(value_str))
         except ValueError:
             continue
-    return SimConfig(**config_kwargs)
+    return SimConfig.from_dict(config_kwargs)
 
 
 def _base_fluid_from_legacy(
@@ -838,10 +838,14 @@ def parse_recipe_json_text(text: str) -> LoadedRecipeBundle:
         if "environment" in payload
         else EnvironmentProperties.cleanroom_air()
     )
+    raw_sim_config = payload.get("sim_config", {})
+    if isinstance(raw_sim_config, dict) and "charging_efficiency" in raw_sim_config:
+        raw_sim_config = dict(raw_sim_config)
+        raw_sim_config["charging_efficiency"] = abs(float(raw_sim_config["charging_efficiency"]))
     return LoadedRecipeBundle(
         recipe=Recipe.from_dict(recipe_dict),
         machine_config=machine_config,
-        sim_config=SimConfig.from_dict(payload.get("sim_config", {})),
+        sim_config=SimConfig.from_dict(raw_sim_config if isinstance(raw_sim_config, dict) else {}),
         wafer=wafer,
         environment=environment,
     )

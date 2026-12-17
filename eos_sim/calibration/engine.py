@@ -73,22 +73,20 @@ CORE_PARAMETERS_BY_TARGET: dict[CalibrationTarget, tuple[str, ...]] = {
     "pre": (
         "pre_alpha",
         "pre_beta",
-        "pre_gamma_base",
         "pre_redep_coeff",
+        "pre_undercut_coeff",
     ),
     "charging": (
         "charging_efficiency",
-        "charging_rpm_factor",
+        "charging_interfacial_relax_coeff",
         "surface_diffusion_coeff",
-        "charging_base_spin_decay_per_s",
-        "kpfm_capacitance",
     ),
 }
 
 _PURE_SCALE_PARAMS_BY_TARGET: dict[CalibrationTarget, frozenset[str]] = {
     "etching": frozenset({"etching_global_scale"}),
     "pre": frozenset(),
-    "charging": frozenset({"kpfm_capacitance", "charging_efficiency"}),
+    "charging": frozenset({"charging_efficiency"}),
 }
 
 UPSTREAM_THIN_FILM_PARAMETERS: tuple[str, ...] = (
@@ -307,6 +305,7 @@ def _run_target_radial_profile(
             record_keyframes=False,
             wafer=wafer,
             machine_config=machine,
+            environment=environment,
         )
         if sim_res is None:
             raise RuntimeError(f"Cached replay cancelled/failed for recipe {recipe.name!r}")

@@ -147,7 +147,9 @@ def execute_simulation(spec: SimulationRunSpec) -> SimulationResult:
         effective_track_chemistry = (
             spec.track_chemistry
             or "etching" in enabled_set
+            or "pre" in enabled_set
             or spec.video.etching_path is not None
+            or spec.video.pre_path is not None
         )
         return run_simulation(
             spec.recipe,

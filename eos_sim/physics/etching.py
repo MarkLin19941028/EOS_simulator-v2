@@ -12,7 +12,13 @@ from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfigSI
 from eos_sim.core.kinematics import KinematicsState
-from eos_sim.core.models import MachineConfigSI, WaferGeometrySI
+from eos_sim.core.models import (
+    ARRHENIUS_B_ETCH_K,
+    REF_TEMP_K,
+    EnvironmentPropertiesSI,
+    MachineConfigSI,
+    WaferGeometrySI,
+)
 from eos_sim.core.runtime import numba_cache_enabled
 from eos_sim.core.units import m_to_mm
 from eos_sim.physics.cadence import StepCadenceRecorder
@@ -57,6 +63,7 @@ def _accumulate_etching_kernel(
     h_m: NDArray[np.float64],
     tau_w_pa: NDArray[np.float64],
     c: NDArray[np.float64],
+    t_film_k: NDArray[np.float64],
     x_m: NDArray[np.float64],
     y_m: NDArray[np.float64],
     wafer_mask: NDArray[np.bool_],
@@ -69,6 +76,9 @@ def _accumulate_etching_kernel(
     has_nozzle: bool,
     nozzle_x_m: float,
     nozzle_y_m: float,
+    has_t_film: bool,
+    arrhenius_b_k: float,
+    ref_temp_k: float,
 ) -> float:
     """Accumulate continuum-coupled etching amount across all wafer cells in parallel."""
     n = etch.shape[0]
@@ -95,7 +105,13 @@ def _accumulate_etching_kernel(
                 cij = c[i, j]
                 if cij > 0.0:
                     sat_factor = math.tanh(hij * inv_sat_h) if inv_sat_h > 0.0 else 1.0
-                    shear_factor = 1.0 + shear_coeff * tau_w_pa[i, j]
+                    tau_ij = tau_w_pa[i, j]
+                    shear_factor = 1.0 + shear_coeff * (tau_ij ** (1.0 / 3.0)) if tau_ij > 0.0 else 1.0
+                    temp_factor = 1.0
+                    if has_t_film:
+                        t_ij = t_film_k[i, j]
+                        if t_ij > 0.0:
+                            temp_factor = math.exp(arrhenius_b_k * (1.0 / ref_temp_k - 1.0 / t_ij))
                     imp_factor = 1.0
                     if use_imp:
                         dx_n = x_m[i, j] - nozzle_x_m
@@ -103,7 +119,7 @@ def _accumulate_etching_kernel(
                         r2 = dx_n * dx_n + dy_n * dy_n
                         if r2 <= cutoff_r2:
                             imp_factor = 1.0 + imp_excess * math.exp(-r2 * inv_two_sig2)
-                    rate = global_scale * cij * sat_factor * shear_factor * imp_factor
+                    rate = global_scale * cij * temp_factor * sat_factor * shear_factor * imp_factor
                     if rate > 0.0:
                         etch[i, j] += rate * dt_s
             rsum += etch[i, j]
@@ -142,14 +158,17 @@ class EtchingModule:
         self._etch: NDArray[np.float64] | None = None
         self._mean_etch: float = 0.0
         self._mean_history: list[float] = []
+        self._has_active_chemistry: bool = False
 
     def configure_context(
         self,
         *,
         wafer_si: WaferGeometrySI | None = None,
         machine_si: MachineConfigSI | None = None,
+        environment_si: EnvironmentPropertiesSI | None = None,
     ) -> None:
         """Bind Wafer and Tool SI properties before simulation stepping."""
+        del environment_si
         if wafer_si is not None:
             self._wafer_si = wafer_si
         if machine_si is not None:
@@ -197,12 +216,15 @@ class EtchingModule:
         self._ensure_initialized(grid, kin_state, sim_config_si)
         assert self._etch is not None
 
-        etch_activity = (
-            kin_state.fluid.effective_etch_activity() if kin_state.fluid is not None else 0.0
-        )
-        eff_scale = sim_config_si.etching_global_scale * etch_activity
+        eff_scale = sim_config_si.etching_global_scale
 
-        if eff_scale > 0.0:
+        if not self._has_active_chemistry:
+            if (kin_state.fluid is not None and kin_state.fluid.etch_activity > 0.0) or (
+                film_state.c.size > 0 and float(np.max(film_state.c)) > 0.0
+            ):
+                self._has_active_chemistry = True
+
+        if eff_scale > 0.0 and self._has_active_chemistry:
             nozzle_m = kin_state.nozzle_pos_wafer_m
             has_nozzle = (kin_state.flow_rate_m3_s > 0.0) and (nozzle_m is not None)
             nx = float(nozzle_m[0]) if nozzle_m is not None else 0.0
@@ -211,12 +233,29 @@ class EtchingModule:
                 sim_config_si.nozzle_impact_radius_m, self._machine_si
             )
 
+            auto_temp = (
+                kin_state.fluid.auto_temp_scaling if kin_state.fluid is not None else True
+            )
+            has_t_film = auto_temp and (film_state.t_film_k is not None)
+            if auto_temp and film_state.t_film_k is None and kin_state.fluid is not None:
+                raw_t_k = getattr(kin_state.fluid, "temperature_k", None)
+                if raw_t_k is None:
+                    raw_t_k = float(kin_state.fluid.temperature_c) + 273.15
+                t_fluid_k = max(250.0, float(raw_t_k))
+                eff_scale *= math.exp(
+                    ARRHENIUS_B_ETCH_K * ((1.0 / REF_TEMP_K) - (1.0 / t_fluid_k))
+                )
+            t_film_arr = (
+                film_state.t_film_k if film_state.t_film_k is not None else film_state.h_m
+            )
+
             self._mean_etch = float(
                 _accumulate_etching_kernel(
                     self._etch,
                     film_state.h_m,
                     film_state.tau_w_pa,
                     film_state.c,
+                    t_film_arr,
                     grid.x_m,
                     grid.y_m,
                     grid.wafer_mask,
@@ -229,6 +268,9 @@ class EtchingModule:
                     has_nozzle,
                     nx,
                     ny,
+                    has_t_film,
+                    ARRHENIUS_B_ETCH_K,
+                    REF_TEMP_K,
                 )
             )
         if self._cadence.record_step(dt_s, kin_state, sim_config_si, self._make_keyframe):

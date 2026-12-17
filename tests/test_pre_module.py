@@ -14,8 +14,12 @@ import numpy as np
 import pytest
 
 from eos_sim.core.config import SimConfig
+from eos_sim.core.kinematics import ArmState, KinematicsState
 from eos_sim.core.models import FluidProperties, MachineConfig, Process, Recipe, SpinParams, Step
+from eos_sim.core.presets import DEFAULT_FLUID_PRESETS
+from eos_sim.physics.film_solver import FilmSolverState
 from eos_sim.physics.pre import PREKeyframe, PREModule, PREResult
+from eos_sim.physics.radial import build_wafer_grid
 from eos_sim.physics.runner import run_simulation
 from eos_sim.reporting import (
     BackgroundJobManager,
@@ -121,8 +125,6 @@ class TestPREPhysicsAndReproducibility:
             output_fps=20.0,
             keyframe_fps=10.0,
             pre_defect_count=800,
-            pre_defect_cali=25.0,
-            pre_trans_sensitivity=50.0,
             pre_seed=1234,
         )
         cfg_b = replace(cfg_a, pre_seed=5678)
@@ -152,11 +154,9 @@ class TestPREPhysicsAndReproducibility:
             grid_resolution=40,
             output_fps=20.0,
             keyframe_fps=10.0,
-            pre_alpha=0.05,
-            pre_beta=0.8,
+            pre_alpha=0.5,
+            pre_beta=1.0e-3,
             pre_defect_count=5000,
-            pre_defect_cali=20.0,
-            pre_trans_sensitivity=80.0,
             pre_redep_coeff=0.02,
             pre_seed=42,
         )
@@ -205,11 +205,9 @@ class TestPREPhysicsAndReproducibility:
             grid_resolution=40,
             output_fps=20.0,
             keyframe_fps=10.0,
-            pre_alpha=0.05,
-            pre_beta=0.8,
+            pre_alpha=0.5,
+            pre_beta=1.0e-3,
             pre_defect_count=1500,
-            pre_defect_cali=20.0,
-            pre_trans_sensitivity=80.0,
             pre_redep_coeff=0.01,
             pre_seed=99,
         )
@@ -247,6 +245,282 @@ class TestPREPhysicsAndReproducibility:
         )
         assert proc.returncode == 0, proc.stderr or proc.stdout
 
+    def test_lower_surface_tension_reduces_redeposition_under_identical_hydrodynamics(
+        self,
+    ) -> None:
+        grid = build_wafer_grid(40)
+        n = grid.resolution
+        h_m = np.where(grid.wafer_mask, 5.0e-5, 0.0)
+        zeros = np.zeros((n, n), dtype=np.float64)
+        tau_detach = np.where(grid.wafer_mask, 20.0, 0.0)
+
+        detach_state = FilmSolverState(
+            h_m=h_m,
+            ux_m_s=zeros,
+            uy_m_s=zeros,
+            tau_w_pa=tau_detach,
+            c=zeros,
+            wet_mask=grid.wafer_mask,
+            wet_coverage_pct=100.0,
+            remaining_volume_m3=1.0e-6,
+        )
+        redep_state = FilmSolverState(
+            h_m=h_m,
+            ux_m_s=zeros,
+            uy_m_s=zeros,
+            tau_w_pa=zeros,
+            c=zeros,
+            wet_mask=grid.wafer_mask,
+            wet_coverage_pct=100.0,
+            remaining_volume_m3=1.0e-6,
+        )
+
+        def _run_redep(fluid: FluidProperties) -> PREResult:
+            mod = PREModule(record_keyframes=False)
+            kin = KinematicsState(
+                time_s=0.0,
+                state=ArmState.RUNNING_PROCESS,
+                process_index=0,
+                active_arm_id=1,
+                is_spraying=False,
+                flow_rate_ml_min=0.0,
+                flow_rate_m3_s=0.0,
+                rpm=500.0,
+                omega_rad_s=50.0,
+                wafer_angle_rad=0.0,
+                nozzle_pos_chamber_mm=None,
+                nozzle_pos_wafer_mm=None,
+                nozzle_speed_mms=0.0,
+                step_label="test",
+                fluid=fluid,
+            )
+            cfg_detach = SimConfig(
+                grid_resolution=40,
+                pre_alpha=5.0,
+                pre_beta=0.0,
+                pre_redep_coeff=0.0,
+                pre_undercut_coeff=0.0,
+                pre_defect_count=2000,
+                pre_seed=42,
+                critical_dewetting_thickness_um=1.0,
+                critical_dewetting_override=True,
+            ).to_si()
+            cfg_redep = SimConfig(
+                grid_resolution=40,
+                pre_alpha=0.0,
+                pre_beta=0.0,
+                pre_redep_coeff=3.0,
+                pre_undercut_coeff=0.0,
+                pre_defect_count=2000,
+                pre_seed=42,
+                critical_dewetting_thickness_um=1.0,
+                critical_dewetting_override=True,
+            ).to_si()
+            mod.on_step(0.1, detach_state, kin, grid, cfg_detach)
+            for _ in range(5):
+                mod.on_step(0.05, redep_state, kin, grid, cfg_redep)
+            return mod.finalize(grid, cfg_redep)
+
+        res_diw = _run_redep(FluidProperties.diw())
+        res_ipa = _run_redep(FluidProperties.ipa())
+
+        redep_diw = int(np.count_nonzero(res_diw.final_defect_state == 0))
+        redep_ipa = int(np.count_nonzero(res_ipa.final_defect_state == 0))
+        assert redep_ipa < redep_diw
+
+    def test_high_ph_aqueous_achieves_higher_pre_than_neutral_diw(self) -> None:
+        def _recipe_for(fluid: FluidProperties) -> Recipe:
+            return Recipe(
+                name=f"ph_{fluid.name}",
+                spin_dir="ccw",
+                processes=[
+                    Process(
+                        arm_id=1,
+                        flow_rate_ml_min=1500.0,
+                        total_duration_s=0.5,
+                        spin_params=SpinParams(mode="Simple", rpm=900.0),
+                        steps=[Step(pos=-50.0, speed=50.0), Step(pos=15.0, speed=50.0)],
+                        fluid=fluid,
+                    )
+                ],
+            )
+
+        cfg = SimConfig(
+            grid_resolution=40,
+            output_fps=20.0,
+            keyframe_fps=10.0,
+            pre_alpha=0.1,
+            pre_beta=1.0e-3,
+            pre_redep_coeff=2.0,
+            pre_undercut_coeff=0.0,
+            pre_defect_count=2000,
+            pre_seed=42,
+        )
+        res_diw: PREResult = run_simulation(
+            _recipe_for(DEFAULT_FLUID_PRESETS["DIW"]),
+            MachineConfig.eos(),
+            cfg,
+            modules=[PREModule()],
+        ).module_outputs["pre"]
+        res_nh3: PREResult = run_simulation(
+            _recipe_for(DEFAULT_FLUID_PRESETS["DI-NH3"]),
+            MachineConfig.eos(),
+            cfg,
+            modules=[PREModule()],
+        ).module_outputs["pre"]
+        res_sc1: PREResult = run_simulation(
+            _recipe_for(replace(DEFAULT_FLUID_PRESETS["SC1"], temperature_c=23.0)),
+            MachineConfig.eos(),
+            cfg,
+            modules=[PREModule()],
+        ).module_outputs["pre"]
+
+        assert res_nh3.overall_pre_pct > res_diw.overall_pre_pct
+        assert res_sc1.overall_pre_pct > res_diw.overall_pre_pct
+
+    def test_jet_dynamic_pressure_scales_with_nozzle_orifice_radius(self) -> None:
+        recipe = _clean_recipe("jet_orifice", flow_rate_ml_min=1500.0, rpm=900.0, duration_s=0.4)
+        cfg = SimConfig(
+            grid_resolution=40,
+            output_fps=20.0,
+            keyframe_fps=10.0,
+            pre_alpha=0.0,
+            pre_beta=1.0e-3,
+            pre_redep_coeff=0.0,
+            pre_undercut_coeff=0.0,
+            pre_defect_count=1500,
+            pre_seed=42,
+        )
+        res_small: PREResult = run_simulation(
+            recipe,
+            replace(MachineConfig.eos(), nozzle_radius_mm=1.2),
+            cfg,
+            modules=[PREModule()],
+        ).module_outputs["pre"]
+        res_large: PREResult = run_simulation(
+            recipe,
+            replace(MachineConfig.eos(), nozzle_radius_mm=3.0),
+            cfg,
+            modules=[PREModule()],
+        ).module_outputs["pre"]
+
+        assert float(np.mean(res_small.final_cleaning_dose)) > float(
+            np.mean(res_large.final_cleaning_dose)
+        )
+        assert res_small.overall_pre_pct > res_large.overall_pre_pct
+
+    def test_retired_pre_parameters_do_not_affect_results(self) -> None:
+        recipe = _clean_recipe("retired_params", flow_rate_ml_min=1500.0, rpm=900.0, duration_s=0.4)
+        cfg_base = SimConfig(
+            grid_resolution=40,
+            output_fps=20.0,
+            keyframe_fps=10.0,
+            pre_defect_count=500,
+            pre_seed=42,
+        )
+        cfg_retired = replace(
+            cfg_base,
+            pre_defect_cali=999.0,
+            pre_trans_sensitivity=5.0,
+            pre_gamma_base=0.5,
+            pre_q_ref_ml_min=200.0,
+            pre_grid_size_mm=20.0,
+        )
+        res_base: PREResult = run_simulation(
+            recipe, MachineConfig.eos(), cfg_base, modules=[PREModule()]
+        ).module_outputs["pre"]
+        res_retired: PREResult = run_simulation(
+            recipe, MachineConfig.eos(), cfg_retired, modules=[PREModule()]
+        ).module_outputs["pre"]
+
+        assert res_base.overall_pre_pct == res_retired.overall_pre_pct
+        assert np.array_equal(res_base.final_cleaning_dose, res_retired.final_cleaning_dose)
+        assert np.array_equal(res_base.final_defect_x_mm, res_retired.final_defect_x_mm)
+        assert np.array_equal(res_base.final_defect_y_mm, res_retired.final_defect_y_mm)
+        assert np.array_equal(res_base.final_defect_state, res_retired.final_defect_state)
+
+    def test_undercut_coeff_increases_removal_for_etchant_fluids_only(self) -> None:
+        def _recipe_for(fluid: FluidProperties) -> Recipe:
+            return Recipe(
+                name=f"undercut_{fluid.name}",
+                spin_dir="ccw",
+                processes=[
+                    Process(
+                        arm_id=1,
+                        flow_rate_ml_min=1500.0,
+                        total_duration_s=0.5,
+                        spin_params=SpinParams(mode="Simple", rpm=900.0),
+                        steps=[Step(pos=-50.0, speed=50.0), Step(pos=15.0, speed=50.0)],
+                        fluid=fluid,
+                    )
+                ],
+            )
+
+        cfg_zero = SimConfig(
+            grid_resolution=40,
+            output_fps=20.0,
+            keyframe_fps=10.0,
+            pre_alpha=0.05,
+            pre_beta=1.0e-3,
+            pre_redep_coeff=0.2,
+            pre_undercut_coeff=0.0,
+            pre_defect_count=1500,
+            pre_seed=42,
+        )
+        cfg_pos = replace(cfg_zero, pre_undercut_coeff=1.5)
+
+        for key in ("SC1", "DHF (1:500)"):
+            fluid = DEFAULT_FLUID_PRESETS[key]
+            r0: PREResult = run_simulation(
+                _recipe_for(fluid), MachineConfig.eos(), cfg_zero, modules=[PREModule()]
+            ).module_outputs["pre"]
+            r1: PREResult = run_simulation(
+                _recipe_for(fluid), MachineConfig.eos(), cfg_pos, modules=[PREModule()]
+            ).module_outputs["pre"]
+            assert float(np.mean(r1.final_cleaning_dose)) > float(np.mean(r0.final_cleaning_dose))
+            assert r1.overall_pre_pct > r0.overall_pre_pct
+
+        diw = DEFAULT_FLUID_PRESETS["DIW"]
+        diw0: PREResult = run_simulation(
+            _recipe_for(diw), MachineConfig.eos(), cfg_zero, modules=[PREModule()]
+        ).module_outputs["pre"]
+        diw1: PREResult = run_simulation(
+            _recipe_for(diw), MachineConfig.eos(), cfg_pos, modules=[PREModule()]
+        ).module_outputs["pre"]
+        assert diw1.overall_pre_pct == diw0.overall_pre_pct
+        assert np.array_equal(diw1.final_cleaning_dose, diw0.final_cleaning_dose)
+
+    def test_larger_particle_size_monotonically_increases_pre_and_median_dp(self) -> None:
+        recipe = _clean_recipe("particle_size", flow_rate_ml_min=1500.0, rpm=900.0, duration_s=0.4)
+        base_cfg = SimConfig(
+            grid_resolution=40,
+            output_fps=20.0,
+            keyframe_fps=10.0,
+            pre_alpha=0.1,
+            pre_beta=1.0e-3,
+            pre_redep_coeff=0.2,
+            pre_undercut_coeff=0.0,
+            pre_defect_count=1500,
+            pre_seed=42,
+        )
+        results = [
+            run_simulation(
+                recipe,
+                MachineConfig.eos(),
+                replace(base_cfg, pre_defect_size_nm=size_nm),
+                modules=[PREModule()],
+            ).module_outputs["pre"]
+            for size_nm in (30.0, 60.0, 100.0)
+        ]
+
+        r30, r60, r100 = results
+        assert r30.overall_pre_pct < r60.overall_pre_pct < r100.overall_pre_pct
+        assert (
+            float(np.median(r30.final_defect_dp_nm))
+            < float(np.median(r60.final_defect_dp_nm))
+            < float(np.median(r100.final_defect_dp_nm))
+        )
+
 
 class TestPREExportsVideoAndJobs:
     def test_pre_csv_png_streaming_video_and_background_job(self, tmp_path: Path) -> None:
@@ -255,11 +529,9 @@ class TestPREExportsVideoAndJobs:
             grid_resolution=40,
             output_fps=10.0,
             keyframe_fps=10.0,
-            pre_alpha=0.05,
-            pre_beta=0.8,
+            pre_alpha=0.5,
+            pre_beta=1.0e-3,
             pre_defect_count=400,
-            pre_defect_cali=25.0,
-            pre_trans_sensitivity=60.0,
             pre_seed=42,
         )
 

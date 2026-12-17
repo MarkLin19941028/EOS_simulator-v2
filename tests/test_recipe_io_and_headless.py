@@ -340,7 +340,7 @@ class TestRecipeExportHelpers:
             transition_arm_speed_ratio=0.75,
             etching_saturation_thickness_um=3.5,
             pre_defect_count=5000,
-            charging_efficiency=-2.5e-5,
+            charging_efficiency=2.5e-5,
         )
 
         txt = format_legacy_recipe_text(recipe, machine_config=machine, sim_config=cfg)
@@ -352,7 +352,11 @@ class TestRecipeExportHelpers:
         assert parsed.sim_config.transition_arm_speed_ratio == pytest.approx(0.75)
         assert parsed.sim_config.etching_saturation_thickness_um == pytest.approx(3.5)
         assert parsed.sim_config.pre_defect_count == 5000
-        assert parsed.sim_config.charging_efficiency == pytest.approx(-2.5e-5)
+        assert parsed.sim_config.charging_efficiency == pytest.approx(2.5e-5)
+
+        legacy_neg_txt = txt.replace("CHARGING_EFFICIENCY=2.5e-05", "CHARGING_EFFICIENCY=-2.5e-05")
+        parsed_neg = parse_legacy_recipe_text(legacy_neg_txt, format_hint="txt", name="legacy_neg")
+        assert parsed_neg.sim_config.charging_efficiency == pytest.approx(2.5e-5)
 
         assert len(parsed.recipe.processes) == 3
         p1, p2, p3 = parsed.recipe.processes

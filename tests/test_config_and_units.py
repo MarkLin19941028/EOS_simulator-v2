@@ -87,6 +87,12 @@ class TestSimConfigAndRegistry:
         assert si.charging_base_spin_decay_per_s == pytest.approx(cfg.charging_base_spin_decay_per_s)
         assert si.grid_resolution == cfg.grid_resolution
         assert si.cfl_max == pytest.approx(cfg.cfl_max)
+        assert si.pre_alpha == pytest.approx(0.05)
+        assert si.pre_beta == pytest.approx(1.0e-3)
+        assert si.pre_redep_coeff == pytest.approx(0.2)
+        assert si.pre_undercut_coeff == pytest.approx(0.5)
+        assert si.pre_defect_size_m == pytest.approx(30.0e-9)
+        assert si.surface_diffusion_coeff_m2_s == pytest.approx(cfg.surface_diffusion_coeff * 1.0e-6)
 
     def test_validation_rejects_invalid_values(self) -> None:
         with pytest.raises(ValueError, match="grid_resolution"):
@@ -103,6 +109,15 @@ class TestSimConfigAndRegistry:
 
         with pytest.raises(ValueError, match="center_pause_s"):
             SimConfig(center_pause_s=-0.5)
+
+        with pytest.raises(ValueError, match="pre_undercut_coeff"):
+            SimConfig(pre_undercut_coeff=-0.1)
+
+        with pytest.raises(ValueError, match="pre_defect_size_nm"):
+            SimConfig(pre_defect_size_nm=0.0)
+
+        with pytest.raises(ValueError, match="pre_redep_coeff"):
+            SimConfig(pre_redep_coeff=-0.05)
 
     def test_dict_round_trip(self) -> None:
         custom = SimConfig(grid_resolution=300, edge_exclusion_mm=5.0, etching_tau_s=0.5)

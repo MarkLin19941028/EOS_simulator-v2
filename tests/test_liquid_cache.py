@@ -61,7 +61,7 @@ class TestLiquidTrajectoryCache:
             pre_defect_count=500,
             pre_defect_cali=25.0,
             pre_redep_coeff=0.1,
-            charging_efficiency=-1e-5,
+            charging_efficiency=1e-5,
             charging_rpm_factor=12.0,
             surface_diffusion_coeff=0.5,
             charging_base_spin_decay_per_s=4.0,

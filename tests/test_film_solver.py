@@ -83,7 +83,7 @@ class TestMassConservationAndPhysicsInvariants:
             initial_freshness=1.0,
         )
 
-        fluid = FluidProperties.diw().to_si()
+        fluid = FluidProperties.dhf().to_si()
         omega = rpm_to_rad_per_s(300.0, "ccw")
         solver.update_derived_fields(omega_rad_s=omega, fluid_si=fluid)
         state = solver.state()
@@ -102,7 +102,7 @@ class TestMassConservationAndPhysicsInvariants:
     def test_chemical_freshness_aging_is_dt_invariant(self) -> None:
         grid = build_wafer_grid(resolution=40, wafer_radius_m=0.15)
         cfg = SimConfig(grid_resolution=40, etching_tau_s=0.3, leveling_coeff=0.0)
-        fluid = FluidProperties.diw().to_si()
+        fluid = FluidProperties.dhf().to_si()
 
         solver_1step = ContinuumFilmSolver(
             grid=grid,
@@ -164,7 +164,7 @@ class TestMassConservationAndPhysicsInvariants:
         grid = build_wafer_grid(resolution=80, wafer_radius_m=0.15)
         cfg = SimConfig(grid_resolution=80)
         solver = ContinuumFilmSolver(grid=grid, sim_config_si=cfg.to_si())
-        fluid = FluidProperties.diw().to_si()
+        fluid = FluidProperties.dhf().to_si()
         q_m3_s = ml_per_min_to_m3_per_s(1500.0)
         omega = rpm_to_rad_per_s(1000.0, "ccw")
         nozzle_pos_m = np.array([0.0, 0.0], dtype=np.float64)
@@ -207,7 +207,7 @@ class TestMassConservationAndPhysicsInvariants:
         s_ser = ContinuumFilmSolver(grid=g_ser, sim_config_si=cfg_si)
         s_ho = ContinuumFilmSolver(grid=g_ho, sim_config_si=cfg_si)
 
-        fluid = FluidProperties.diw().to_si()
+        fluid = FluidProperties.dhf().to_si()
         q_m3_s = ml_per_min_to_m3_per_s(1500.0)
         omega = rpm_to_rad_per_s(500.0, "ccw")
         nozzle_pos_m = np.array([0.04, -0.02], dtype=np.float64)
@@ -304,7 +304,7 @@ class TestMassConservationAndPhysicsInvariants:
         s_chem = ContinuumFilmSolver(grid=g1, sim_config_si=cfg_si, initial_thickness_m=um_to_m(25.0))
         s_honly = ContinuumFilmSolver(grid=g2, sim_config_si=cfg_si, initial_thickness_m=um_to_m(25.0))
 
-        fluid = FluidProperties.diw().to_si()
+        fluid = FluidProperties.dhf().to_si()
         q_m3_s = ml_per_min_to_m3_per_s(1500.0)
         omega = rpm_to_rad_per_s(300.0, "ccw")
         nozzle_pos_m = np.array([0.05, 0.0], dtype=np.float64)
@@ -428,7 +428,7 @@ class TestNozzleRadialMomentumProxy:
 
         grid = build_wafer_grid(resolution=64, wafer_radius_m=0.15)
         cfg_si = SimConfig(grid_resolution=64, nozzle_impact_radius_mm=5.0).to_si()
-        fluid = FluidProperties.diw().to_si()
+        fluid = FluidProperties.dhf().to_si()
         q_m3_s = ml_per_min_to_m3_per_s(1500.0)
         omega = rpm_to_rad_per_s(50.0, "ccw")
         nozzle_pos_m = np.array([0.0, 0.0], dtype=np.float64)
@@ -457,7 +457,7 @@ class TestNozzleRadialMomentumProxy:
     def test_centered_nozzle_on_odd_grid_cell_center_stays_cfl_stable(self) -> None:
         grid = build_wafer_grid(resolution=65, wafer_radius_m=0.15)
         cfg_si = SimConfig(grid_resolution=65, nozzle_impact_radius_mm=3.0).to_si()
-        fluid = FluidProperties.diw().to_si()
+        fluid = FluidProperties.dhf().to_si()
         q_m3_s = ml_per_min_to_m3_per_s(2000.0)
         omega = rpm_to_rad_per_s(20.0, "ccw")
         nozzle_pos_m = np.array([0.0, 0.0], dtype=np.float64)
@@ -656,3 +656,82 @@ class TestMultiProcessMassConservationAndCache:
         monkeypatch.setattr(lc_mod, "_MEMMAP_SCHEMA_VERSION", lc_mod._MEMMAP_SCHEMA_VERSION + 1)
         key_v3 = lc_mod.compute_liquid_cache_key(recipe, machine, cfg, grid_resolution=40)
         assert key_v2 != key_v3
+
+
+class TestAdvectedChemicalActivity:
+    def test_dispense_injects_etch_activity_and_diw_quenches_from_center(self) -> None:
+        grid = build_wafer_grid(resolution=48, wafer_radius_m=0.15)
+        cfg_si = SimConfig(grid_resolution=48, etching_tau_s=1.0).to_si()
+        solver = ContinuumFilmSolver(
+            grid=grid,
+            sim_config_si=cfg_si,
+            initial_thickness_m=um_to_m(20.0),
+            initial_freshness=0.0,
+        )
+
+        dhf = FluidProperties.dhf().to_si()
+        diw = FluidProperties.diw().to_si()
+        sc1 = DEFAULT_FLUID_PRESETS["SC1"].to_si()
+        q_m3_s = ml_per_min_to_m3_per_s(1500.0)
+        omega = rpm_to_rad_per_s(600.0, "ccw")
+        center = np.array([0.0, 0.0], dtype=np.float64)
+
+        # 1. Pure DIW dispense onto zero-activity film keeps activity identically 0.0
+        diw_solver = ContinuumFilmSolver(
+            grid=grid,
+            sim_config_si=cfg_si,
+            initial_thickness_m=um_to_m(20.0),
+            initial_freshness=0.0,
+        )
+        diw_solver.step(0.1, omega, diw, q_m3_s, center, track_chemistry=True)
+        assert np.all(diw_solver.state().c == 0.0)
+
+        # 2. SC1 (etch_activity=0.4) dispense injects bounded <= 0.4 activity
+        sc1_solver = ContinuumFilmSolver(
+            grid=grid,
+            sim_config_si=cfg_si,
+            initial_thickness_m=um_to_m(20.0),
+            initial_freshness=0.0,
+        )
+        sc1_solver.step(0.2, omega, sc1, q_m3_s, center, track_chemistry=True)
+        sc1_c = sc1_solver.state().c[grid.wafer_mask]
+        assert np.max(sc1_c) > 0.1
+        assert np.max(sc1_c) <= sc1.etch_activity + 1e-12
+
+        # 3. DHF (etch_activity=1.0) followed by DIW (0.0) quenches center first while outer retains activity
+        for _ in range(4):
+            solver.step(0.05, omega, dhf, q_m3_s, center, track_chemistry=True)
+        c_after_dhf = solver.state().c
+        r_m = np.hypot(grid.x_m, grid.y_m)
+        center_mask = grid.wafer_mask & (r_m <= 0.02)
+        outer_mask = grid.wafer_mask & (r_m >= 0.09)
+        assert float(np.mean(c_after_dhf[center_mask])) > 0.5
+
+        solver.step(0.1, omega, diw, q_m3_s, center, track_chemistry=True)
+        c_after_diw = solver.state().c
+        assert float(np.mean(c_after_diw[center_mask])) < 0.2
+        assert float(np.mean(c_after_diw[outer_mask])) > float(np.mean(c_after_diw[center_mask]))
+
+    def test_high_activity_etchant_to_diw_preserves_activity_above_one(self) -> None:
+        grid = build_wafer_grid(resolution=40, wafer_radius_m=0.15)
+        cfg_si = SimConfig(grid_resolution=40, etching_tau_s=100.0).to_si()
+        strong_dhf = FluidProperties(name="StrongDHF", etch_activity=2.0).to_si()
+        diw = FluidProperties.diw().to_si()
+        q_m3_s = ml_per_min_to_m3_per_s(1500.0)
+        omega = rpm_to_rad_per_s(800.0, "ccw")
+        center = np.array([0.0, 0.0], dtype=np.float64)
+
+        solver = ContinuumFilmSolver(
+            grid=grid,
+            sim_config_si=cfg_si,
+            initial_thickness_m=um_to_m(20.0),
+            initial_freshness=0.0,
+        )
+        for _ in range(10):
+            solver.step(0.05, omega, strong_dhf, q_m3_s, center, track_chemistry=True)
+
+        assert float(np.max(solver.state().c[grid.wafer_mask])) > 1.5
+        solver.step(0.02, omega, diw, q_m3_s, center, track_chemistry=True)
+        assert float(np.max(solver.state().c[grid.wafer_mask])) > 1.2
+
+

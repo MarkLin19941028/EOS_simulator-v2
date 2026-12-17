@@ -46,7 +46,7 @@ Canonical vocabulary, definitions, and unit conventions for `eos_sim` (v2). All 
 
 - **Liquid Film Thickness ($h(x, y, t)$)**: Continuous local liquid layer height on the wafer surface ($\mu\text{m}$ in UI, $\text{m}$ in solver), evolving via mass-conserving lubrication PDE.
 - **Wall Shear Stress ($\tau_w(x, y, t)$)**: Hydrodynamic shear stress exerted by the flowing liquid film on the wafer surface ($\text{Pa}$), computed directly from the velocity profile and film thickness.
-- **Chemical Freshness / Concentration ($c(x, y, t)$)**: Normalized active reactant concentration ($[0, 1]$) advected/mixed with incoming nozzle fluid and decaying via reaction/aging $\tau_{\text{chem}}$.
+- **Chemical Activity / Freshness ($a_{\text{chem}}(x, y, t)$ / $c(x, y, t)$)**: Non-negative advected active reactant strength ($\ge 0$; `0.0` for non-etching rinse fluids such as DIW) mixed with incoming nozzle fluid and decaying via reaction/aging $\tau_{\text{chem}}$.
 - **Critical Dewetting Thickness ($h_{\text{crit}}$)**: Minimum stable continuous film thickness ($\mu\text{m}$); cells with $h < h_{\text{crit}}$ are classified as **Dry** (dewetted), and cells with $h \ge h_{\text{crit}}$ as **Wet**.
 - **Dry-out Front**: Moving boundary between Wet and Dry regions during spin-dry or evaporation.
 - **Wet Coverage Ratio (%)**: Fraction of active wafer area ($r \le R$) where $h \ge h_{\text{crit}}$.
@@ -62,7 +62,7 @@ Canonical vocabulary, definitions, and unit conventions for `eos_sim` (v2). All 
 ### Calibration & Optimization
 
 - **DOE Calibration (AutoTuner v2)**: Multi-recipe parameter estimation workflow fitting physical parameters simultaneously against multiple experimental datasets (split into Train and Validation recipes).
-- **Global Scale-Invariant Calibration (`global_scale` / $K^*$)**: Default DOE normalization mode solving a single shared least-squares scale factor $K^*$ across all `train` entries to preserve cross-recipe amplitude ratios while analytically folding $K^*$ back into the target's physical scale parameter (`etching_global_scale` or `kpfm_capacitance`).
+- **Global Scale-Invariant Calibration (`global_scale` / $K^*$)**: Default DOE normalization mode solving a single shared least-squares scale factor $K^*$ across all `train` entries to preserve cross-recipe amplitude ratios while analytically folding $K^*$ back into the target's physical scale parameter (`etching_global_scale` or `charging_efficiency`).
 - **Log-scale Search Space**: Optuna sampling with `log=True` for parameters spanning multiple orders of magnitude (e.g., conductivity, capacitance).
 - **Normalized RMSE / $R^2$**: Scale-invariant goodness-of-fit metrics over the valid wafer radius (excluding Edge Exclusion).
 
