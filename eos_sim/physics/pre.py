@@ -438,7 +438,7 @@ class PREModule:
             self._dose,
             grid,
             interval_mm=m_to_mm(sim_config_si.report_interval_m),
-            edge_exclusion_mm=resolve_edge_exclusion_mm(sim_config_si, self._wafer_si),
+            edge_exclusion_mm=resolve_edge_exclusion_mm(self._wafer_si),
         )
         scale_mm = m_to_mm(1.0)
         return PREResult(

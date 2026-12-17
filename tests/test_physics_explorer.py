@@ -82,28 +82,45 @@ class TestPhysicsExplorerConfigBinding:
         ]
 
     def test_spec_kpi_and_figure_builders_across_all_three_modules(self) -> None:
+        from dataclasses import replace
+        from eos_sim.core.models import WaferGeometry
+
         cfg = SimConfig(grid_resolution=40, pre_defect_count=200, keyframe_fps=10.0)
+        custom_wafer = replace(WaferGeometry(), edge_exclusion_mm=6.0)
         modules = [
             build_coupled_module("etching", record_keyframes=True),
             build_coupled_module("pre", record_keyframes=True),
             build_coupled_module("charging", record_keyframes=True),
         ]
-        res = run_simulation(_fast_recipe(), MachineConfig.eos(), cfg, modules=modules, dt_macro_s=0.05)
+        res = run_simulation(
+            _fast_recipe(),
+            MachineConfig.eos(),
+            cfg,
+            wafer=custom_wafer,
+            modules=modules,
+            dt_macro_s=0.05,
+        )
+        assert res.edge_exclusion_mm == pytest.approx(6.0)
 
         for mod_name, spec in EXPLORER_SPECS.items():
             mod_res = res.module_outputs[mod_name]
             assert isinstance(mod_res, spec.result_type)
 
-            kpis = spec.kpi_builder(mod_res, res, cfg)
+            kpis = spec.kpi_builder(mod_res, res)
             assert len(kpis) == 4
             assert all(label and val for label, val in kpis)
 
-            fig_kf = spec.figure_2d_builder(mod_res, res, cfg, 0)
-            fig_final = spec.figure_2d_builder(mod_res, res, cfg, None)
+            if spec.kpi_help_builder is not None:
+                helps = spec.kpi_help_builder(res.edge_exclusion_mm)
+                assert any("6.0 mm" in (h or "") for h in helps)
+
+            fig_kf = spec.figure_2d_builder(mod_res, res, 0)
+            fig_final = spec.figure_2d_builder(mod_res, res, None)
             fig_1d = spec.figure_1d_builder(mod_res)
             fig_evo = spec.figure_evolution_builder(mod_res)
             for fig in (fig_kf, fig_final, fig_1d, fig_evo):
                 assert isinstance(fig, go.Figure)
+            assert any("6.0 mm" in (t.name or "") for t in fig_final.data)
 
     def test_streamlit_apptest_renders_all_three_explorer_pages(self) -> None:
         from streamlit.testing.v1 import AppTest

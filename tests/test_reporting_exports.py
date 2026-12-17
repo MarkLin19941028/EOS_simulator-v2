@@ -422,7 +422,7 @@ class TestLivePreviewExports:
         assert int(np.count_nonzero(np.any(mid != np.array([8, 6, 5], dtype=np.uint8), axis=2))) > 5000
 
     def test_preview_film_radial_time_average(self) -> None:
-        cfg = SimConfig(grid_resolution=48, report_interval_mm=5.0, edge_exclusion_mm=3.0)
+        cfg = SimConfig(grid_resolution=48, report_interval_mm=5.0)
         bundle = build_live_preview_bundle(
             _sample_recipe(),
             MachineConfig.eos(),

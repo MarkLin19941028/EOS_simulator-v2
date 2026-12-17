@@ -23,6 +23,7 @@ from eos_sim.core.models import (
     clone_environment,
     resolve_physics_context,
 )
+from eos_sim.core.units import m_to_mm
 from eos_sim.physics.film_solver import (
     ContinuumFilmSolver,
     resolve_critical_dewetting_thickness_m,
@@ -383,7 +384,7 @@ def build_preview_film_data_from_trajectory(
         )
         * 1.0e6
     )
-    edge_excl_mm = max(0.0, float(sim_config.edge_exclusion_mm))
+    edge_excl_mm = max(0.0, float(trajectory.wafer.edge_exclusion_mm))
     valid_mask = grid.wafer_mask & (
         grid.r_m <= max(0.0, grid.wafer_radius_m - edge_excl_mm * 1.0e-3)
     )
@@ -550,7 +551,7 @@ def _compute_preview_film_data(
         )
         * 1.0e6
     )
-    edge_excl_mm = max(0.0, float(sim_config.edge_exclusion_mm))
+    edge_excl_mm = max(0.0, m_to_mm(machine_si.wafer.edge_exclusion_m))
     valid_mask = grid.wafer_mask & (
         grid.r_m <= max(0.0, grid.wafer_radius_m - edge_excl_mm * 1.0e-3)
     )

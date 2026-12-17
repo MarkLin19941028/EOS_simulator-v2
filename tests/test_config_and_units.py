@@ -64,7 +64,7 @@ class TestSimConfigAndRegistry:
     def test_single_source_of_truth_defaults(self) -> None:
         cfg = SimConfig()
         # Explicit-override flags are intentionally not registry parameters.
-        override_flags = {"critical_dewetting_override", "edge_exclusion_override"}
+        override_flags = {"critical_dewetting_override"}
         cfg_field_names = {f.name for f in fields(SimConfig)} - override_flags
         assert cfg_field_names == set(PARAMETER_REGISTRY.keys())
 
@@ -73,18 +73,75 @@ class TestSimConfigAndRegistry:
             assert meta.name == name
             assert getattr(cfg, name) == meta.default
 
+    def test_removed_duplicate_and_retired_keys_absent(self) -> None:
+        removed_keys = {
+            "edge_exclusion_mm",
+            "transition_arm_speed_ratio",
+            "arm_change_pause_s",
+            "center_pause_s",
+            "pre_defect_cali",
+            "pre_trans_sensitivity",
+            "pre_grid_size_mm",
+            "pre_q_ref_ml_min",
+            "pre_gamma_base",
+            "charging_rpm_factor",
+            "charging_base_spin_decay_per_s",
+            "kpfm_capacitance",
+            "charging_spray_radius_mm",
+        }
+        removed_si_keys = {
+            "edge_exclusion_m",
+            "edge_exclusion_override",
+            "transition_arm_speed_ratio",
+            "arm_change_pause_s",
+            "center_pause_s",
+            "pre_defect_cali",
+            "pre_trans_sensitivity",
+            "pre_grid_size_m",
+            "pre_q_ref_m3_s",
+            "pre_gamma_base_per_m",
+            "charging_rpm_factor",
+            "charging_base_spin_decay_per_s",
+            "kpfm_capacitance",
+            "charging_spray_radius_m",
+        }
+        assert removed_keys.isdisjoint(PARAMETER_REGISTRY.keys())
+        cfg_fields = {f.name for f in fields(SimConfig)}
+        assert removed_keys.isdisjoint(cfg_fields)
+        assert "edge_exclusion_override" not in cfg_fields
+        si_fields = {f.name for f in fields(SimConfigSI)}
+        assert removed_si_keys.isdisjoint(si_fields)
+
+    def test_from_dict_ignores_removed_and_retired_keys(self) -> None:
+        legacy_payload = {
+            "grid_resolution": 96,
+            "edge_exclusion_mm": 5.0,
+            "edge_exclusion_override": True,
+            "transition_arm_speed_ratio": 0.5,
+            "arm_change_pause_s": 2.0,
+            "center_pause_s": 1.5,
+            "pre_defect_cali": 25.0,
+            "pre_trans_sensitivity": 50.0,
+            "pre_grid_size_mm": 10.0,
+            "pre_q_ref_ml_min": 500.0,
+            "pre_gamma_base": 0.01,
+            "charging_rpm_factor": 10.0,
+            "charging_base_spin_decay_per_s": 3.0,
+            "kpfm_capacitance": 2.0e-10,
+            "charging_spray_radius_mm": 4.0,
+        }
+        cfg = SimConfig.from_dict(legacy_payload)
+        assert cfg.grid_resolution == 96
+        assert cfg.pre_alpha == pytest.approx(PARAMETER_REGISTRY["pre_alpha"].default)
+
     def test_to_si_conversions(self) -> None:
         cfg = SimConfig()
         si = cfg.to_si()
         assert isinstance(si, SimConfigSI)
-        assert si.edge_exclusion_m == pytest.approx(0.003)
         assert si.critical_dewetting_thickness_m == pytest.approx(3e-6)
         assert si.nozzle_impact_radius_m == pytest.approx(0.005)
         assert si.etching_saturation_thickness_m == pytest.approx(2e-5)
-        assert si.charging_spray_radius_m == pytest.approx(0.002)
         assert si.report_interval_m == pytest.approx(0.002)
-        assert si.pre_gamma_base_per_m == pytest.approx(cfg.pre_gamma_base * 1000.0)
-        assert si.charging_base_spin_decay_per_s == pytest.approx(cfg.charging_base_spin_decay_per_s)
         assert si.grid_resolution == cfg.grid_resolution
         assert si.cfl_max == pytest.approx(cfg.cfl_max)
         assert si.pre_alpha == pytest.approx(0.05)
@@ -104,12 +161,6 @@ class TestSimConfigAndRegistry:
         with pytest.raises(ValueError, match="cfl_max"):
             SimConfig(cfl_max=1.5)
 
-        with pytest.raises(ValueError, match="arm_change_pause_s"):
-            SimConfig(arm_change_pause_s=-0.1)
-
-        with pytest.raises(ValueError, match="center_pause_s"):
-            SimConfig(center_pause_s=-0.5)
-
         with pytest.raises(ValueError, match="pre_undercut_coeff"):
             SimConfig(pre_undercut_coeff=-0.1)
 
@@ -120,7 +171,7 @@ class TestSimConfigAndRegistry:
             SimConfig(pre_redep_coeff=-0.05)
 
     def test_dict_round_trip(self) -> None:
-        custom = SimConfig(grid_resolution=300, edge_exclusion_mm=5.0, etching_tau_s=0.5)
+        custom = SimConfig(grid_resolution=300, nozzle_impact_radius_mm=7.5, etching_tau_s=0.5)
         data = custom.to_dict()
         restored = SimConfig.from_dict(data)
         assert restored == custom

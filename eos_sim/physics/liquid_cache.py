@@ -72,10 +72,6 @@ _LIQUID_CONFIG_FIELDS: tuple[str, ...] = (
     "keyframe_fps",
     "report_interval_mm",
     "report_log_interval_s",
-    "edge_exclusion_mm",
-    "transition_arm_speed_ratio",
-    "arm_change_pause_s",
-    "center_pause_s",
     "critical_dewetting_thickness_um",
     "nozzle_impact_radius_mm",
     "leveling_coeff",
@@ -85,7 +81,7 @@ _LIQUID_CONFIG_FIELDS: tuple[str, ...] = (
 )
 LIQUID_CONFIG_FIELDS: frozenset[str] = frozenset(_LIQUID_CONFIG_FIELDS)
 # Non-registry explicit-override flags that also change Liquid results.
-_LIQUID_OVERRIDE_FLAGS: tuple[str, ...] = ("critical_dewetting_override", "edge_exclusion_override")
+_LIQUID_OVERRIDE_FLAGS: tuple[str, ...] = ("critical_dewetting_override",)
 _MEMMAP_SCHEMA_VERSION = 2
 _MEMMAP_N_FIELDS = 6
 _CH_T_FILM_K = 5
@@ -217,6 +213,7 @@ class LiquidTrajectory:
             mass_balance=self.mass_balance,
             substeps_taken=self.substeps_taken,
             module_outputs=dict(module_outputs) if module_outputs else {},
+            edge_exclusion_mm=float(self.wafer.edge_exclusion_mm),
         )
 
     def close_and_unlink(self) -> None:
@@ -764,7 +761,7 @@ def _compute_and_store_trajectory(
     final_h_um = final_state.h_m * m_to_um(1.0)
     final_vel_mag = np.hypot(final_state.ux_m_s, final_state.uy_m_s)
 
-    eff_edge_exclusion_mm = resolve_edge_exclusion_mm(cfg_si, wafer_si)
+    eff_edge_exclusion_mm = resolve_edge_exclusion_mm(wafer_si)
     radial_h = compute_radial_profile(
         final_h_um,
         grid,

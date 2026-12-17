@@ -293,7 +293,7 @@ class EtchingModule:
             self._etch,
             grid,
             interval_mm=m_to_mm(sim_config_si.report_interval_m),
-            edge_exclusion_mm=resolve_edge_exclusion_mm(sim_config_si, self._wafer_si),
+            edge_exclusion_mm=resolve_edge_exclusion_mm(self._wafer_si),
         )
         return EtchingResult(
             final_etch_amount=self._etch.copy(),

@@ -329,7 +329,7 @@ def _build_etching_bundle(
     grid = result.grid
     gn = grid.resolution
     wafer_r_mm = grid.wafer_radius_m * 1000.0
-    edge_excl_mm = sim_config.edge_exclusion_mm
+    edge_excl_mm = float(result.edge_exclusion_mm)
     flipped_mask = grid.wafer_mask[::-1, :]
 
     times: list[float] = []
@@ -430,7 +430,7 @@ def _build_pre_bundle(
     grid = result.grid
     gn = grid.resolution
     wafer_r_mm = grid.wafer_radius_m * 1000.0
-    edge_excl_mm = sim_config.edge_exclusion_mm
+    edge_excl_mm = float(result.edge_exclusion_mm)
     flipped_mask = grid.wafer_mask[::-1, :]
 
     times: list[float] = []
@@ -570,7 +570,7 @@ def _build_charging_bundle(
     grid = result.grid
     gn = grid.resolution
     wafer_r_mm = grid.wafer_radius_m * 1000.0
-    edge_excl_mm = sim_config.edge_exclusion_mm
+    edge_excl_mm = float(result.edge_exclusion_mm)
     flipped_mask = grid.wafer_mask[::-1, :]
 
     times: list[float] = []

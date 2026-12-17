@@ -59,7 +59,7 @@ from eos_sim.physics.liquid_cache import (
     replay_coupled_modules,
 )
 from eos_sim.physics.pre import PREResult
-from eos_sim.physics.radial import RadialProfile, bin_radial_samples
+from eos_sim.physics.radial import RadialProfile, bin_radial_samples, compute_radial_profile
 from eos_sim.physics.runner import SimulationResult, build_coupled_module, run_simulation
 
 CORE_PARAMETERS_BY_TARGET: dict[CalibrationTarget, tuple[str, ...]] = {
@@ -190,7 +190,7 @@ def _resolve_run_context(
 ) -> _ResolvedRunContext:
     machine = default_machine if default_machine is not None else MachineConfig.eos()
     eff_edge_mm = (
-        float(base_config.edge_exclusion_mm)
+        float(machine.wafer.edge_exclusion_mm)
         if edge_exclusion_mm is None
         else float(edge_exclusion_mm)
     )
@@ -221,7 +221,7 @@ def _make_trial_config(
     ctx: _ResolvedRunContext,
     grid_resolution: int | None,
 ) -> SimConfig:
-    extra: dict[str, float | int] = {"edge_exclusion_mm": ctx.edge_exclusion_mm}
+    extra: dict[str, float | int] = {}
     if ctx.pre_seed is not None:
         extra["pre_seed"] = ctx.pre_seed
     if grid_resolution is not None:
@@ -268,20 +268,49 @@ def _extract_target_radial_profile(
     sim_res: SimulationResult,
     sim_config: SimConfig,
     target: CalibrationTarget,
+    edge_exclusion_mm: float | None = None,
 ) -> tuple[RadialProfile, float]:
     wafer_radius_mm = m_to_mm(sim_res.grid.wafer_radius_m)
+    eff_ee = (
+        float(sim_res.edge_exclusion_mm)
+        if edge_exclusion_mm is None
+        else float(edge_exclusion_mm)
+    )
+    needs_rebin = edge_exclusion_mm is not None and not math.isclose(
+        eff_ee, float(sim_res.edge_exclusion_mm)
+    )
     if target == "etching":
-        profile = sim_res.module_outputs["etching"].radial_etch_amount
+        etch_res = sim_res.module_outputs["etching"]
+        profile = (
+            compute_radial_profile(
+                etch_res.final_etch_amount,
+                sim_res.grid,
+                interval_mm=sim_config.report_interval_mm,
+                edge_exclusion_mm=eff_ee,
+            )
+            if needs_rebin
+            else etch_res.radial_etch_amount
+        )
     elif target == "pre":
         pre_res: PREResult = sim_res.module_outputs["pre"]
         profile = compute_pre_radial_pct_profile(
             pre_res,
             wafer_radius_mm=wafer_radius_mm,
             interval_mm=sim_config.report_interval_mm,
-            edge_exclusion_mm=sim_config.edge_exclusion_mm,
+            edge_exclusion_mm=eff_ee,
         )
     else:
-        profile = sim_res.module_outputs["charging"].radial_surface_potential_v
+        chg_res = sim_res.module_outputs["charging"]
+        profile = (
+            compute_radial_profile(
+                chg_res.final_surface_potential_v,
+                sim_res.grid,
+                interval_mm=sim_config.report_interval_mm,
+                edge_exclusion_mm=eff_ee,
+            )
+            if needs_rebin
+            else chg_res.radial_surface_potential_v
+        )
     return profile, wafer_radius_mm
 
 
@@ -295,6 +324,7 @@ def _run_target_radial_profile(
     cached_trajectory: LiquidTrajectory | None = None,
     wafer: WaferGeometry | None = None,
     environment: EnvironmentProperties | None = None,
+    edge_exclusion_mm: float | None = None,
 ) -> tuple[RadialProfile, float]:
     if cached_trajectory is not None:
         sim_res = replay_coupled_modules(
@@ -309,7 +339,9 @@ def _run_target_radial_profile(
         )
         if sim_res is None:
             raise RuntimeError(f"Cached replay cancelled/failed for recipe {recipe.name!r}")
-        return _extract_target_radial_profile(sim_res, sim_config, target)
+        return _extract_target_radial_profile(
+            sim_res, sim_config, target, edge_exclusion_mm=edge_exclusion_mm
+        )
 
     modules = [build_coupled_module(target, record_keyframes=False)]
     sim_res = run_simulation(
@@ -323,7 +355,9 @@ def _run_target_radial_profile(
         initial_film_thickness_um=initial_film_thickness_um,
         record_keyframes=False,
     )
-    return _extract_target_radial_profile(sim_res, sim_config, target)
+    return _extract_target_radial_profile(
+        sim_res, sim_config, target, edge_exclusion_mm=edge_exclusion_mm
+    )
 
 
 def _prepopulate_liquid_trajectories(
@@ -509,6 +543,7 @@ def _evaluate_dataset_worker(
             cached_trajectory=cached_traj,
             wafer=entry.wafer,
             environment=entry.environment,
+            edge_exclusion_mm=edge_exclusion_mm,
         )
         profiles.append((entry, profile, wafer_radius_mm))
 

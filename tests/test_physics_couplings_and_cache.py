@@ -443,17 +443,8 @@ class TestWaferWettingDielectricAndFootprintCoupling:
         # Doubling oxide thickness halves C_kpfm -> doubles potential magnitude
         assert chg_200.mean_potential_v == pytest.approx(2.0 * chg_100.mean_potential_v, rel=1e-6)
 
-        # KPFM capacitance is derived exclusively from Wafer oxide stack; SimConfig.kpfm_capacitance is ignored
-        cfg_half_cap = replace(cfg, kpfm_capacitance=cfg.kpfm_capacitance * 0.5)
-        chg_unscaled: ChargingResult = run_simulation(
-            recipe,
-            machine,
-            cfg_half_cap,
-            wafer=teos_100,
-            modules=[ChargingModule(record_keyframes=False)],
-            dt_macro_s=0.05,
-        ).module_outputs["charging"]
-        assert chg_unscaled.mean_potential_v == pytest.approx(chg_100.mean_potential_v, rel=1e-12)
+        # KPFM capacitance is derived exclusively from Wafer oxide stack; ChargingModule has no SimConfig cap dependency
+        assert not hasattr(cfg, "kpfm_capacitance")
 
         # Charging efficiency scales potential linearly
         cfg_double_eff = replace(cfg, charging_efficiency=cfg.charging_efficiency * 2.0)
@@ -772,14 +763,14 @@ class TestReviewFollowUps:
 
         wafer_si = replace(WaferGeometry(), contact_angle_deg=80.0, edge_exclusion_mm=7.0).to_si()
         auto = SimConfig().to_si()
-        forced = SimConfig(critical_dewetting_override=True, edge_exclusion_override=True).to_si()
+        forced = SimConfig(critical_dewetting_override=True).to_si()
         assert resolve_critical_dewetting_thickness_m(
             forced, wafer_si
         ) == pytest.approx(forced.critical_dewetting_thickness_m)
-        assert resolve_edge_exclusion_mm(forced, wafer_si) == pytest.approx(
-            forced.edge_exclusion_m * 1000.0
+        assert resolve_edge_exclusion_mm(wafer_si) == pytest.approx(7.0)
+        assert resolve_edge_exclusion_mm(None) == pytest.approx(
+            WaferGeometry().edge_exclusion_mm
         )
-        assert resolve_edge_exclusion_mm(auto, wafer_si) == pytest.approx(7.0)
 
     def test_w2_override_flags_roundtrip_and_invalidate_cache_key(self) -> None:
         cfg = SimConfig(critical_dewetting_override=True)

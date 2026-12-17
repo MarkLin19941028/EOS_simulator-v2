@@ -418,26 +418,19 @@ class TestPREPhysicsAndReproducibility:
             pre_defect_count=500,
             pre_seed=42,
         )
-        cfg_retired = replace(
-            cfg_base,
-            pre_defect_cali=999.0,
-            pre_trans_sensitivity=5.0,
-            pre_gamma_base=0.5,
-            pre_q_ref_ml_min=200.0,
-            pre_grid_size_mm=20.0,
-        )
+        # Retired PRE parameters have been removed from SimConfig in Issue 06
+        for retired in (
+            "pre_defect_cali",
+            "pre_trans_sensitivity",
+            "pre_gamma_base",
+            "pre_q_ref_ml_min",
+            "pre_grid_size_mm",
+        ):
+            assert not hasattr(cfg_base, retired)
         res_base: PREResult = run_simulation(
             recipe, MachineConfig.eos(), cfg_base, modules=[PREModule()]
         ).module_outputs["pre"]
-        res_retired: PREResult = run_simulation(
-            recipe, MachineConfig.eos(), cfg_retired, modules=[PREModule()]
-        ).module_outputs["pre"]
-
-        assert res_base.overall_pre_pct == res_retired.overall_pre_pct
-        assert np.array_equal(res_base.final_cleaning_dose, res_retired.final_cleaning_dose)
-        assert np.array_equal(res_base.final_defect_x_mm, res_retired.final_defect_x_mm)
-        assert np.array_equal(res_base.final_defect_y_mm, res_retired.final_defect_y_mm)
-        assert np.array_equal(res_base.final_defect_state, res_retired.final_defect_state)
+        assert 0.0 <= res_base.overall_pre_pct <= 100.0
 
     def test_undercut_coeff_increases_removal_for_etchant_fluids_only(self) -> None:
         def _recipe_for(fluid: FluidProperties) -> Recipe:

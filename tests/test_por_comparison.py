@@ -211,7 +211,7 @@ class TestSimulationComparisonAndExports:
                 ],
             )
 
-        cfg = SimConfig(grid_resolution=40, output_fps=10.0, keyframe_fps=5.0, edge_exclusion_mm=3.0)
+        cfg = SimConfig(grid_resolution=40, output_fps=10.0, keyframe_fps=5.0)
         res_por = run_simulation(_make_recipe("POR_300RPM", 300.0), MachineConfig.eos(), cfg)
         res_hi = run_simulation(_make_recipe("Cand_900RPM", 900.0), MachineConfig.eos(), cfg)
 
@@ -292,7 +292,7 @@ class TestSimulationComparisonAndExports:
                 ],
             )
 
-        cfg = SimConfig(grid_resolution=40, output_fps=10.0, keyframe_fps=5.0, edge_exclusion_mm=3.0)
+        cfg = SimConfig(grid_resolution=40, output_fps=10.0, keyframe_fps=5.0)
         res_por = run_simulation(
             _make_recipe("POR_Etch", 800.0), MachineConfig.eos(), cfg, modules=[EtchingModule()]
         )
@@ -333,7 +333,6 @@ class TestSimulationComparisonAndExports:
             grid_resolution=40,
             output_fps=10.0,
             keyframe_fps=5.0,
-            edge_exclusion_mm=3.0,
             pre_defect_count=300,
         )
         res_por = run_simulation(
@@ -372,7 +371,7 @@ class TestSimulationComparisonAndExports:
                 ],
             )
 
-        cfg = SimConfig(grid_resolution=40, output_fps=10.0, keyframe_fps=5.0, edge_exclusion_mm=3.0)
+        cfg = SimConfig(grid_resolution=40, output_fps=10.0, keyframe_fps=5.0)
         res_por = run_simulation(
             _make_recipe("POR_Chg", 500.0), MachineConfig.eos(), cfg, modules=[ChargingModule()]
         )

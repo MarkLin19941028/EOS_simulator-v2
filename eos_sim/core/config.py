@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
-from eos_sim.core.units import ml_per_min_to_m3_per_s, mm_to_m, per_mm_to_per_m, um_to_m
+from eos_sim.core.units import mm_to_m, um_to_m
 
 ParamType = Literal["float", "int"]
 
@@ -91,47 +91,6 @@ PARAMETER_REGISTRY: dict[str, ParameterMeta] = {
         unit="s",
         bounds=(0.001, 5.0),
         description="Time logging interval for scalar time-series diagnostics.",
-    ),
-    "edge_exclusion_mm": ParameterMeta(
-        name="edge_exclusion_mm",
-        label="Edge Exclusion (mm)",
-        category="General",
-        default=3.0,
-        param_type="float",
-        unit="mm",
-        bounds=(0.0, 50.0),
-        description="Outer radial margin excluded from metrology and calibration.",
-    ),
-    # --- Kinematics Timing ---
-    "transition_arm_speed_ratio": ParameterMeta(
-        name="transition_arm_speed_ratio",
-        label="Trans. Speed Ratio",
-        category="Kinematics",
-        default=0.8,
-        param_type="float",
-        unit="-",
-        bounds=(0.1, 2.0),
-        description="Speed ratio relative to max_nozzle_speed_mms during non-spraying arm transitions.",
-    ),
-    "arm_change_pause_s": ParameterMeta(
-        name="arm_change_pause_s",
-        label="Arm Change Pause (s)",
-        category="Kinematics",
-        default=1.0,
-        param_type="float",
-        unit="s",
-        bounds=(0.0, 10.0),
-        description="Dwell time between switching dispense arms.",
-    ),
-    "center_pause_s": ParameterMeta(
-        name="center_pause_s",
-        label="Center Pause (s)",
-        category="Kinematics",
-        default=0.8,
-        param_type="float",
-        unit="s",
-        bounds=(0.0, 10.0),
-        description="Dwell time at wafer center when start_from_center is enabled.",
     ),
     # --- Thin-Film Continuum Solver ---
     "critical_dewetting_thickness_um": ParameterMeta(
@@ -271,38 +230,6 @@ PARAMETER_REGISTRY: dict[str, ParameterMeta] = {
         is_tunable=True,
         description="Nozzle jet dynamic pressure detachment coefficient.",
     ),
-    "pre_grid_size_mm": ParameterMeta(
-        name="pre_grid_size_mm",
-        label="PRE Grid Size (mm)",
-        category="Particle Removal",
-        default=5.0,
-        param_type="float",
-        unit="mm",
-        bounds=(1.0, 30.0),
-        description="Characteristic cleaning impact radius.",
-    ),
-    "pre_q_ref_ml_min": ParameterMeta(
-        name="pre_q_ref_ml_min",
-        label="Q Ref (mL/min)",
-        category="Particle Removal",
-        default=1000.0,
-        param_type="float",
-        unit="mL/min",
-        bounds=(100.0, 5000.0),
-        description="Reference volumetric flow rate for jet impingement normalization.",
-    ),
-    "pre_gamma_base": ParameterMeta(
-        name="pre_gamma_base",
-        label="Gamma Base",
-        category="Particle Removal",
-        default=0.001,
-        param_type="float",
-        unit="1/mm",
-        bounds=(1e-6, 1.0),
-        is_tunable=False,
-        log_scale=True,
-        description="Deprecated legacy base re-deposition attenuation coefficient.",
-    ),
     "pre_defect_count": ParameterMeta(
         name="pre_defect_count",
         label="Initial Defect Count",
@@ -312,29 +239,6 @@ PARAMETER_REGISTRY: dict[str, ParameterMeta] = {
         unit="particles",
         bounds=(10, 100000),
         description="Initial number of surface defect particles for Defect Map simulation.",
-    ),
-    "pre_defect_cali": ParameterMeta(
-        name="pre_defect_cali",
-        label="Defect Map Cali",
-        category="Particle Removal",
-        default=10.0,
-        param_type="float",
-        unit="-",
-        bounds=(0.01, 10000.0),
-        is_tunable=False,
-        log_scale=True,
-        description="Deprecated legacy calibration factor for defect removal rate.",
-    ),
-    "pre_trans_sensitivity": ParameterMeta(
-        name="pre_trans_sensitivity",
-        label="Transport Sensitivity",
-        category="Particle Removal",
-        default=100.0,
-        param_type="float",
-        unit="-",
-        bounds=(0.0, 1000.0),
-        is_tunable=False,
-        description="Deprecated legacy sensitivity of detached particle transport to local fluid velocity.",
     ),
     "pre_redep_coeff": ParameterMeta(
         name="pre_redep_coeff",
@@ -403,17 +307,6 @@ PARAMETER_REGISTRY: dict[str, ParameterMeta] = {
         log_scale=True,
         description="Solid-liquid interfacial trap discharge barrier multiplier on Maxwell relaxation.",
     ),
-    "charging_rpm_factor": ParameterMeta(
-        name="charging_rpm_factor",
-        label="RPM Scaling Factor",
-        category="Charging Simulation",
-        default=5.0,
-        param_type="float",
-        unit="-",
-        bounds=(0.0, 50.0),
-        is_tunable=False,
-        description="Deprecated legacy shear-enhanced nonlinear charge separation multiplier.",
-    ),
     "surface_diffusion_coeff": ParameterMeta(
         name="surface_diffusion_coeff",
         label="Surface Diffusion",
@@ -435,40 +328,6 @@ PARAMETER_REGISTRY: dict[str, ParameterMeta] = {
         bounds=(0.05, 0.25),
         description="Explicit diffusion Fourier number stability limit (<= 0.25).",
     ),
-    "charging_spray_radius_mm": ParameterMeta(
-        name="charging_spray_radius_mm",
-        label="Spray Radius (mm)",
-        category="Charging Simulation",
-        default=2.0,
-        param_type="float",
-        unit="mm",
-        bounds=(0.5, 10.0),
-        description="Effective radius of nozzle-impact charge separation.",
-    ),
-    "charging_base_spin_decay_per_s": ParameterMeta(
-        name="charging_base_spin_decay_per_s",
-        label="Liquid Spin Decay (1/s)",
-        category="Charging Simulation",
-        default=2.0,
-        param_type="float",
-        unit="1/s",
-        bounds=(1e-3, 10.0),
-        is_tunable=False,
-        log_scale=True,
-        description="Deprecated legacy spin-off loss rate for mobile liquid charge.",
-    ),
-    "kpfm_capacitance": ParameterMeta(
-        name="kpfm_capacitance",
-        label="KPFM Equiv. Cap",
-        category="Charging Simulation",
-        default=1.0e-10,
-        param_type="float",
-        unit="F/m^2",
-        bounds=(1e-12, 1e-8),
-        is_tunable=False,
-        log_scale=True,
-        description="Deprecated legacy equivalent areal capacitance (replaced by Wafer oxide stack capacitance).",
-    ),
 }
 
 
@@ -486,11 +345,6 @@ class SimConfigSI:
     keyframe_fps: float
     report_interval_m: float
     report_log_interval_s: float
-    edge_exclusion_m: float
-
-    transition_arm_speed_ratio: float
-    arm_change_pause_s: float
-    center_pause_s: float
 
     critical_dewetting_thickness_m: float
     nozzle_impact_radius_m: float
@@ -506,12 +360,7 @@ class SimConfigSI:
 
     pre_alpha: float
     pre_beta: float
-    pre_grid_size_m: float
-    pre_q_ref_m3_s: float
-    pre_gamma_base_per_m: float
     pre_defect_count: int
-    pre_defect_cali: float
-    pre_trans_sensitivity: float
     pre_redep_coeff: float
     pre_undercut_coeff: float
     pre_defect_size_m: float
@@ -519,17 +368,12 @@ class SimConfigSI:
 
     charging_efficiency: float
     charging_interfacial_relax_coeff: float
-    charging_rpm_factor: float
     surface_diffusion_coeff_m2_s: float
     charging_diffusion_stability_limit: float
-    charging_spray_radius_m: float
-    charging_base_spin_decay_per_s: float
-    kpfm_capacitance: float
 
     # True => the config value always wins over the Wafer-derived baseline,
     # even when it equals the registry default.
     critical_dewetting_override: bool = False
-    edge_exclusion_override: bool = False
 
 
 @dataclass
@@ -544,13 +388,6 @@ class SimConfig:
     report_log_interval_s: float = field(
         default_factory=lambda: float(_default("report_log_interval_s"))
     )
-    edge_exclusion_mm: float = field(default_factory=lambda: float(_default("edge_exclusion_mm")))
-
-    transition_arm_speed_ratio: float = field(
-        default_factory=lambda: float(_default("transition_arm_speed_ratio"))
-    )
-    arm_change_pause_s: float = field(default_factory=lambda: float(_default("arm_change_pause_s")))
-    center_pause_s: float = field(default_factory=lambda: float(_default("center_pause_s")))
 
     critical_dewetting_thickness_um: float = field(
         default_factory=lambda: float(_default("critical_dewetting_thickness_um"))
@@ -580,14 +417,7 @@ class SimConfig:
 
     pre_alpha: float = field(default_factory=lambda: float(_default("pre_alpha")))
     pre_beta: float = field(default_factory=lambda: float(_default("pre_beta")))
-    pre_grid_size_mm: float = field(default_factory=lambda: float(_default("pre_grid_size_mm")))
-    pre_q_ref_ml_min: float = field(default_factory=lambda: float(_default("pre_q_ref_ml_min")))
-    pre_gamma_base: float = field(default_factory=lambda: float(_default("pre_gamma_base")))
     pre_defect_count: int = field(default_factory=lambda: int(_default("pre_defect_count")))
-    pre_defect_cali: float = field(default_factory=lambda: float(_default("pre_defect_cali")))
-    pre_trans_sensitivity: float = field(
-        default_factory=lambda: float(_default("pre_trans_sensitivity"))
-    )
     pre_redep_coeff: float = field(default_factory=lambda: float(_default("pre_redep_coeff")))
     pre_undercut_coeff: float = field(default_factory=lambda: float(_default("pre_undercut_coeff")))
     pre_defect_size_nm: float = field(default_factory=lambda: float(_default("pre_defect_size_nm")))
@@ -599,27 +429,16 @@ class SimConfig:
     charging_interfacial_relax_coeff: float = field(
         default_factory=lambda: float(_default("charging_interfacial_relax_coeff"))
     )
-    charging_rpm_factor: float = field(
-        default_factory=lambda: float(_default("charging_rpm_factor"))
-    )
     surface_diffusion_coeff: float = field(
         default_factory=lambda: float(_default("surface_diffusion_coeff"))
     )
     charging_diffusion_stability_limit: float = field(
         default_factory=lambda: float(_default("charging_diffusion_stability_limit"))
     )
-    charging_spray_radius_mm: float = field(
-        default_factory=lambda: float(_default("charging_spray_radius_mm"))
-    )
-    charging_base_spin_decay_per_s: float = field(
-        default_factory=lambda: float(_default("charging_base_spin_decay_per_s"))
-    )
-    kpfm_capacitance: float = field(default_factory=lambda: float(_default("kpfm_capacitance")))
 
-    # Explicit-override flags (not registry parameters). When False, a value equal to the
+    # Explicit-override flag (not a registry parameter). When False, a value equal to the
     # registry default is treated as "auto" and the Wafer-derived baseline is used instead.
     critical_dewetting_override: bool = False
-    edge_exclusion_override: bool = False
 
     def __post_init__(self) -> None:
         if self.grid_resolution <= 0:
@@ -636,16 +455,6 @@ class SimConfig:
             raise ValueError(
                 f"report_log_interval_s must be > 0, got {self.report_log_interval_s}"
             )
-        if self.edge_exclusion_mm < 0.0:
-            raise ValueError(f"edge_exclusion_mm must be >= 0, got {self.edge_exclusion_mm}")
-        if self.transition_arm_speed_ratio <= 0.0:
-            raise ValueError(
-                f"transition_arm_speed_ratio must be > 0, got {self.transition_arm_speed_ratio}"
-            )
-        if self.arm_change_pause_s < 0.0:
-            raise ValueError(f"arm_change_pause_s must be >= 0, got {self.arm_change_pause_s}")
-        if self.center_pause_s < 0.0:
-            raise ValueError(f"center_pause_s must be >= 0, got {self.center_pause_s}")
         if self.critical_dewetting_thickness_um <= 0.0:
             raise ValueError(
                 "critical_dewetting_thickness_um must be > 0, "
@@ -665,8 +474,6 @@ class SimConfig:
             raise ValueError(f"pre_undercut_coeff must be >= 0, got {self.pre_undercut_coeff}")
         if self.pre_defect_size_nm <= 0.0:
             raise ValueError(f"pre_defect_size_nm must be > 0, got {self.pre_defect_size_nm}")
-        if self.kpfm_capacitance <= 0.0:
-            raise ValueError(f"kpfm_capacitance must be > 0, got {self.kpfm_capacitance}")
         if self.charging_efficiency < 0.0:
             raise ValueError(
                 f"charging_efficiency must be >= 0, got {self.charging_efficiency}"
@@ -690,10 +497,6 @@ class SimConfig:
             keyframe_fps=float(self.keyframe_fps),
             report_interval_m=mm_to_m(self.report_interval_mm),
             report_log_interval_s=float(self.report_log_interval_s),
-            edge_exclusion_m=mm_to_m(self.edge_exclusion_mm),
-            transition_arm_speed_ratio=float(self.transition_arm_speed_ratio),
-            arm_change_pause_s=float(self.arm_change_pause_s),
-            center_pause_s=float(self.center_pause_s),
             critical_dewetting_thickness_m=um_to_m(self.critical_dewetting_thickness_um),
             nozzle_impact_radius_m=mm_to_m(self.nozzle_impact_radius_mm),
             leveling_coeff=float(self.leveling_coeff),
@@ -706,26 +509,16 @@ class SimConfig:
             etching_shear_coeff=float(self.etching_shear_coeff),
             pre_alpha=float(self.pre_alpha),
             pre_beta=float(self.pre_beta),
-            pre_grid_size_m=mm_to_m(self.pre_grid_size_mm),
-            pre_q_ref_m3_s=ml_per_min_to_m3_per_s(self.pre_q_ref_ml_min),
-            pre_gamma_base_per_m=per_mm_to_per_m(self.pre_gamma_base),
             pre_defect_count=self.pre_defect_count,
-            pre_defect_cali=float(self.pre_defect_cali),
-            pre_trans_sensitivity=float(self.pre_trans_sensitivity),
             pre_redep_coeff=float(self.pre_redep_coeff),
             pre_undercut_coeff=float(self.pre_undercut_coeff),
             pre_defect_size_m=float(self.pre_defect_size_nm) * 1.0e-9,
             pre_seed=self.pre_seed,
             charging_efficiency=float(self.charging_efficiency),
             charging_interfacial_relax_coeff=float(self.charging_interfacial_relax_coeff),
-            charging_rpm_factor=float(self.charging_rpm_factor),
             surface_diffusion_coeff_m2_s=float(self.surface_diffusion_coeff) * 1.0e-6,
             charging_diffusion_stability_limit=float(self.charging_diffusion_stability_limit),
-            charging_spray_radius_m=mm_to_m(self.charging_spray_radius_mm),
-            charging_base_spin_decay_per_s=float(self.charging_base_spin_decay_per_s),
-            kpfm_capacitance=float(self.kpfm_capacitance),
             critical_dewetting_override=self.critical_dewetting_override,
-            edge_exclusion_override=self.edge_exclusion_override,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -742,7 +535,6 @@ class SimConfig:
                 continue
             meta = PARAMETER_REGISTRY[key]
             kwargs[key] = int(value) if meta.param_type == "int" else float(value)
-        for flag in ("critical_dewetting_override", "edge_exclusion_override"):
-            if flag in data:
-                kwargs[flag] = bool(data[flag])
+        if "critical_dewetting_override" in data:
+            kwargs["critical_dewetting_override"] = bool(data["critical_dewetting_override"])
         return cls(**kwargs)

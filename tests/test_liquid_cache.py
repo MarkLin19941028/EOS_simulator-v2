@@ -59,13 +59,12 @@ class TestLiquidTrajectoryCache:
             pre_alpha=0.01,
             pre_beta=1.5,
             pre_defect_count=500,
-            pre_defect_cali=25.0,
             pre_redep_coeff=0.1,
+            pre_undercut_coeff=1.5,
+            pre_defect_size_nm=50.0,
             charging_efficiency=1e-5,
-            charging_rpm_factor=12.0,
+            charging_interfacial_relax_coeff=1e-3,
             surface_diffusion_coeff=0.5,
-            charging_base_spin_decay_per_s=4.0,
-            kpfm_capacitance=2e-10,
         )
         assert (
             compute_liquid_cache_key(recipe, machine, cfg_downstream, grid_resolution=40)
@@ -92,6 +91,35 @@ class TestLiquidTrajectoryCache:
             compute_liquid_cache_key(_sample_recipe("other"), machine, cfg, grid_resolution=40)
             != base_key
         )
+        # WaferGeometry edge_exclusion_mm and MachineConfig timing changes invalidate via SSOT
+        assert (
+            compute_liquid_cache_key(
+                recipe,
+                machine,
+                cfg,
+                grid_resolution=40,
+                wafer=replace(machine.wafer, edge_exclusion_mm=6.0),
+            )
+            != base_key
+        )
+        assert (
+            compute_liquid_cache_key(
+                recipe,
+                replace(machine, arm_change_pause_s=2.0),
+                cfg,
+                grid_resolution=40,
+            )
+            != base_key
+        )
+        from eos_sim.physics.liquid_cache import LIQUID_CONFIG_FIELDS, _LIQUID_OVERRIDE_FLAGS
+
+        assert {
+            "edge_exclusion_mm",
+            "transition_arm_speed_ratio",
+            "arm_change_pause_s",
+            "center_pause_s",
+        }.isdisjoint(LIQUID_CONFIG_FIELDS)
+        assert _LIQUID_OVERRIDE_FLAGS == ("critical_dewetting_override",)
 
     def test_lru_eviction_and_disk_cleanup(self, tmp_path: Path) -> None:
         cache = LiquidTrajectoryCache(max_entries=2, cache_dir=tmp_path)

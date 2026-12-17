@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from pathlib import Path
+import json
+
 import numpy as np
 import pytest
 
@@ -107,7 +111,6 @@ def test_single_recipe_normalized_shape_synthetic_recovery() -> None:
         grid_resolution=36,
         etching_tau_s=0.08,
         etching_impingement_bonus=4.5,
-        edge_exclusion_mm=3.0,
     )
     true_res = run_simulation(
         recipe,
@@ -127,7 +130,6 @@ def test_single_recipe_normalized_shape_synthetic_recovery() -> None:
         grid_resolution=36,
         etching_tau_s=1.2,
         etching_impingement_bonus=1.0,
-        edge_exclusion_mm=3.0,
     )
     entry = CalibrationDatasetEntry(
         name="etch_single",
@@ -170,7 +172,10 @@ def test_single_recipe_normalized_shape_synthetic_recovery() -> None:
 
 
 def test_multi_recipe_train_validation_recovery_and_edge_exclusion() -> None:
-    machine = MachineConfig.eos()
+    machine = replace(
+        MachineConfig.eos(),
+        wafer=replace(MachineConfig.eos().wafer, edge_exclusion_mm=0.0),
+    )
     train_recipe = _make_calibration_recipe("etch_300", rpm=300.0)
     val_recipe = _make_calibration_recipe("etch_800", rpm=800.0)
 
@@ -178,7 +183,6 @@ def test_multi_recipe_train_validation_recovery_and_edge_exclusion() -> None:
         grid_resolution=36,
         etching_tau_s=0.06,
         etching_impingement_bonus=5.0,
-        edge_exclusion_mm=0.0,
     )
     entries: list[CalibrationDatasetEntry] = []
     for name, rec, split, scale in (
@@ -251,7 +255,6 @@ def test_pre_calibration_fixed_seed_and_auto_log_scale() -> None:
         grid_resolution=36,
         pre_alpha=0.05,
         pre_beta=0.8,
-        pre_defect_cali=80.0,
         pre_defect_count=1200,
         pre_seed=fixed_seed,
     )
@@ -283,7 +286,6 @@ def test_pre_calibration_fixed_seed_and_auto_log_scale() -> None:
         grid_resolution=36,
         pre_alpha=1e-4,
         pre_beta=0.2,
-        pre_defect_cali=2.0,
         pre_defect_count=1200,
         pre_seed=111,  # overridden by explicit pre_seed below
     )
@@ -294,7 +296,7 @@ def test_pre_calibration_fixed_seed_and_auto_log_scale() -> None:
         parameters=[
             TuningParameterSpec("pre_alpha", low=1e-6, high=1.0),
             TuningParameterSpec("pre_beta", low=0.0, high=2.0),
-            TuningParameterSpec("pre_defect_cali", low=0.5, high=500.0),
+            TuningParameterSpec("pre_undercut_coeff", low=0.0, high=5.0),
         ],
         normalization="mean",
         edge_exclusion_mm=3.0,
@@ -542,7 +544,6 @@ def test_multi_rpm_charging_global_scale_recovery_and_efficiency_fold() -> None:
         grid_resolution=32,
         charging_interfacial_relax_coeff=1.0e-3,
         charging_efficiency=5.0e-4,  # 5x larger than base 1.0e-4 -> K* = 5.0
-        edge_exclusion_mm=3.0,
     )
     entries: list[CalibrationDatasetEntry] = []
     for name, rec, split in (
@@ -575,7 +576,6 @@ def test_multi_rpm_charging_global_scale_recovery_and_efficiency_fold() -> None:
         grid_resolution=32,
         charging_interfacial_relax_coeff=1.0e-4,
         charging_efficiency=1.0e-4,
-        edge_exclusion_mm=3.0,
     )
     result = run_calibration(
         entries,
@@ -642,7 +642,6 @@ def test_etching_global_scale_analytical_fold() -> None:
         grid_resolution=32,
         etching_tau_s=0.08,
         etching_global_scale=12.5,
-        edge_exclusion_mm=3.0,
     )
     entries: list[CalibrationDatasetEntry] = []
     for name, rec in (("etch_300", rec_low), ("etch_800", rec_high)):
@@ -671,7 +670,6 @@ def test_etching_global_scale_analytical_fold() -> None:
         grid_resolution=32,
         etching_tau_s=1.0,
         etching_global_scale=1.0,
-        edge_exclusion_mm=3.0,
     )
     result = run_calibration(
         entries,
@@ -808,13 +806,13 @@ def test_evaluate_radial_fit_global_scale_edge_cases() -> None:
 
 @pytest.mark.parametrize("invalid_k", [None, 0.0, -1.5, float("nan"), float("inf")])
 def test_fold_global_scale_invalid_k_edge_cases(invalid_k: float | None) -> None:
-    cfg = SimConfig(etching_global_scale=2.5, kpfm_capacitance=1.0e-10)
+    cfg = SimConfig(etching_global_scale=2.5, charging_efficiency=1.0e-4)
     assert fold_global_scale_into_config(cfg, "etching", invalid_k) == cfg
     assert fold_global_scale_into_config(cfg, "charging", invalid_k) == cfg
 
 
 def test_fold_global_scale_and_apply_to_config_edge_cases() -> None:
-    cfg = SimConfig(etching_global_scale=2.5, kpfm_capacitance=1.0e-10)
+    cfg = SimConfig(etching_global_scale=2.5, charging_efficiency=1.0e-4)
     # PRE target has no global scale parameter to fold
     assert fold_global_scale_into_config(cfg, "pre", 3.0) == cfg
 
@@ -1089,7 +1087,6 @@ def test_downstream_cached_calibration_matches_uncached_parity() -> None:
         etching_tau_s=0.08,
         etching_impingement_bonus=4.2,
         etching_shear_coeff=0.03,
-        edge_exclusion_mm=3.0,
     )
     true_res = run_simulation(
         recipe,
@@ -1113,7 +1110,7 @@ def test_downstream_cached_calibration_matches_uncached_parity() -> None:
         TuningParameterSpec("etching_impingement_bonus", low=1.0, high=8.0),
         TuningParameterSpec("etching_shear_coeff", low=0.005, high=0.1),
     ]
-    base_cfg = SimConfig(grid_resolution=32, etching_tau_s=0.08, edge_exclusion_mm=3.0)
+    base_cfg = SimConfig(grid_resolution=32, etching_tau_s=0.08)
 
     res_cached = run_calibration(
         [entry],
@@ -1169,7 +1166,7 @@ def test_downstream_cached_calibration_matches_uncached_parity() -> None:
 def test_etching_tau_s_bypasses_downstream_liquid_cache() -> None:
     recipe = _make_calibration_recipe("tau_bypass", rpm=400.0)
     machine = MachineConfig.eos()
-    true_cfg = SimConfig(grid_resolution=28, etching_tau_s=0.08, edge_exclusion_mm=3.0)
+    true_cfg = SimConfig(grid_resolution=28, etching_tau_s=0.08)
     sim = run_simulation(
         recipe,
         machine,
@@ -1190,7 +1187,7 @@ def test_etching_tau_s_bypasses_downstream_liquid_cache() -> None:
     )
     res = run_calibration(
         [entry],
-        SimConfig(grid_resolution=28, edge_exclusion_mm=3.0),
+        SimConfig(grid_resolution=28),
         target="etching",
         parameters=[TuningParameterSpec("etching_tau_s", low=0.04, high=0.2)],
         n_trials=2,
@@ -1208,9 +1205,8 @@ def test_multiworker_cached_calibration_completes_without_race_conditions() -> N
     r_val = _make_calibration_recipe("mw_val", rpm=600.0)
     true_cfg = SimConfig(
         grid_resolution=28,
-        charging_rpm_factor=5.0,
+        charging_interfacial_relax_coeff=5.0e-4,
         surface_diffusion_coeff=0.2,
-        edge_exclusion_mm=3.0,
     )
 
     def _make_entry(rec: Recipe, split: str) -> CalibrationDatasetEntry:
@@ -1236,10 +1232,10 @@ def test_multiworker_cached_calibration_completes_without_race_conditions() -> N
     dataset = [_make_entry(r_train, "train"), _make_entry(r_val, "validation")]
     res = run_calibration(
         dataset,
-        SimConfig(grid_resolution=28, edge_exclusion_mm=3.0),
+        SimConfig(grid_resolution=28),
         target="charging",
         parameters=[
-            TuningParameterSpec("charging_rpm_factor", low=0.5, high=20.0),
+            TuningParameterSpec("charging_interfacial_relax_coeff", low=1e-6, high=1e-2),
             TuningParameterSpec("surface_diffusion_coeff", low=0.05, high=1.0),
         ],
         normalization="global_scale",
@@ -1476,7 +1472,7 @@ def test_bin_count_weighting_suppresses_center_pre_step_noise(
 
     recipe = _make_calibration_recipe("pre_noise_spy", rpm=400.0)
     machine = MachineConfig.eos()
-    cfg = SimConfig(grid_resolution=24, pre_defect_count=200, edge_exclusion_mm=3.0)
+    cfg = SimConfig(grid_resolution=24, pre_defect_count=200)
     sim = run_simulation(
         recipe,
         machine,
@@ -1549,7 +1545,7 @@ def test_run_calibration_uses_multivariate_tpe_sampler(
 
     recipe = _make_calibration_recipe("tpe_spy", rpm=400.0)
     machine = MachineConfig.eos()
-    cfg = SimConfig(grid_resolution=24, edge_exclusion_mm=3.0)
+    cfg = SimConfig(grid_resolution=24)
     sim = run_simulation(
         recipe,
         machine,
@@ -1666,7 +1662,7 @@ def test_identifiability_spread_and_underdetermined_diagnostics() -> None:
     r1 = _make_calibration_recipe("ident_r1", rpm=300.0)
     r2 = _make_calibration_recipe("ident_r2", rpm=600.0)
     machine = MachineConfig.eos()
-    cfg = SimConfig(grid_resolution=24, edge_exclusion_mm=3.0)
+    cfg = SimConfig(grid_resolution=24)
 
     def _entry(rec: Recipe, name: str) -> CalibrationDatasetEntry:
         sim = run_simulation(
@@ -1895,7 +1891,7 @@ def test_upstream_thin_film_parameter_group_and_hierarchical_calibration() -> No
 
     recipe = _make_calibration_recipe("hier_etch", rpm=400.0)
     machine = MachineConfig.eos()
-    cfg = SimConfig(grid_resolution=24, edge_exclusion_mm=3.0)
+    cfg = SimConfig(grid_resolution=24)
     sim = run_simulation(
         recipe,
         machine,
@@ -1960,7 +1956,7 @@ def test_upstream_thin_film_parameter_group_and_hierarchical_calibration() -> No
 def test_multi_fidelity_coarse_to_fine_verification_and_drift_warning() -> None:
     recipe = _make_calibration_recipe("mf_etch", rpm=400.0)
     machine = MachineConfig.eos()
-    fine_cfg = SimConfig(grid_resolution=36, edge_exclusion_mm=3.0)
+    fine_cfg = SimConfig(grid_resolution=36)
     sim = run_simulation(
         recipe,
         machine,
@@ -2161,7 +2157,7 @@ def test_cli_calibrate_hierarchical_and_multi_fidelity(tmp_path) -> None:
 def test_hierarchical_identifiability_evaluates_each_stage_independently() -> None:
     recipe = _make_calibration_recipe("hier_ident", rpm=400.0)
     machine = MachineConfig.eos()
-    cfg = SimConfig(grid_resolution=24, edge_exclusion_mm=3.0)
+    cfg = SimConfig(grid_resolution=24)
     sim = run_simulation(
         recipe,
         machine,
@@ -2217,7 +2213,7 @@ def test_multi_fidelity_verification_handles_non_finite_and_cancel_and_local_dri
 
     recipe = _make_calibration_recipe("mf_edge", rpm=400.0)
     machine = MachineConfig.eos()
-    cfg = SimConfig(grid_resolution=32, edge_exclusion_mm=3.0)
+    cfg = SimConfig(grid_resolution=32)
     r_mm = np.array([10.0, 50.0, 100.0], dtype=np.float64)
     vals = np.array([1.0, 2.0, 3.0], dtype=np.float64)
     entry = CalibrationDatasetEntry(
@@ -2411,3 +2407,151 @@ def test_cli_calibrate_params_and_include_upstream_combined(tmp_path) -> None:
     tuned_names = set(report["best_params"].keys())
     assert "etching_impingement_bonus" in tuned_names
     assert set(UPSTREAM_THIN_FILM_PARAMETERS).issubset(tuned_names)
+
+
+def test_core_parameters_and_global_scale_folding_v21() -> None:
+    from eos_sim.calibration import CORE_PARAMETERS_BY_TARGET
+
+    assert CORE_PARAMETERS_BY_TARGET["etching"] == (
+        "etching_tau_s",
+        "etching_saturation_thickness_um",
+        "etching_impingement_bonus",
+        "etching_shear_coeff",
+        "etching_global_scale",
+    )
+    assert CORE_PARAMETERS_BY_TARGET["pre"] == (
+        "pre_alpha",
+        "pre_beta",
+        "pre_redep_coeff",
+        "pre_undercut_coeff",
+    )
+    assert CORE_PARAMETERS_BY_TARGET["charging"] == (
+        "charging_efficiency",
+        "charging_interfacial_relax_coeff",
+        "surface_diffusion_coeff",
+    )
+
+    cfg = SimConfig(etching_global_scale=2.0, charging_efficiency=1.0e-4)
+    etch_folded = fold_global_scale_into_config(cfg, "etching", 1.5)
+    assert etch_folded.etching_global_scale == pytest.approx(3.0)
+    chg_folded = fold_global_scale_into_config(cfg, "charging", 2.5)
+    assert chg_folded.charging_efficiency == pytest.approx(2.5e-4)
+
+
+def test_resolve_run_context_uses_wafer_edge_exclusion_ssot() -> None:
+    import eos_sim.calibration.engine as engine_mod
+    from eos_sim.core.models import WaferGeometry
+
+    custom_wafer = replace(WaferGeometry(), edge_exclusion_mm=6.5)
+    machine = replace(MachineConfig.eos(), wafer=custom_wafer)
+    ctx_default = engine_mod._resolve_run_context(
+        target="pre",
+        base_config=SimConfig(),
+        parameters=None,
+        normalization="global_scale",
+        edge_exclusion_mm=None,
+        default_machine=machine,
+        pre_seed=None,
+    )
+    assert ctx_default.edge_exclusion_mm == pytest.approx(6.5)
+
+    ctx_override = engine_mod._resolve_run_context(
+        target="pre",
+        base_config=SimConfig(),
+        parameters=None,
+        normalization="global_scale",
+        edge_exclusion_mm=4.0,
+        default_machine=machine,
+        pre_seed=None,
+    )
+    assert ctx_override.edge_exclusion_mm == pytest.approx(4.0)
+
+
+def test_sample_doe_datasets_clean_and_consistent_with_v21() -> None:
+    from eos_sim.calibration import apply_params_to_sim_config
+    from eos_sim.calibration.engine import _evaluate_dataset_worker
+    from eos_sim.core.config import PARAMETER_REGISTRY
+    from eos_sim.core.recipe_io import load_recipe_bundle
+
+    doe_dir = Path(__file__).resolve().parent.parent / "sample_doe"
+    gt = json.loads((doe_dir / "ground_truth_params.json").read_text(encoding="utf-8"))
+    assert set(gt.keys()).issubset(PARAMETER_REGISTRY.keys())
+    assert gt["charging_efficiency"] > 0.0
+
+    for rec_path in sorted((doe_dir / "recipes").glob("*.json")):
+        payload = json.loads(rec_path.read_text(encoding="utf-8"))
+        sim_cfg_keys = set(payload.get("sim_config", {}).keys())
+        unknown = sim_cfg_keys - set(PARAMETER_REGISTRY.keys()) - {"critical_dewetting_override"}
+        assert unknown == set(), f"{rec_path.name} has retired/unknown sim_config keys: {unknown}"
+
+    gt_cfg = apply_params_to_sim_config(SimConfig(grid_resolution=40), gt)
+    for target, manifest_name in (
+        ("etching", "manifest_etching.json"),
+        ("pre", "manifest_pre.json"),
+        ("charging", "manifest_charging.json"),
+    ):
+        raw_items = json.loads((doe_dir / manifest_name).read_text(encoding="utf-8"))
+        entries = []
+        for item in raw_items:
+            bundle = load_recipe_bundle(doe_dir / item["recipe"])
+            r_arr, v_arr = parse_experimental_curve_csv(
+                (doe_dir / item["exp_csv"]).read_text(encoding="utf-8-sig")
+            )
+            entries.append(
+                CalibrationDatasetEntry(
+                    name=item["name"],
+                    recipe=bundle.recipe,
+                    exp_radius_mm=r_arr,
+                    exp_values=v_arr,
+                    split=item.get("split", "train"),
+                    weight=float(item.get("weight", 1.0)),
+                    machine_config=bundle.machine_config,
+                    wafer=bundle.wafer,
+                    environment=bundle.environment,
+                )
+            )
+        assert len(entries) >= 3
+        loss, evals, k_star = _evaluate_dataset_worker(
+            entries,
+            gt_cfg,
+            MachineConfig.eos(),
+            target,  # type: ignore[arg-type]
+            "global_scale" if target != "pre" else "none",
+            3.0,
+            None,
+            0.0,
+        )
+        assert np.isfinite(loss)
+        assert loss < 0.05, f"{target} sample_doe ground-truth NRMSE too high: {loss:.4f}"
+        if k_star is not None:
+            assert k_star == pytest.approx(1.0, abs=0.1)
+        for ev in evals:
+            assert ev.r2 > 0.90, f"{target}/{ev.entry_name} R2 too low: {ev.r2:.4f}"
+
+
+def test_extract_target_radial_profile_re_bins_when_edge_exclusion_overridden() -> None:
+    from eos_sim.calibration.engine import _extract_target_radial_profile
+    from eos_sim.core.models import WaferGeometry
+    from eos_sim.core.units import m_to_mm
+    from eos_sim.physics.runner import build_coupled_module, run_simulation
+
+    recipe = _make_calibration_recipe("ee_override_rec", rpm=400.0)
+    cfg = SimConfig(grid_resolution=40, report_interval_mm=2.0, output_fps=10.0, keyframe_fps=5.0)
+    wafer = replace(WaferGeometry(), edge_exclusion_mm=3.0)
+    sim_res = run_simulation(
+        recipe,
+        MachineConfig.eos(),
+        cfg,
+        wafer=wafer,
+        modules=[build_coupled_module("etching"), build_coupled_module("charging")],
+        dt_macro_s=0.05,
+        record_keyframes=False,
+    )
+    assert sim_res.edge_exclusion_mm == pytest.approx(3.0)
+    wafer_r = m_to_mm(sim_res.grid.wafer_radius_m)
+
+    for target in ("etching", "charging"):
+        prof_default, _ = _extract_target_radial_profile(sim_res, cfg, target, edge_exclusion_mm=None)
+        prof_zero_ee, _ = _extract_target_radial_profile(sim_res, cfg, target, edge_exclusion_mm=0.0)
+        assert prof_default.r_centers_mm[-1] <= wafer_r - 3.0 + 1e-6
+        assert prof_zero_ee.r_centers_mm[-1] > wafer_r - 3.0 + 1e-6

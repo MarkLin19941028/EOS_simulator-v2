@@ -393,9 +393,23 @@ class TestLegacyBackwardCompatibility:
             "machine_config": {"name": "EOS", "max_nozzle_speed_mms": 250.0},
             "sim_config": {
                 "grid_resolution": 128,
+                "edge_exclusion_mm": 5.0,
+                "transition_arm_speed_ratio": 0.7,
+                "arm_change_pause_s": 1.5,
+                "center_pause_s": 0.9,
                 "etching_base_spin_decay_per_s": 2.0,
                 "etching_geo_smoothing": 0.1,
                 "etching_saturation_threshold": 0.5,
+                "pre_grid_size_mm": 5.0,
+                "pre_q_ref_ml_min": 1000.0,
+                "pre_gamma_base": 0.001,
+                "pre_defect_cali": 5.0,
+                "pre_trans_sensitivity": 100.0,
+                "charging_efficiency": -5e-5,
+                "charging_rpm_factor": 5.0,
+                "charging_spray_radius_mm": 2.0,
+                "charging_base_spin_decay_per_s": 2.0,
+                "kpfm_capacitance": 1e-10,
             },
         }
         bundle = parse_recipe_json_text(json.dumps(legacy_payload))
@@ -405,3 +419,4 @@ class TestLegacyBackwardCompatibility:
         assert bundle.recipe.processes[0].fluid.etch_activity == pytest.approx(1.0)
         assert bundle.recipe.processes[1].fluid.etch_activity == pytest.approx(0.0)
         assert bundle.sim_config.grid_resolution == 128
+        assert bundle.sim_config.charging_efficiency == pytest.approx(5e-5)

@@ -244,28 +244,15 @@ def _integrate_wafer_angle_delta(
     return 0.5 * (omega_start + omega_end) * duration_s
 
 
-def _effective_timing(
-    machine: MachineConfig, sim_config: SimConfig, field_name: str
-) -> float:
-    """Resolve timing parameter, preferring explicit SimConfig overrides over Tool defaults."""
-    cfg_val = float(getattr(sim_config, field_name))
-    default_val = float(PARAMETER_REGISTRY[field_name].default)
-    if abs(cfg_val - default_val) > 1.0e-12:
-        return cfg_val
-    return float(getattr(machine, field_name))
-
-
 def _transition_duration(
     arm: DispenseArm,
     start_angle_rad: float,
     end_angle_rad: float,
     machine: MachineConfig,
-    sim_config: SimConfig,
 ) -> float:
     angle_diff = normalize_angle_diff_rad(end_angle_rad, start_angle_rad)
     dist_arc_mm = abs(angle_diff) * arm.arm_length_mm
-    speed_ratio = _effective_timing(machine, sim_config, "transition_arm_speed_ratio")
-    speed_mms = machine.max_nozzle_speed_mms * speed_ratio
+    speed_mms = machine.max_nozzle_speed_mms * float(machine.transition_arm_speed_ratio)
     return max(_MIN_TRANSITION_DURATION_S, dist_arc_mm / speed_mms)
 
 
@@ -488,7 +475,7 @@ class _TimelineBuilder:
         end_angle: float,
         step_label: str,
     ) -> None:
-        dur = _transition_duration(arm, start_angle, end_angle, self.machine, self.sim_config)
+        dur = _transition_duration(arm, start_angle, end_angle, self.machine)
         self._push(
             duration_s=dur,
             state=state,
@@ -520,7 +507,7 @@ class _TimelineBuilder:
                 center_angle,
                 "Move to Center",
             )
-        center_pause_s = _effective_timing(self.machine, self.sim_config, "center_pause_s")
+        center_pause_s = float(self.machine.center_pause_s)
         if center_pause_s > 0.0:
             self._push(
                 duration_s=center_pause_s,
@@ -703,9 +690,7 @@ class _TimelineBuilder:
                         prev_arm.home_angle_rad,
                         "Return Home",
                     )
-                    arm_change_pause_s = _effective_timing(
-                        self.machine, self.sim_config, "arm_change_pause_s"
-                    )
+                    arm_change_pause_s = float(self.machine.arm_change_pause_s)
                     if arm is not None and arm_change_pause_s > 0.0:
                         self._push(
                             duration_s=arm_change_pause_s,

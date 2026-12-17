@@ -205,7 +205,7 @@ class TestPlotlyFigures:
     def test_etching_figures_and_streamlit_explorer_and_comparison(self) -> None:
         from streamlit.testing.v1 import AppTest
 
-        cfg = SimConfig(grid_resolution=40, output_fps=10.0, keyframe_fps=10.0, edge_exclusion_mm=3.0)
+        cfg = SimConfig(grid_resolution=40, output_fps=10.0, keyframe_fps=10.0)
         por_recipe = Recipe(
             name="POR_Etch_UI",
             spin_dir="ccw",
@@ -241,7 +241,7 @@ class TestPlotlyFigures:
         hm_fig = build_etching_heatmap_figure(
             etch_res.final_etch_amount,
             por_res.grid,
-            edge_exclusion_mm=cfg.edge_exclusion_mm,
+            edge_exclusion_mm=por_res.edge_exclusion_mm,
         )
         assert isinstance(hm_fig, go.Figure)
         assert isinstance(hm_fig.data[0], go.Heatmap)
@@ -281,11 +281,9 @@ class TestPlotlyFigures:
             grid_resolution=40,
             output_fps=10.0,
             keyframe_fps=10.0,
-            edge_exclusion_mm=3.0,
             pre_alpha=0.05,
             pre_beta=0.8,
             pre_defect_count=300,
-            pre_defect_cali=25.0,
             pre_seed=42,
         )
         por_recipe = Recipe(
@@ -326,7 +324,7 @@ class TestPlotlyFigures:
             pre_res.final_defect_y_mm,
             pre_res.final_defect_state,
             por_res.grid,
-            edge_exclusion_mm=cfg.edge_exclusion_mm,
+            edge_exclusion_mm=por_res.edge_exclusion_mm,
         )
         assert isinstance(hm_fig, go.Figure)
         assert isinstance(hm_fig.data[0], go.Heatmap)
@@ -362,7 +360,7 @@ class TestPlotlyFigures:
     def test_charging_figures_and_streamlit_explorer_and_comparison(self) -> None:
         from streamlit.testing.v1 import AppTest
 
-        cfg = SimConfig(grid_resolution=40, output_fps=10.0, keyframe_fps=10.0, edge_exclusion_mm=3.0)
+        cfg = SimConfig(grid_resolution=40, output_fps=10.0, keyframe_fps=10.0)
         por_recipe = Recipe(
             name="POR_Chg_UI",
             spin_dir="ccw",
@@ -398,7 +396,7 @@ class TestPlotlyFigures:
         hm_fig = build_charging_heatmap_figure(
             chg_res.final_surface_potential_v,
             por_res.grid,
-            edge_exclusion_mm=cfg.edge_exclusion_mm,
+            edge_exclusion_mm=por_res.edge_exclusion_mm,
         )
         assert isinstance(hm_fig, go.Figure)
         assert isinstance(hm_fig.data[0], go.Heatmap)
@@ -449,7 +447,7 @@ class TestPlotlyFigures:
                 )
             ],
         )
-        cfg = SimConfig(grid_resolution=30, etching_tau_s=0.5, edge_exclusion_mm=3.0)
+        cfg = SimConfig(grid_resolution=30, etching_tau_s=0.5)
         sim_res = run_simulation(
             recipe,
             MachineConfig.eos(),
@@ -1457,7 +1455,7 @@ function stepRaf(ts) {
             ],
         )
         machine = MachineConfig.eos()
-        cfg = SimConfig(report_interval_mm=2.0, edge_exclusion_mm=3.0)
+        cfg = SimConfig(report_interval_mm=2.0)
         film = compute_live_preview_film(recipe, machine, cfg, preview_grid_resolution=48)
         assert film is not None
         n_frames = len(film["times"])

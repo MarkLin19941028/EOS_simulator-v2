@@ -7,6 +7,7 @@ from collections.abc import MutableMapping
 from dataclasses import replace
 import io
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -1449,12 +1450,17 @@ def _render_por_comparison_page() -> None:
             format_func=lambda k: f"{SUPPORTED_METRICS[k].label} ({SUPPORTED_METRICS[k].unit})",
         )
     with ctrl3:
+        src_ee_mm = float(por_result.edge_exclusion_mm)
+        prev_src_ee = st.session_state.get("_cmp_ee_mm_src")
+        if prev_src_ee is None or not math.isclose(float(prev_src_ee), src_ee_mm):
+            st.session_state["cmp_ee_mm"] = src_ee_mm
+            st.session_state["_cmp_ee_mm_src"] = src_ee_mm
         ee_mm = float(
             st.number_input(
                 "Edge Exclusion (mm)",
                 min_value=0.0,
                 max_value=50.0,
-                value=float(cfg.edge_exclusion_mm),
+                value=src_ee_mm,
                 step=0.5,
                 key="cmp_ee_mm",
             )
@@ -1617,7 +1623,7 @@ def _render_autotuner_page() -> None:
                 "Edge Exclusion (mm)",
                 min_value=0.0,
                 max_value=50.0,
-                value=float(cfg.edge_exclusion_mm),
+                value=float(machine.wafer.edge_exclusion_mm),
                 step=0.5,
             )
         )

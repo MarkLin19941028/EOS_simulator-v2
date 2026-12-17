@@ -102,8 +102,8 @@ class PhysicsExplorerSpec:
     scrubber_slider_key: str
     exports_subheader: str
     result_type: type[Any]
-    kpi_builder: Callable[[Any, SimulationResult, SimConfig], tuple[tuple[str, str], ...]]
-    figure_2d_builder: Callable[[Any, SimulationResult, SimConfig, int | None], go.Figure]
+    kpi_builder: Callable[[Any, SimulationResult], tuple[tuple[str, str], ...]]
+    figure_2d_builder: Callable[[Any, SimulationResult, int | None], go.Figure]
     figure_1d_builder: Callable[[Any], go.Figure]
     figure_evolution_builder: Callable[[Any], go.Figure]
     artifacts: tuple[ExportArtifactSpec, ...]
@@ -118,7 +118,7 @@ class PhysicsExplorerSpec:
     radial_col_prefix: str = "value"
     cumulative_primary_col: str = "value"
     cumulative_secondary_col: str | None = None
-    kpi_help_builder: Callable[[SimConfig], tuple[str | None, ...]] | None = None
+    kpi_help_builder: Callable[[float], tuple[str | None, ...]] | None = None
 
 
 def resolve_param_input_kwargs(cfg: SimConfig, field_spec: ParamFieldSpec) -> dict[str, Any]:
@@ -167,12 +167,12 @@ def _format_u_pct(three_sigma_pct: float) -> str:
 
 
 def _etching_kpis(
-    etch_res: EtchingResult, result: SimulationResult, cfg: SimConfig
+    etch_res: EtchingResult, result: SimulationResult
 ) -> tuple[tuple[str, str], ...]:
     stats = compute_uniformity_stats(
         etch_res.final_etch_amount,
         result.grid,
-        edge_exclusion_mm=cfg.edge_exclusion_mm,
+        edge_exclusion_mm=result.edge_exclusion_mm,
     )
     return (
         ("Mean Etching", f"{stats.mean:.4g} a.u."),
@@ -182,8 +182,8 @@ def _etching_kpis(
     )
 
 
-def _etching_kpi_helps(cfg: SimConfig) -> tuple[str | None, ...]:
-    ee = float(cfg.edge_exclusion_mm)
+def _etching_kpi_helps(edge_exclusion_mm: float) -> tuple[str | None, ...]:
+    ee = float(edge_exclusion_mm)
     valid_note = f"Valid wafer region (excluding outer {ee:.1f} mm Edge Exclusion)."
     return (
         valid_note,
@@ -194,7 +194,7 @@ def _etching_kpi_helps(cfg: SimConfig) -> tuple[str | None, ...]:
 
 
 def _etching_figure_2d(
-    etch_res: EtchingResult, result: SimulationResult, cfg: SimConfig, kf_idx: int | None
+    etch_res: EtchingResult, result: SimulationResult, kf_idx: int | None
 ) -> go.Figure:
     if kf_idx is not None and etch_res.keyframes:
         kf = etch_res.keyframes[kf_idx]
@@ -210,13 +210,13 @@ def _etching_figure_2d(
             ),
             vmax=vmax_global,
             nozzle_pos_wafer_mm=kf.nozzle_pos_wafer_mm,
-            edge_exclusion_mm=cfg.edge_exclusion_mm,
+            edge_exclusion_mm=result.edge_exclusion_mm,
         )
     return build_etching_heatmap_figure(
         etch_res.final_etch_amount,
         result.grid,
         title=f"2D Etching Amount — {result.recipe_name}",
-        edge_exclusion_mm=cfg.edge_exclusion_mm,
+        edge_exclusion_mm=result.edge_exclusion_mm,
     )
 
 
@@ -232,12 +232,12 @@ def _etching_figure_1d(etch_res: EtchingResult) -> go.Figure:
 
 
 def _pre_kpis(
-    pre_res: PREResult, result: SimulationResult, cfg: SimConfig
+    pre_res: PREResult, result: SimulationResult
 ) -> tuple[tuple[str, str], ...]:
     dose_stats = compute_uniformity_stats(
         pre_res.final_cleaning_dose,
         result.grid,
-        edge_exclusion_mm=cfg.edge_exclusion_mm,
+        edge_exclusion_mm=result.edge_exclusion_mm,
     )
     return (
         ("Overall PRE (%)", f"{pre_res.overall_pre_pct:.2f}%"),
@@ -247,8 +247,8 @@ def _pre_kpis(
     )
 
 
-def _pre_kpi_helps(cfg: SimConfig) -> tuple[str | None, ...]:
-    ee = float(cfg.edge_exclusion_mm)
+def _pre_kpi_helps(edge_exclusion_mm: float) -> tuple[str | None, ...]:
+    ee = float(edge_exclusion_mm)
     valid_note = f"Valid wafer region (excluding outer {ee:.1f} mm Edge Exclusion)."
     return (
         "Percentage of initial surface defects removed (spun off the wafer).",
@@ -259,7 +259,7 @@ def _pre_kpi_helps(cfg: SimConfig) -> tuple[str | None, ...]:
 
 
 def _pre_figure_2d(
-    pre_res: PREResult, result: SimulationResult, cfg: SimConfig, kf_idx: int | None
+    pre_res: PREResult, result: SimulationResult, kf_idx: int | None
 ) -> go.Figure:
     if kf_idx is not None and pre_res.keyframes:
         kf = pre_res.keyframes[kf_idx]
@@ -278,7 +278,7 @@ def _pre_figure_2d(
             ),
             vmax_dose=vmax_dose,
             nozzle_pos_wafer_mm=kf.nozzle_pos_wafer_mm,
-            edge_exclusion_mm=cfg.edge_exclusion_mm,
+            edge_exclusion_mm=result.edge_exclusion_mm,
         )
     return build_pre_defect_map_figure(
         pre_res.final_cleaning_dose,
@@ -287,7 +287,7 @@ def _pre_figure_2d(
         pre_res.final_defect_state,
         result.grid,
         title=f"2D Cleaning Dose & Defect Map — {result.recipe_name}",
-        edge_exclusion_mm=cfg.edge_exclusion_mm,
+        edge_exclusion_mm=result.edge_exclusion_mm,
     )
 
 
@@ -303,12 +303,12 @@ def _pre_figure_1d(pre_res: PREResult) -> go.Figure:
 
 
 def _charging_kpis(
-    chg_res: ChargingResult, result: SimulationResult, cfg: SimConfig
+    chg_res: ChargingResult, result: SimulationResult
 ) -> tuple[tuple[str, str], ...]:
     stats = compute_uniformity_stats(
         chg_res.final_surface_potential_v,
         result.grid,
-        edge_exclusion_mm=cfg.edge_exclusion_mm,
+        edge_exclusion_mm=result.edge_exclusion_mm,
     )
     return (
         ("Mean Potential", f"{stats.mean:+.3g} V"),
@@ -318,8 +318,8 @@ def _charging_kpis(
     )
 
 
-def _charging_kpi_helps(cfg: SimConfig) -> tuple[str | None, ...]:
-    ee = float(cfg.edge_exclusion_mm)
+def _charging_kpi_helps(edge_exclusion_mm: float) -> tuple[str | None, ...]:
+    ee = float(edge_exclusion_mm)
     valid_note = f"Valid wafer region (excluding outer {ee:.1f} mm Edge Exclusion)."
     return (
         f"Signed mean KPFM surface potential over the {valid_note}",
@@ -330,7 +330,7 @@ def _charging_kpi_helps(cfg: SimConfig) -> tuple[str | None, ...]:
 
 
 def _charging_figure_2d(
-    chg_res: ChargingResult, result: SimulationResult, cfg: SimConfig, kf_idx: int | None
+    chg_res: ChargingResult, result: SimulationResult, kf_idx: int | None
 ) -> go.Figure:
     if kf_idx is not None and chg_res.keyframes:
         kf = chg_res.keyframes[kf_idx]
@@ -346,13 +346,13 @@ def _charging_figure_2d(
             ),
             vmax_abs_v=vmax_global,
             nozzle_pos_wafer_mm=kf.nozzle_pos_wafer_mm,
-            edge_exclusion_mm=cfg.edge_exclusion_mm,
+            edge_exclusion_mm=result.edge_exclusion_mm,
         )
     return build_charging_heatmap_figure(
         chg_res.final_surface_potential_v,
         result.grid,
         title=f"2D Surface Potential (KPFM) — {result.recipe_name}",
-        edge_exclusion_mm=cfg.edge_exclusion_mm,
+        edge_exclusion_mm=result.edge_exclusion_mm,
     )
 
 
@@ -855,9 +855,9 @@ def render_physics_explorer(
         )
         return
 
-    kpis = spec.kpi_builder(mod_res, result, cfg)
+    kpis = spec.kpi_builder(mod_res, result)
     kpi_helps = (
-        spec.kpi_help_builder(cfg)
+        spec.kpi_help_builder(float(result.edge_exclusion_mm))
         if spec.kpi_help_builder is not None
         else (None,) * len(kpis)
     )

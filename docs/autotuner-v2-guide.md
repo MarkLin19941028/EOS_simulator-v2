@@ -21,7 +21,7 @@
 
 ### 2. 為什麼預設使用 Global Scale-Invariant ($K^*$)？
 實務量測常因整體膜厚或儀器增益差異而存在一個固定倍率。AutoTuner v2 提供四種曲線正規化模式（`NormalizationMode`）：
-- **`Global Scale-Invariant (K*)`（預設，推薦）**：跨所有 `train` 配方共享**單一最佳解析倍率 $K^* = \frac{\sum w \hat{y} \cdot y}{\sum w \hat{y}^2}$**。既能免疫整體倍率漂移，又能完整保留「高轉速 vs. 低轉速」之間的物理縮放關係（例如 `charging_rpm_factor`），並在校正結束後將 $K^*$ 自動折算回寫到 `etching_global_scale` 或 `kpfm_capacitance`。
+- **`Global Scale-Invariant (K*)`（預設，推薦）**：跨所有 `train` 配方共享**單一最佳解析倍率 $K^* = \frac{\sum w \hat{y} \cdot y}{\sum w \hat{y}^2}$**。既能免疫整體倍率漂移，又能完整保留「高轉速 vs. 低轉速」之間的物理縮放關係（跨轉速／流量條件同時約束物理參數），並在校正結束後將 $K^*$ 自動折算回寫到 `etching_global_scale` 或 `charging_efficiency`。
 - **`Normalized Shape (Mean)` / `Min-Max`**：每條曲線各自除以自己的平均值或縮放到 `[0, 1]`，只比對單純的空間分佈形狀。
 - **`Absolute Values (None)`**：直接以原始數值尺度計算誤差。
 
@@ -195,7 +195,7 @@ radius_mm,value
   --output-config ./outputs/sample_test/pre_best_config.json \
   --output-report ./outputs/sample_test/pre_report.json
 
-# Charging (KPFM)（跨 RPM 辨識 charging_rpm_factor + K* 回寫 kpfm_capacitance）
+# Charging (KPFM)（辨識充電效率／介面鬆弛／表面擴散 + K* 回寫 charging_efficiency）
 .venv/bin/python -m eos_sim.cli calibrate \
   --manifest sample_doe/manifest_charging.json \
   --target charging \
@@ -242,7 +242,7 @@ radius_mm,value
 ### 快速驗收檢查表
 - [ ] `best_train_nrmse` 與 `best_val_nrmse` 均明顯低於 `baseline_*`。
 - [ ] `etching_best_config.json` 的 `grid_resolution` 維持目標高解析度（`128`），未被 `grid=80` 覆蓋。
-- [ ] `global_scale_factor` ($K^*$) 已折算回寫至 `etching_global_scale` 或 `kpfm_capacitance`。
+- [ ] `global_scale_factor` ($K^*$) 已折算回寫至 `etching_global_scale` 或 `charging_efficiency`。
 - [ ] `Exp WIWNU%` 與 `Pred WIWNU%` 接近，且 Center / Mid / Edge 無嚴重單區偏斜。
 - [ ] 自動化測試通過：`.venv/bin/pytest tests/test_calibration.py tests/test_calibration_jobs.py`
 

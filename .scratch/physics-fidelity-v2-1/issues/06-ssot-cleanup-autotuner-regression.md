@@ -9,7 +9,7 @@ Complete the expand–contract cleanup across configuration, caching, AutoTuner 
 
 **Blocked by:** 03: Liquid 統一平流活性場 $a_{\text{chem}}$ 與 Etching 升級, 04: PRE 模組物理與參數全面重構, 05: Charging 模組物理與參數全面重構
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Difficulty:** Medium
 
@@ -17,7 +17,11 @@ Complete the expand–contract cleanup across configuration, caching, AutoTuner 
 
 ## Acceptance Criteria
 
-- [ ] No duplicate hardware/wafer timing or edge-exclusion fields remain in `SimConfig` / `PARAMETER_REGISTRY`, and all UI pages read from Physics Setup as single source of truth.
-- [ ] Legacy Recipe JSON and `POR.txt` files load without errors, ignoring retired keys cleanly.
-- [ ] AutoTuner v2 calibrates Etching, PRE, and Charging using the new orthogonal parameter sets, including $K^*$ folding into `charging_efficiency`.
-- [ ] Regenerated `sample_doe/` datasets validate cleanly against AutoTuner v2, full `pytest` suite passes with zero skipped/broken assertions, and full-simulation runtime overhead stays $\le +30\%$.
+- [x] No duplicate hardware/wafer timing or edge-exclusion fields remain in `SimConfig` / `PARAMETER_REGISTRY`, and all UI pages read from Physics Setup as single source of truth.
+- [x] Legacy Recipe JSON and `POR.txt` files load without errors, ignoring retired keys cleanly.
+- [x] AutoTuner v2 calibrates Etching, PRE, and Charging using the new orthogonal parameter sets, including $K^*$ folding into `charging_efficiency`.
+- [x] Regenerated `sample_doe/` datasets validate cleanly against AutoTuner v2, full `pytest` suite passes with zero skipped/broken assertions, and full-simulation runtime overhead stays $\le +30\%$.
+
+## Verification Notes
+
+- **Full-coupled runtime benchmark** (`sample_doe/recipes/doe_300rpm_1500ml_por.json`, Etching + PRE + Charging, post-JIT warmup): `grid_resolution=128`, `substeps_taken=338187`, `elapsed_s=93.808 s`.

@@ -47,8 +47,13 @@
           "viscosity_mpa_s": 1.0,
           "surface_tension_mn_m": 72.8,
           "evaporation_rate_um_s": 0.3,
-          "conductivity_s_m": 5e-09,
-          "relative_permittivity": 80.0
+          "conductivity_s_m": 5.5e-06,
+          "relative_permittivity": 80.0,
+          "temperature_c": 23.0,
+          "solvent_type": "aqueous",
+          "auto_temp_scaling": true,
+          "etch_activity": 1.0,
+          "ph": 7.0
         }
       }
     ]
@@ -59,10 +64,19 @@
     "wafer": {
       "diameter_mm": 300.0,
       "notch_depth_mm": 15.0,
-      "notch_half_width_mm": 7.5
+      "notch_half_width_mm": 7.5,
+      "name": "Thermal SiO2 / TEOS (100nm, 25\u00b0)",
+      "edge_exclusion_mm": 3.0,
+      "contact_angle_deg": 25.0,
+      "oxide_thickness_nm": 100.0,
+      "oxide_rel_permittivity": 3.9,
+      "surface_charge_polarity": -1.0
     },
     "nozzle_radius_mm": 2.0,
     "nozzle_z_height_mm": 15.0,
+    "transition_arm_speed_ratio": 0.8,
+    "arm_change_pause_s": 1.0,
+    "center_pause_s": 0.8,
     "arms": {
       "1": {
         "arm_id": 1,
@@ -126,6 +140,23 @@
       }
     }
   },
+  "wafer": {
+    "diameter_mm": 300.0,
+    "notch_depth_mm": 15.0,
+    "notch_half_width_mm": 7.5,
+    "name": "Thermal SiO2 / TEOS (100nm, 25\u00b0)",
+    "edge_exclusion_mm": 3.0,
+    "contact_angle_deg": 25.0,
+    "oxide_thickness_nm": 100.0,
+    "oxide_rel_permittivity": 3.9,
+    "surface_charge_polarity": -1.0
+  },
+  "environment": {
+    "name": "Cleanroom Air",
+    "ambient_temp_c": 23.0,
+    "relative_humidity_pct": 45.0,
+    "exhaust_airflow_m_s": 0.5
+  },
   "sim_config": {
     "grid_resolution": 128,
     "cfl_max": 0.25,
@@ -133,10 +164,6 @@
     "keyframe_fps": 10.0,
     "report_interval_mm": 2.0,
     "report_log_interval_s": 0.01,
-    "edge_exclusion_mm": 3.0,
-    "transition_arm_speed_ratio": 0.8,
-    "arm_change_pause_s": 1.0,
-    "center_pause_s": 0.8,
     "critical_dewetting_thickness_um": 3.0,
     "nozzle_impact_radius_mm": 5.0,
     "leveling_coeff": 1.0,
@@ -144,28 +171,20 @@
     "dry_out_threshold_pct": 1.0,
     "etching_global_scale": 1.0,
     "etching_tau_s": 0.3,
-    "etching_saturation_thickness_um": 2.0,
-    "etching_base_spin_decay_per_s": 2.0,
+    "etching_saturation_thickness_um": 20.0,
     "etching_impingement_bonus": 1.2,
-    "etching_geo_smoothing": 0.1,
-    "etching_saturation_threshold": 0.0,
-    "etching_shear_coeff": 0.0001,
-    "pre_alpha": 0.001,
-    "pre_beta": 0.5,
-    "pre_grid_size_mm": 5.0,
-    "pre_q_ref_ml_min": 1000.0,
-    "pre_gamma_base": 0.001,
+    "etching_shear_coeff": 0.01,
+    "pre_alpha": 0.05,
+    "pre_beta": 0.001,
     "pre_defect_count": 10000,
-    "pre_defect_cali": 5.0,
-    "pre_trans_sensitivity": 100.0,
-    "pre_redep_coeff": 0.01,
+    "pre_redep_coeff": 0.2,
+    "pre_undercut_coeff": 0.5,
+    "pre_defect_size_nm": 30.0,
     "pre_seed": 42,
-    "charging_efficiency": -5e-05,
-    "charging_rpm_factor": 5.0,
+    "charging_efficiency": 0.0001,
+    "charging_interfacial_relax_coeff": 0.0001,
     "surface_diffusion_coeff": 0.1,
     "charging_diffusion_stability_limit": 0.25,
-    "charging_spray_radius_mm": 2.0,
-    "charging_base_spin_decay_per_s": 2.0,
-    "kpfm_capacitance": 1e-10
+    "critical_dewetting_override": false
   }
 }

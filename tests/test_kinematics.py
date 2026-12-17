@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 import numpy as np
 import pytest
@@ -164,7 +165,7 @@ class TestMachineSpeedAndAllThreeArms:
 class TestStartFromCenterAndMultiProcess:
     def test_start_from_center_sequence_and_pause(self) -> None:
         machine = MachineConfig.eos()
-        cfg = SimConfig(center_pause_s=0.8)
+        cfg = SimConfig()
         recipe = _sweep_recipe(arm_id=3, start_from_center=True)
         timeline = build_kinematics_timeline(recipe, machine, cfg)
 
@@ -189,8 +190,8 @@ class TestStartFromCenterAndMultiProcess:
         )
 
     def test_same_arm_consecutive_transitions(self) -> None:
-        machine = MachineConfig.eos()
-        cfg = SimConfig(center_pause_s=0.5)
+        machine = replace(MachineConfig.eos(), center_pause_s=0.5)
+        cfg = SimConfig()
         p1 = Process(
             arm_id=1,
             flow_rate_ml_min=1000.0,
@@ -217,8 +218,8 @@ class TestStartFromCenterAndMultiProcess:
         assert ArmState.MOVING_TO_CENTER_ARC in states
 
     def test_multi_process_arm_change_fluid_switch_and_dry_spin(self) -> None:
-        machine = MachineConfig.dns()
-        cfg = SimConfig(arm_change_pause_s=1.0)
+        machine = replace(MachineConfig.dns(), arm_change_pause_s=1.0)
+        cfg = SimConfig()
         p1 = Process(
             arm_id=1,
             flow_rate_ml_min=1000.0,

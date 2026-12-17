@@ -20,11 +20,12 @@ from eos_sim.core.models import (
     MachineConfig,
     MachineConfigSI,
     SolventType,
+    WaferGeometry,
     WaferGeometrySI,
     vapor_pressure_driving_factor,
 )
 from eos_sim.core.runtime import numba_cache_enabled
-from eos_sim.core.units import mm_to_m, um_to_m
+from eos_sim.core.units import um_to_m
 from eos_sim.physics.radial import WaferGrid
 
 _NUMBA_CACHE = numba_cache_enabled(__file__)
@@ -58,7 +59,7 @@ _CP_J_KG_K: dict[SolventType, float] = {
 _DEFAULT_CRIT_DEWETTING_M = um_to_m(
     float(PARAMETER_REGISTRY["critical_dewetting_thickness_um"].default)
 )
-_DEFAULT_EDGE_EXCLUSION_M = mm_to_m(float(PARAMETER_REGISTRY["edge_exclusion_mm"].default))
+_DEFAULT_EDGE_EXCLUSION_MM = float(WaferGeometry().edge_exclusion_mm)
 # Footprint of the default EOS tool; module radii are scaled by (tool r_imp / this base) so the
 # default machine reproduces legacy results exactly (derived, not hard-coded).
 _DEFAULT_EOS_SI = MachineConfig.eos().to_si()
@@ -1880,16 +1881,12 @@ class CriticalThicknessCache:
 
 
 def resolve_edge_exclusion_mm(
-    sim_config_si: SimConfigSI, wafer_si: WaferGeometrySI | None
+    wafer_si: WaferGeometrySI | None,
 ) -> float:
-    """Resolve edge exclusion (mm), preferring explicit SimConfig overrides over wafer default."""
-    cfg_ee_m = float(sim_config_si.edge_exclusion_m)
-    explicit = sim_config_si.edge_exclusion_override or (
-        abs(cfg_ee_m - _DEFAULT_EDGE_EXCLUSION_M) > 1.0e-12
-    )
-    if wafer_si is None or explicit:
-        return cfg_ee_m * 1000.0
-    return float(wafer_si.edge_exclusion_m) * 1000.0
+    """Resolve edge exclusion (mm) from WaferGeometry (single source of truth)."""
+    if wafer_si is not None:
+        return float(wafer_si.edge_exclusion_m) * 1000.0
+    return _DEFAULT_EDGE_EXCLUSION_MM
 
 
 def resolve_nozzle_footprint_m(

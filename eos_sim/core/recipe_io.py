@@ -30,9 +30,6 @@ _FALLBACK_ENCODINGS: tuple[str, ...] = ("utf-8-sig", "utf-8", "cp1252", "big5")
 
 # Mapping from v1 [PHYSICS_SYSTEM] / [TUNING_PARAMETERS] keys to (SimConfig field, transform).
 _LEGACY_CONFIG_KEY_MAP: dict[str, tuple[str, Callable[[float], float | int]]] = {
-    "TRANSITION_ARM_SPEED_RATIO": ("transition_arm_speed_ratio", float),
-    "ARM_CHANGE_PAUSE_TIME": ("arm_change_pause_s", float),
-    "CENTER_PAUSE_TIME": ("center_pause_s", float),
     "REPORT_INTERVAL_MM": ("report_interval_mm", float),
     "REPORT_LOG_INTERVAL": ("report_log_interval_s", float),
     "GRID_SIZE": ("nozzle_impact_radius_mm", float),
@@ -44,20 +41,11 @@ _LEGACY_CONFIG_KEY_MAP: dict[str, tuple[str, Callable[[float], float | int]]] = 
     "ETCHING_SHEAR_COEFF": ("etching_shear_coeff", float),
     "PRE_ALPHA": ("pre_alpha", float),
     "PRE_BETA": ("pre_beta", float),
-    "PRE_GRID_SIZE": ("pre_grid_size_mm", float),
-    "PRE_Q_REF": ("pre_q_ref_ml_min", float),
-    "PRE_GAMMA_BASE": ("pre_gamma_base", float),
     "PRE_DEFECT_COUNT": ("pre_defect_count", lambda v: round(v)),
-    "PRE_DEFECT_CALI": ("pre_defect_cali", float),
-    "PRE_TRANS_SENSITIVITY": ("pre_trans_sensitivity", float),
     "PRE_REDEP_COEFF": ("pre_redep_coeff", float),
     "CHARGING_EFFICIENCY": ("charging_efficiency", lambda v: abs(float(v))),
-    "CHARGING_RPM_FACTOR": ("charging_rpm_factor", float),
     "SURFACE_DIFFUSION_COEFF": ("surface_diffusion_coeff", float),
     "DIFFUSION_STABILITY_LIMIT": ("charging_diffusion_stability_limit", float),
-    "CHARGING_SPRAY_RADIUS": ("charging_spray_radius_mm", float),
-    "CHARGING_BASE_SPIN_DECAY": ("charging_base_spin_decay_per_s", float),
-    "KPFM_CAPACITANCE": ("kpfm_capacitance", float),
 }
 
 
@@ -222,6 +210,15 @@ def _environment_from_legacy(env_params: dict[str, str]) -> EnvironmentPropertie
     )
 
 
+def _parse_legacy_float(params: dict[str, str], key: str, default: float) -> float:
+    if key not in params:
+        return default
+    try:
+        return float(params[key])
+    except (TypeError, ValueError):
+        return default
+
+
 def _tool_from_legacy(
     tool_params: dict[str, str],
     merged_params: dict[str, str],
@@ -229,7 +226,21 @@ def _tool_from_legacy(
 ) -> MachineConfig:
     if not tool_params:
         machine = _machine_from_legacy_speed(merged_params)
-        if wafer != machine.wafer:
+        speed_ratio = _parse_legacy_float(
+            merged_params, "TRANSITION_ARM_SPEED_RATIO", machine.transition_arm_speed_ratio
+        )
+        arm_pause = _parse_legacy_float(
+            merged_params, "ARM_CHANGE_PAUSE_TIME", machine.arm_change_pause_s
+        )
+        center_pause = _parse_legacy_float(
+            merged_params, "CENTER_PAUSE_TIME", machine.center_pause_s
+        )
+        if (
+            wafer != machine.wafer
+            or not math.isclose(speed_ratio, machine.transition_arm_speed_ratio)
+            or not math.isclose(arm_pause, machine.arm_change_pause_s)
+            or not math.isclose(center_pause, machine.center_pause_s)
+        ):
             return MachineConfig(
                 name=machine.name,
                 max_nozzle_speed_mms=machine.max_nozzle_speed_mms,
@@ -237,9 +248,9 @@ def _tool_from_legacy(
                 arms=machine.arms,
                 nozzle_radius_mm=machine.nozzle_radius_mm,
                 nozzle_z_height_mm=machine.nozzle_z_height_mm,
-                transition_arm_speed_ratio=machine.transition_arm_speed_ratio,
-                arm_change_pause_s=machine.arm_change_pause_s,
-                center_pause_s=machine.center_pause_s,
+                transition_arm_speed_ratio=speed_ratio,
+                arm_change_pause_s=arm_pause,
+                center_pause_s=center_pause,
             )
         return machine
 

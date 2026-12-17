@@ -141,6 +141,7 @@ class SimulationResult:
     mass_balance: MassBalanceSummary
     substeps_taken: int
     module_outputs: dict[str, Any] = field(default_factory=dict)
+    edge_exclusion_mm: float = WaferGeometry().edge_exclusion_mm
 
 
 class _DryOutTracker:
@@ -498,7 +499,7 @@ def run_simulation(
     final_h_um = final_state.h_m * m_to_um(1.0)
     final_vel_mag = np.hypot(final_state.ux_m_s, final_state.uy_m_s)
 
-    eff_edge_exclusion_mm = resolve_edge_exclusion_mm(cfg_si, wafer_si)
+    eff_edge_exclusion_mm = resolve_edge_exclusion_mm(wafer_si)
     radial_h = compute_radial_profile(
         final_h_um,
         grid,
@@ -566,4 +567,5 @@ def run_simulation(
         mass_balance=mass_balance,
         substeps_taken=solver.substeps_taken,
         module_outputs=module_outputs,
+        edge_exclusion_mm=eff_edge_exclusion_mm,
     )

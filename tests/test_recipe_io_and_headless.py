@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import subprocess
 import sys
@@ -73,17 +74,53 @@ class TestLegacyPORImport:
 
         assert machine.name == "EOS"
         assert machine.max_nozzle_speed_mms == pytest.approx(250.0)
+        assert machine.transition_arm_speed_ratio == pytest.approx(0.8)
+        assert machine.arm_change_pause_s == pytest.approx(1.0)
+        assert machine.center_pause_s == pytest.approx(0.8)
 
-        assert cfg.transition_arm_speed_ratio == pytest.approx(0.8)
-        assert cfg.arm_change_pause_s == pytest.approx(1.0)
-        assert cfg.center_pause_s == pytest.approx(0.8)
         assert cfg.nozzle_impact_radius_mm == pytest.approx(5.0)
         assert cfg.etching_tau_s == pytest.approx(0.3)
-        assert cfg.pre_defect_cali == pytest.approx(5.0)
 
         # Verify imported POR recipe drives KinematicsTimeline cleanly
         timeline = build_kinematics_timeline(recipe, machine, cfg)
         assert timeline.total_duration_s > 10.0
+
+    def test_legacy_por_timing_maps_to_machine_when_tool_absent(self) -> None:
+        from eos_sim.core.recipe_io import parse_legacy_recipe_text
+
+        txt = """
+[GLOBAL]
+spin_direction = ccw
+[PHYSICS_SYSTEM]
+TRANSITION_ARM_SPEED_RATIO = 0.65
+ARM_CHANGE_PAUSE_TIME = 1.75
+CENTER_PAUSE_TIME = 0.45
+PRE_GRID_SIZE = 8.0
+PRE_Q_REF = 1200.0
+PRE_GAMMA_BASE = 0.002
+PRE_DEFECT_CALI = 12.0
+PRE_TRANS_SENSITIVITY = 80.0
+CHARGING_RPM_FACTOR = 9.0
+CHARGING_SPRAY_RADIUS = 3.5
+CHARGING_BASE_SPIN_DECAY = 4.0
+KPFM_CAPACITANCE = 2.0e-10
+CHARGING_EFFICIENCY = -2.5e-4
+[PROCESS_1]
+dispense_arm = Arm 1
+flow_rate = 1000
+total_duration = 5.0
+start_from_center = False
+spin_mode = Simple
+simple_rpm = 300
+steps = 1
+step_1_pos = 0
+step_1_speed = 0
+"""
+        bundle = parse_legacy_recipe_text(txt)
+        assert bundle.machine_config.transition_arm_speed_ratio == pytest.approx(0.65)
+        assert bundle.machine_config.arm_change_pause_s == pytest.approx(1.75)
+        assert bundle.machine_config.center_pause_s == pytest.approx(0.45)
+        assert bundle.sim_config.charging_efficiency == pytest.approx(2.5e-4)
 
 
 class TestLegacyCSVAndCompatibility:
@@ -230,7 +267,7 @@ class TestV2JsonRoundTripAndHeadlessIsolation:
             ],
         )
         machine = MachineConfig.dns()
-        cfg = SimConfig(grid_resolution=300, edge_exclusion_mm=4.0)
+        cfg = SimConfig(grid_resolution=300)
 
         out_path = tmp_path / "recipe_v2.json"
         save_recipe_json(out_path, recipe, machine_config=machine, sim_config=cfg)
@@ -281,7 +318,7 @@ class TestRecipeExportHelpers:
             ],
         )
         machine = MachineConfig.dns()
-        cfg = SimConfig(grid_resolution=150, edge_exclusion_mm=2.5)
+        cfg = SimConfig(grid_resolution=150)
 
         text = serialize_recipe_json(recipe, machine_config=machine, sim_config=cfg)
         out_path = tmp_path / "out.json"
@@ -335,9 +372,11 @@ class TestRecipeExportHelpers:
                 ),
             ],
         )
-        machine = MachineConfig.eos().with_max_nozzle_speed(310.0, name="Custom")
-        cfg = SimConfig(
+        machine = replace(
+            MachineConfig.eos().with_max_nozzle_speed(310.0, name="Custom"),
             transition_arm_speed_ratio=0.75,
+        )
+        cfg = SimConfig(
             etching_saturation_thickness_um=3.5,
             pre_defect_count=5000,
             charging_efficiency=2.5e-5,
@@ -349,7 +388,7 @@ class TestRecipeExportHelpers:
         assert parsed.recipe.spin_dir == "cw"
         assert parsed.machine_config.name == "Custom"
         assert parsed.machine_config.max_nozzle_speed_mms == pytest.approx(310.0)
-        assert parsed.sim_config.transition_arm_speed_ratio == pytest.approx(0.75)
+        assert parsed.machine_config.transition_arm_speed_ratio == pytest.approx(0.75)
         assert parsed.sim_config.etching_saturation_thickness_um == pytest.approx(3.5)
         assert parsed.sim_config.pre_defect_count == 5000
         assert parsed.sim_config.charging_efficiency == pytest.approx(2.5e-5)
@@ -409,3 +448,27 @@ class TestRecipeExportHelpers:
         assert from_txt_bytes.recipe.name == "my_upload"
         assert from_csv_bytes.recipe.name == "my_upload"
         assert len(from_csv_bytes.recipe.processes) == 3
+
+
+def test_legacy_por_txt_malformed_timing_values_fall_back_to_defaults() -> None:
+    from eos_sim.core.recipe_io import parse_legacy_recipe_text
+
+    txt = "\n".join(
+        [
+            "TRANSITION_ARM_SPEED_RATIO = not_a_number",
+            "ARM_CHANGE_PAUSE_TIME = ",
+            "CENTER_PAUSE_TIME = invalid",
+            "[PROCESS_1]",
+            "arm_id = 1",
+            "flow_rate_ml_min = 1000",
+            "total_duration_s = 2.0",
+            "rpm = 500",
+        ]
+    )
+    bundle = parse_legacy_recipe_text(txt, name="malformed_timing")
+    defaults = MachineConfig.eos()
+    assert bundle.machine_config.transition_arm_speed_ratio == pytest.approx(
+        defaults.transition_arm_speed_ratio
+    )
+    assert bundle.machine_config.arm_change_pause_s == pytest.approx(defaults.arm_change_pause_s)
+    assert bundle.machine_config.center_pause_s == pytest.approx(defaults.center_pause_s)

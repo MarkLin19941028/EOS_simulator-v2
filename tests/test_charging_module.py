@@ -85,7 +85,6 @@ class TestChargingPhysicsInvariants:
             output_fps=20.0,
             keyframe_fps=10.0,
             charging_efficiency=1.0e-4,
-            charging_rpm_factor=5.0,
             surface_diffusion_coeff=0.2,
         )
 
@@ -374,18 +373,7 @@ class TestChargingHelmholtzSmoluchowskiAndContext:
         assert res_zero.mean_potential_v == pytest.approx(0.0, abs=1e-12)
 
     def test_no_rpm_factor_scaling_and_linear_in_tau_w(self) -> None:
-        recipe = _diw_charge_recipe("no_rpm_fac", flow_rate_ml_min=1500.0, rpm=1200.0, duration_s=0.2)
-        cfg_0 = SimConfig(grid_resolution=32, output_fps=20.0, charging_efficiency=1.0e-4, charging_rpm_factor=0.0)
-        cfg_20 = replace(cfg_0, charging_rpm_factor=20.0)
-
-        res_0: ChargingResult = run_simulation(
-            recipe, MachineConfig.eos(), cfg_0, modules=[ChargingModule(record_keyframes=False)], dt_macro_s=0.05
-        ).module_outputs["charging"]
-        res_20: ChargingResult = run_simulation(
-            recipe, MachineConfig.eos(), cfg_20, modules=[ChargingModule(record_keyframes=False)], dt_macro_s=0.05
-        ).module_outputs["charging"]
-
-        np.testing.assert_allclose(res_0.final_surface_potential_v, res_20.final_surface_potential_v, rtol=0.0, atol=0.0)
+        assert not hasattr(SimConfig(), "charging_rpm_factor")
 
         # Direct on_step check: J_sep is linear in tau_w and independent of u_mag
         grid = build_wafer_grid(24, 0.15)
@@ -449,30 +437,11 @@ class TestChargingHelmholtzSmoluchowskiAndContext:
         res_high_eps: ChargingResult = run_simulation(
             recipe, MachineConfig.eos(), cfg, wafer=teos_high_eps, modules=[ChargingModule(record_keyframes=False)], dt_macro_s=0.05
         ).module_outputs["charging"]
-        res_cfg_cap: ChargingResult = run_simulation(
-            recipe,
-            MachineConfig.eos(),
-            replace(cfg, kpfm_capacitance=cfg.kpfm_capacitance * 0.25),
-            wafer=teos_100,
-            modules=[ChargingModule(record_keyframes=False)],
-            dt_macro_s=0.05,
-        ).module_outputs["charging"]
 
         assert res_200.mean_potential_v == pytest.approx(2.0 * res_100.mean_potential_v, rel=1e-6)
         assert res_high_eps.mean_potential_v == pytest.approx(0.5 * res_100.mean_potential_v, rel=1e-6)
-        # SimConfig.kpfm_capacitance no longer scales potential
-        np.testing.assert_allclose(res_cfg_cap.final_surface_potential_v, res_100.final_surface_potential_v, rtol=0.0, atol=0.0)
-
-        # SimConfig.charging_spray_radius_mm no longer alters footprint; Tool geometry does
-        res_spray_cfg: ChargingResult = run_simulation(
-            recipe,
-            MachineConfig.eos(),
-            replace(cfg, charging_spray_radius_mm=9.5),
-            wafer=teos_100,
-            modules=[ChargingModule(record_keyframes=False)],
-            dt_macro_s=0.05,
-        ).module_outputs["charging"]
-        np.testing.assert_allclose(res_spray_cfg.final_surface_potential_v, res_100.final_surface_potential_v, rtol=0.0, atol=0.0)
+        assert not hasattr(cfg, "kpfm_capacitance")
+        assert not hasattr(cfg, "charging_spray_radius_mm")
 
         wide_tool = replace(MachineConfig.eos(), nozzle_radius_mm=6.0, nozzle_z_height_mm=45.0)
         res_wide_tool: ChargingResult = run_simulation(
@@ -659,29 +628,7 @@ class TestChargingLiquidAdvectionAndRimOutflow:
         assert float(np.sum(np.abs(ql_end))) < 0.01 * q_abs_init
 
     def test_retired_k_spin_has_no_effect(self) -> None:
-        recipe = _diw_charge_recipe("no_k_spin", flow_rate_ml_min=1500.0, rpm=1000.0, duration_s=0.2)
-        cfg_low = SimConfig(
-            grid_resolution=32, output_fps=20.0, charging_base_spin_decay_per_s=0.01
-        )
-        cfg_high = replace(cfg_low, charging_base_spin_decay_per_s=10.0)
-
-        res_low: ChargingResult = run_simulation(
-            recipe,
-            MachineConfig.eos(),
-            cfg_low,
-            modules=[ChargingModule(record_keyframes=False)],
-            dt_macro_s=0.05,
-        ).module_outputs["charging"]
-        res_high: ChargingResult = run_simulation(
-            recipe,
-            MachineConfig.eos(),
-            cfg_high,
-            modules=[ChargingModule(record_keyframes=False)],
-            dt_macro_s=0.05,
-        ).module_outputs["charging"]
-        np.testing.assert_allclose(
-            res_low.final_surface_potential_v, res_high.final_surface_potential_v, rtol=0.0, atol=0.0
-        )
+        assert not hasattr(SimConfig(), "charging_base_spin_decay_per_s")
 
 
 class TestChargingHumidityAndCacheParity:
