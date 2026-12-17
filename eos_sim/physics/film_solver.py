@@ -67,11 +67,17 @@ _DEFAULT_IMPINGEMENT_BASE_M = _DEFAULT_EOS_SI.impingement_radius_m()
 _DEFAULT_NOZZLE_RADIUS_M = _DEFAULT_EOS_SI.nozzle_radius_m
 _DEFAULT_DIW_RHO_KG_M3 = 998.0
 _DEFAULT_DIW_SIGMA_N_M = 72.3e-3
-# Crossover thresholds measured at dt=0.05s, 300 RPM, 50um DIW:
-# - H+C parallel kernel (2 prange barriers/substep) crosses over around N=136 -> keep serial <= 132.
-# - H-only parallel kernel (1 prange barrier/substep) crosses over around N=118 -> keep serial <= 116.
-_SERIAL_KERNEL_MAX_RESOLUTION = 132
-_SERIAL_H_ONLY_MAX_RESOLUTION = 116
+# Crossover thresholds measured for 9-point isotropic FVM stencil (2000mL/min@100RPM & 300RPM@50um):
+# - H+C parallel kernel (2 prange barriers/substep) crosses over around N=76-86 -> keep serial <= 84.
+# - H-only parallel kernel (1 prange barrier/substep) crosses over around N=70-84 -> keep serial <= 80.
+_SERIAL_KERNEL_MAX_RESOLUTION = 84
+_SERIAL_H_ONLY_MAX_RESOLUTION = 80
+# 9-point isotropic FVM stencil weights (2/3 axial + 1/3 diagonal) cancel O(dx^2)
+# 4-fold grid anisotropy on square Cartesian grids while preserving exact mass conservation.
+_AXIAL_STENCIL_WEIGHT = 2.0 / 3.0
+_DIAG_STENCIL_WEIGHT = 1.0 / 3.0
+_INV_SQRT2 = 1.0 / math.sqrt(2.0)
+_DIAG_DIV_WEIGHT = _DIAG_STENCIL_WEIGHT * _INV_SQRT2
 
 
 @dataclass(frozen=True)
@@ -111,6 +117,26 @@ def _face_accel(
     if has_jet:
         acc += jet_accel_scale * (coord_face - nozzle_coord) * w_face
     return acc
+
+
+@njit(inline="always", nogil=True)  # type: ignore[untyped-decorator]
+def _diag_face_accel(
+    omega2: float,
+    x_face: float,
+    y_face: float,
+    sx: float,
+    sy: float,
+    has_jet: bool,
+    jet_accel_scale: float,
+    nozzle_x_m: float,
+    nozzle_y_m: float,
+    w_face: float,
+) -> float:
+    """Compute effective acceleration projected onto unit diagonal direction (sx, sy) / sqrt(2)."""
+    acc = omega2 * (sx * x_face + sy * y_face)
+    if has_jet:
+        acc += jet_accel_scale * (sx * (x_face - nozzle_x_m) + sy * (y_face - nozzle_y_m)) * w_face
+    return acc * _INV_SQRT2
 
 
 @njit(inline="always", nogil=True)  # type: ignore[untyped-decorator]
@@ -334,6 +360,104 @@ def _cell_flux_balance(
         net_c_flux += fcs
         spun += spill_s
 
+    net_flux *= _AXIAL_STENCIL_WEIGHT
+    net_c_flux *= _AXIAL_STENCIL_WEIGHT
+    spun *= _AXIAL_STENCIL_WEIGHT
+
+    half_dx = 0.5 * dx
+    inv_d_diag = inv_dx * _INV_SQRT2
+    diag_flux = 0.0
+    diag_c_flux = 0.0
+    diag_spun = 0.0
+
+    # Northeast face (i + 1/2, j + 1/2)
+    x_ne = x_ij + half_dx
+    y_ne = y_ij + half_dx
+    if i + 1 < n and j + 1 < n and wafer_mask[i + 1, j + 1]:
+        h_ll = h[i - 1, j - 1] if (i - 1 >= 0 and j - 1 >= 0 and wafer_mask[i - 1, j - 1]) else hij
+        h_rr = h[i + 2, j + 2] if (i + 2 < n and j + 2 < n and wafer_mask[i + 2, j + 2]) else h[i + 1, j + 1]
+        w_ne = 0.5 * (w_ij + weights_buf[i + 1, j + 1]) if has_jet else 0.0
+        a_ne = _diag_face_accel(omega2, x_ne, y_ne, 1.0, 1.0, has_jet, jet_accel_scale, nozzle_x_m, nozzle_y_m, w_ne)
+        mob_ne = 0.5 * (mob_ij + mobility[i + 1, j + 1])
+        fne, fcne = _interior_face_flux(
+            h_ll, hij, h[i + 1, j + 1], h_rr, cij, c[i + 1, j + 1], a_ne, mob_ne, lg, inv_d_diag
+        )
+        diag_flux += fne
+        diag_c_flux += fcne
+    else:
+        a_ne = _diag_face_accel(omega2, x_ne, y_ne, 1.0, 1.0, has_jet, jet_accel_scale, nozzle_x_m, nozzle_y_m, w_ij)
+        fne, fcne, spill_ne = _rim_outflow_flux(hij, cij, a_ne, 1.0, mob_ij, dx, dt_flux)
+        diag_flux += fne
+        diag_c_flux += fcne
+        diag_spun += spill_ne
+
+    # Southwest face (i - 1/2, j - 1/2)
+    x_sw = x_ij - half_dx
+    y_sw = y_ij - half_dx
+    if i - 1 >= 0 and j - 1 >= 0 and wafer_mask[i - 1, j - 1]:
+        h_ll = h[i - 2, j - 2] if (i - 2 >= 0 and j - 2 >= 0 and wafer_mask[i - 2, j - 2]) else h[i - 1, j - 1]
+        h_rr = h[i + 1, j + 1] if (i + 1 < n and j + 1 < n and wafer_mask[i + 1, j + 1]) else hij
+        w_sw = 0.5 * (weights_buf[i - 1, j - 1] + w_ij) if has_jet else 0.0
+        a_sw = _diag_face_accel(omega2, x_sw, y_sw, 1.0, 1.0, has_jet, jet_accel_scale, nozzle_x_m, nozzle_y_m, w_sw)
+        mob_sw = 0.5 * (mobility[i - 1, j - 1] + mob_ij)
+        fsw, fcsw = _interior_face_flux(
+            h_ll, h[i - 1, j - 1], hij, h_rr, c[i - 1, j - 1], cij, a_sw, mob_sw, lg, inv_d_diag
+        )
+        diag_flux -= fsw
+        diag_c_flux -= fcsw
+    else:
+        a_sw = _diag_face_accel(omega2, x_sw, y_sw, 1.0, 1.0, has_jet, jet_accel_scale, nozzle_x_m, nozzle_y_m, w_ij)
+        fsw, fcsw, spill_sw = _rim_outflow_flux(hij, cij, a_sw, -1.0, mob_ij, dx, dt_flux)
+        diag_flux += fsw
+        diag_c_flux += fcsw
+        diag_spun += spill_sw
+
+    # Northwest face (i + 1/2, j - 1/2)
+    x_nw = x_ij - half_dx
+    y_nw = y_ij + half_dx
+    if i + 1 < n and j - 1 >= 0 and wafer_mask[i + 1, j - 1]:
+        h_ll = h[i - 1, j + 1] if (i - 1 >= 0 and j + 1 < n and wafer_mask[i - 1, j + 1]) else hij
+        h_rr = h[i + 2, j - 2] if (i + 2 < n and j - 2 >= 0 and wafer_mask[i + 2, j - 2]) else h[i + 1, j - 1]
+        w_nw = 0.5 * (w_ij + weights_buf[i + 1, j - 1]) if has_jet else 0.0
+        a_nw = _diag_face_accel(omega2, x_nw, y_nw, -1.0, 1.0, has_jet, jet_accel_scale, nozzle_x_m, nozzle_y_m, w_nw)
+        mob_nw = 0.5 * (mob_ij + mobility[i + 1, j - 1])
+        fnw, fcnw = _interior_face_flux(
+            h_ll, hij, h[i + 1, j - 1], h_rr, cij, c[i + 1, j - 1], a_nw, mob_nw, lg, inv_d_diag
+        )
+        diag_flux += fnw
+        diag_c_flux += fcnw
+    else:
+        a_nw = _diag_face_accel(omega2, x_nw, y_nw, -1.0, 1.0, has_jet, jet_accel_scale, nozzle_x_m, nozzle_y_m, w_ij)
+        fnw, fcnw, spill_nw = _rim_outflow_flux(hij, cij, a_nw, 1.0, mob_ij, dx, dt_flux)
+        diag_flux += fnw
+        diag_c_flux += fcnw
+        diag_spun += spill_nw
+
+    # Southeast face (i - 1/2, j + 1/2)
+    x_se = x_ij + half_dx
+    y_se = y_ij - half_dx
+    if i - 1 >= 0 and j + 1 < n and wafer_mask[i - 1, j + 1]:
+        h_ll = h[i - 2, j + 2] if (i - 2 >= 0 and j + 2 < n and wafer_mask[i - 2, j + 2]) else h[i - 1, j + 1]
+        h_rr = h[i + 1, j - 1] if (i + 1 < n and j - 1 >= 0 and wafer_mask[i + 1, j - 1]) else hij
+        w_se = 0.5 * (weights_buf[i - 1, j + 1] + w_ij) if has_jet else 0.0
+        a_se = _diag_face_accel(omega2, x_se, y_se, -1.0, 1.0, has_jet, jet_accel_scale, nozzle_x_m, nozzle_y_m, w_se)
+        mob_se = 0.5 * (mobility[i - 1, j + 1] + mob_ij)
+        fse, fcse = _interior_face_flux(
+            h_ll, h[i - 1, j + 1], hij, h_rr, c[i - 1, j + 1], cij, a_se, mob_se, lg, inv_d_diag
+        )
+        diag_flux -= fse
+        diag_c_flux -= fcse
+    else:
+        a_se = _diag_face_accel(omega2, x_se, y_se, -1.0, 1.0, has_jet, jet_accel_scale, nozzle_x_m, nozzle_y_m, w_ij)
+        fse, fcse, spill_se = _rim_outflow_flux(hij, cij, a_se, -1.0, mob_ij, dx, dt_flux)
+        diag_flux += fse
+        diag_c_flux += fcse
+        diag_spun += spill_se
+
+    net_flux += _DIAG_DIV_WEIGHT * diag_flux
+    net_c_flux += _DIAG_DIV_WEIGHT * diag_c_flux
+    spun += _DIAG_DIV_WEIGHT * diag_spun
+
     return net_flux, net_c_flux, spun
 
 
@@ -435,6 +559,93 @@ def _cell_h_flux_balance(
         if q_s > 0.0:
             net_flux += q_s
             spun += q_s * dx * dt_flux
+
+    net_flux *= _AXIAL_STENCIL_WEIGHT
+    spun *= _AXIAL_STENCIL_WEIGHT
+
+    half_dx = 0.5 * dx
+    inv_d_diag = inv_dx * _INV_SQRT2
+    diag_flux = 0.0
+    diag_spun = 0.0
+
+    # Northeast face (i + 1/2, j + 1/2)
+    x_ne = x_ij + half_dx
+    y_ne = y_ij + half_dx
+    if i + 1 < n and j + 1 < n and wafer_mask[i + 1, j + 1]:
+        h_ll = h[i - 1, j - 1] if (i - 1 >= 0 and j - 1 >= 0 and wafer_mask[i - 1, j - 1]) else hij
+        h_rr = h[i + 2, j + 2] if (i + 2 < n and j + 2 < n and wafer_mask[i + 2, j + 2]) else h[i + 1, j + 1]
+        w_ne = 0.5 * (w_ij + weights_buf[i + 1, j + 1]) if has_jet else 0.0
+        a_ne = _diag_face_accel(omega2, x_ne, y_ne, 1.0, 1.0, has_jet, jet_accel_scale, nozzle_x_m, nozzle_y_m, w_ne)
+        mob_ne = 0.5 * (mob_ij + mobility[i + 1, j + 1])
+        diag_flux += _interior_face_h_flux(
+            h_ll, hij, h[i + 1, j + 1], h_rr, a_ne, mob_ne, lg, inv_d_diag
+        )
+    else:
+        a_ne = _diag_face_accel(omega2, x_ne, y_ne, 1.0, 1.0, has_jet, jet_accel_scale, nozzle_x_m, nozzle_y_m, w_ij)
+        q_ne = mob_ij * a_ne * (hij * hij * hij)
+        if q_ne > 0.0:
+            diag_flux += q_ne
+            diag_spun += q_ne * dx * dt_flux
+
+    # Southwest face (i - 1/2, j - 1/2)
+    x_sw = x_ij - half_dx
+    y_sw = y_ij - half_dx
+    if i - 1 >= 0 and j - 1 >= 0 and wafer_mask[i - 1, j - 1]:
+        h_ll = h[i - 2, j - 2] if (i - 2 >= 0 and j - 2 >= 0 and wafer_mask[i - 2, j - 2]) else h[i - 1, j - 1]
+        h_rr = h[i + 1, j + 1] if (i + 1 < n and j + 1 < n and wafer_mask[i + 1, j + 1]) else hij
+        w_sw = 0.5 * (weights_buf[i - 1, j - 1] + w_ij) if has_jet else 0.0
+        a_sw = _diag_face_accel(omega2, x_sw, y_sw, 1.0, 1.0, has_jet, jet_accel_scale, nozzle_x_m, nozzle_y_m, w_sw)
+        mob_sw = 0.5 * (mobility[i - 1, j - 1] + mob_ij)
+        diag_flux -= _interior_face_h_flux(
+            h_ll, h[i - 1, j - 1], hij, h_rr, a_sw, mob_sw, lg, inv_d_diag
+        )
+    else:
+        a_sw = _diag_face_accel(omega2, x_sw, y_sw, 1.0, 1.0, has_jet, jet_accel_scale, nozzle_x_m, nozzle_y_m, w_ij)
+        q_sw = -mob_ij * a_sw * (hij * hij * hij)
+        if q_sw > 0.0:
+            diag_flux += q_sw
+            diag_spun += q_sw * dx * dt_flux
+
+    # Northwest face (i + 1/2, j - 1/2)
+    x_nw = x_ij - half_dx
+    y_nw = y_ij + half_dx
+    if i + 1 < n and j - 1 >= 0 and wafer_mask[i + 1, j - 1]:
+        h_ll = h[i - 1, j + 1] if (i - 1 >= 0 and j + 1 < n and wafer_mask[i - 1, j + 1]) else hij
+        h_rr = h[i + 2, j - 2] if (i + 2 < n and j - 2 >= 0 and wafer_mask[i + 2, j - 2]) else h[i + 1, j - 1]
+        w_nw = 0.5 * (w_ij + weights_buf[i + 1, j - 1]) if has_jet else 0.0
+        a_nw = _diag_face_accel(omega2, x_nw, y_nw, -1.0, 1.0, has_jet, jet_accel_scale, nozzle_x_m, nozzle_y_m, w_nw)
+        mob_nw = 0.5 * (mob_ij + mobility[i + 1, j - 1])
+        diag_flux += _interior_face_h_flux(
+            h_ll, hij, h[i + 1, j - 1], h_rr, a_nw, mob_nw, lg, inv_d_diag
+        )
+    else:
+        a_nw = _diag_face_accel(omega2, x_nw, y_nw, -1.0, 1.0, has_jet, jet_accel_scale, nozzle_x_m, nozzle_y_m, w_ij)
+        q_nw = mob_ij * a_nw * (hij * hij * hij)
+        if q_nw > 0.0:
+            diag_flux += q_nw
+            diag_spun += q_nw * dx * dt_flux
+
+    # Southeast face (i - 1/2, j + 1/2)
+    x_se = x_ij + half_dx
+    y_se = y_ij - half_dx
+    if i - 1 >= 0 and j + 1 < n and wafer_mask[i - 1, j + 1]:
+        h_ll = h[i - 2, j + 2] if (i - 2 >= 0 and j + 2 < n and wafer_mask[i - 2, j + 2]) else h[i - 1, j + 1]
+        h_rr = h[i + 1, j - 1] if (i + 1 < n and j - 1 >= 0 and wafer_mask[i + 1, j - 1]) else hij
+        w_se = 0.5 * (weights_buf[i - 1, j + 1] + w_ij) if has_jet else 0.0
+        a_se = _diag_face_accel(omega2, x_se, y_se, -1.0, 1.0, has_jet, jet_accel_scale, nozzle_x_m, nozzle_y_m, w_se)
+        mob_se = 0.5 * (mobility[i - 1, j + 1] + mob_ij)
+        diag_flux -= _interior_face_h_flux(
+            h_ll, h[i - 1, j + 1], hij, h_rr, a_se, mob_se, lg, inv_d_diag
+        )
+    else:
+        a_se = _diag_face_accel(omega2, x_se, y_se, -1.0, 1.0, has_jet, jet_accel_scale, nozzle_x_m, nozzle_y_m, w_ij)
+        q_se = -mob_ij * a_se * (hij * hij * hij)
+        if q_se > 0.0:
+            diag_flux += q_se
+            diag_spun += q_se * dx * dt_flux
+
+    net_flux += _DIAG_DIV_WEIGHT * diag_flux
+    spun += _DIAG_DIV_WEIGHT * diag_spun
 
     return net_flux, spun
 
@@ -890,6 +1101,9 @@ def _advance_film_cfl_kernel_serial(
                 dt_flux = flux_rem
 
             dt_over_dx = dt_flux * inv_dx
+            dt_ax_over_dx = dt_over_dx * _AXIAL_STENCIL_WEIGHT
+            dt_diag_over_dx = dt_over_dx * _DIAG_DIV_WEIGHT
+            inv_d_diag = inv_dx * _INV_SQRT2
             evap_max = eff_evap_m_s * dt_flux
             age_decay = math.exp(-dt_flux / tau_chem_s) if tau_chem_s > 0.0 else 0.0
 
@@ -920,9 +1134,9 @@ def _advance_film_cfl_kernel_serial(
                         fw, fcw, spill_w = _rim_outflow_flux(
                             hij, cij, a_w, -1.0, mob_ij, dx, dt_flux
                         )
-                        h_nxt[i, j] -= dt_over_dx * fw
-                        c_nxt[i, j] -= dt_over_dx * fcw
-                        spun_off_total += spill_w
+                        h_nxt[i, j] -= dt_ax_over_dx * fw
+                        c_nxt[i, j] -= dt_ax_over_dx * fcw
+                        spun_off_total += _AXIAL_STENCIL_WEIGHT * spill_w
 
                     x_e = x_ij + half_dx
                     if j + 1 < n and wafer_mask[i, j + 1]:
@@ -934,8 +1148,8 @@ def _advance_film_cfl_kernel_serial(
                         fe, fce = _interior_face_flux(
                             h_ll, hij, h_r, h_rr, cij, c_cur[i, j + 1], a_e, mob_e, lg, inv_dx
                         )
-                        df = dt_over_dx * fe
-                        dfc = dt_over_dx * fce
+                        df = dt_ax_over_dx * fe
+                        dfc = dt_ax_over_dx * fce
                         h_nxt[i, j] -= df
                         h_nxt[i, j + 1] += df
                         c_nxt[i, j] -= dfc
@@ -945,9 +1159,9 @@ def _advance_film_cfl_kernel_serial(
                         fe, fce, spill_e = _rim_outflow_flux(
                             hij, cij, a_e, 1.0, mob_ij, dx, dt_flux
                         )
-                        h_nxt[i, j] -= dt_over_dx * fe
-                        c_nxt[i, j] -= dt_over_dx * fce
-                        spun_off_total += spill_e
+                        h_nxt[i, j] -= dt_ax_over_dx * fe
+                        c_nxt[i, j] -= dt_ax_over_dx * fce
+                        spun_off_total += _AXIAL_STENCIL_WEIGHT * spill_e
 
             # Vertical faces (computed once per interior face)
             for i in range(n):
@@ -966,9 +1180,9 @@ def _advance_film_cfl_kernel_serial(
                         fs, fcs, spill_s = _rim_outflow_flux(
                             hij, cij, a_s, -1.0, mob_ij, dx, dt_flux
                         )
-                        h_nxt[i, j] -= dt_over_dx * fs
-                        c_nxt[i, j] -= dt_over_dx * fcs
-                        spun_off_total += spill_s
+                        h_nxt[i, j] -= dt_ax_over_dx * fs
+                        c_nxt[i, j] -= dt_ax_over_dx * fcs
+                        spun_off_total += _AXIAL_STENCIL_WEIGHT * spill_s
 
                     y_n = y_ij + half_dx
                     if i + 1 < n and wafer_mask[i + 1, j]:
@@ -980,8 +1194,8 @@ def _advance_film_cfl_kernel_serial(
                         fn, fcn = _interior_face_flux(
                             h_ll, hij, h_u, h_rr, cij, c_cur[i + 1, j], a_n, mob_n, lg, inv_dx
                         )
-                        df = dt_over_dx * fn
-                        dfc = dt_over_dx * fcn
+                        df = dt_ax_over_dx * fn
+                        dfc = dt_ax_over_dx * fcn
                         h_nxt[i, j] -= df
                         h_nxt[i + 1, j] += df
                         c_nxt[i, j] -= dfc
@@ -991,9 +1205,123 @@ def _advance_film_cfl_kernel_serial(
                         fn, fcn, spill_n = _rim_outflow_flux(
                             hij, cij, a_n, 1.0, mob_ij, dx, dt_flux
                         )
-                        h_nxt[i, j] -= dt_over_dx * fn
-                        c_nxt[i, j] -= dt_over_dx * fcn
-                        spun_off_total += spill_n
+                        h_nxt[i, j] -= dt_ax_over_dx * fn
+                        c_nxt[i, j] -= dt_ax_over_dx * fcn
+                        spun_off_total += _AXIAL_STENCIL_WEIGHT * spill_n
+
+            # Diagonal NE/SW faces (computed once per interior face)
+            for i in range(n):
+                for j in range(n):
+                    if not wafer_mask[i, j]:
+                        continue
+                    hij = h_cur[i, j]
+                    cij = c_cur[i, j]
+                    mob_ij = mobility[i, j]
+                    x_ij = x_m[i, j]
+                    y_ij = y_m[i, j]
+                    w_ij = weights_buf[i, j] if has_jet else 0.0
+
+                    if i == 0 or j == 0 or not wafer_mask[i - 1, j - 1]:
+                        a_sw = _diag_face_accel(
+                            omega2, x_ij - half_dx, y_ij - half_dx, 1.0, 1.0,
+                            has_jet, eff_jet_scale, nozzle_x_m, nozzle_y_m, w_ij
+                        )
+                        fsw, fcsw, spill_sw = _rim_outflow_flux(
+                            hij, cij, a_sw, -1.0, mob_ij, dx, dt_flux
+                        )
+                        h_nxt[i, j] -= dt_diag_over_dx * fsw
+                        c_nxt[i, j] -= dt_diag_over_dx * fcsw
+                        spun_off_total += _DIAG_DIV_WEIGHT * spill_sw
+
+                    x_ne = x_ij + half_dx
+                    y_ne = y_ij + half_dx
+                    if i + 1 < n and j + 1 < n and wafer_mask[i + 1, j + 1]:
+                        h_ne = h_cur[i + 1, j + 1]
+                        h_ll = h_cur[i - 1, j - 1] if (i - 1 >= 0 and j - 1 >= 0 and wafer_mask[i - 1, j - 1]) else hij
+                        h_rr = h_cur[i + 2, j + 2] if (i + 2 < n and j + 2 < n and wafer_mask[i + 2, j + 2]) else h_ne
+                        w_ne = 0.5 * (w_ij + weights_buf[i + 1, j + 1]) if has_jet else 0.0
+                        a_ne = _diag_face_accel(
+                            omega2, x_ne, y_ne, 1.0, 1.0,
+                            has_jet, eff_jet_scale, nozzle_x_m, nozzle_y_m, w_ne
+                        )
+                        mob_ne = 0.5 * (mob_ij + mobility[i + 1, j + 1])
+                        fne, fcne = _interior_face_flux(
+                            h_ll, hij, h_ne, h_rr, cij, c_cur[i + 1, j + 1], a_ne, mob_ne, lg, inv_d_diag
+                        )
+                        df = dt_diag_over_dx * fne
+                        dfc = dt_diag_over_dx * fcne
+                        h_nxt[i, j] -= df
+                        h_nxt[i + 1, j + 1] += df
+                        c_nxt[i, j] -= dfc
+                        c_nxt[i + 1, j + 1] += dfc
+                    else:
+                        a_ne = _diag_face_accel(
+                            omega2, x_ne, y_ne, 1.0, 1.0,
+                            has_jet, eff_jet_scale, nozzle_x_m, nozzle_y_m, w_ij
+                        )
+                        fne, fcne, spill_ne = _rim_outflow_flux(
+                            hij, cij, a_ne, 1.0, mob_ij, dx, dt_flux
+                        )
+                        h_nxt[i, j] -= dt_diag_over_dx * fne
+                        c_nxt[i, j] -= dt_diag_over_dx * fcne
+                        spun_off_total += _DIAG_DIV_WEIGHT * spill_ne
+
+            # Diagonal NW/SE faces (computed once per interior face)
+            for i in range(n):
+                for j in range(n):
+                    if not wafer_mask[i, j]:
+                        continue
+                    hij = h_cur[i, j]
+                    cij = c_cur[i, j]
+                    mob_ij = mobility[i, j]
+                    x_ij = x_m[i, j]
+                    y_ij = y_m[i, j]
+                    w_ij = weights_buf[i, j] if has_jet else 0.0
+
+                    if i == 0 or j + 1 >= n or not wafer_mask[i - 1, j + 1]:
+                        a_se = _diag_face_accel(
+                            omega2, x_ij + half_dx, y_ij - half_dx, -1.0, 1.0,
+                            has_jet, eff_jet_scale, nozzle_x_m, nozzle_y_m, w_ij
+                        )
+                        fse, fcse, spill_se = _rim_outflow_flux(
+                            hij, cij, a_se, -1.0, mob_ij, dx, dt_flux
+                        )
+                        h_nxt[i, j] -= dt_diag_over_dx * fse
+                        c_nxt[i, j] -= dt_diag_over_dx * fcse
+                        spun_off_total += _DIAG_DIV_WEIGHT * spill_se
+
+                    x_nw = x_ij - half_dx
+                    y_nw = y_ij + half_dx
+                    if i + 1 < n and j - 1 >= 0 and wafer_mask[i + 1, j - 1]:
+                        h_nw = h_cur[i + 1, j - 1]
+                        h_ll = h_cur[i - 1, j + 1] if (i - 1 >= 0 and j + 1 < n and wafer_mask[i - 1, j + 1]) else hij
+                        h_rr = h_cur[i + 2, j - 2] if (i + 2 < n and j - 2 >= 0 and wafer_mask[i + 2, j - 2]) else h_nw
+                        w_nw = 0.5 * (w_ij + weights_buf[i + 1, j - 1]) if has_jet else 0.0
+                        a_nw = _diag_face_accel(
+                            omega2, x_nw, y_nw, -1.0, 1.0,
+                            has_jet, eff_jet_scale, nozzle_x_m, nozzle_y_m, w_nw
+                        )
+                        mob_nw = 0.5 * (mob_ij + mobility[i + 1, j - 1])
+                        fnw, fcnw = _interior_face_flux(
+                            h_ll, hij, h_nw, h_rr, cij, c_cur[i + 1, j - 1], a_nw, mob_nw, lg, inv_d_diag
+                        )
+                        df = dt_diag_over_dx * fnw
+                        dfc = dt_diag_over_dx * fcnw
+                        h_nxt[i, j] -= df
+                        h_nxt[i + 1, j - 1] += df
+                        c_nxt[i, j] -= dfc
+                        c_nxt[i + 1, j - 1] += dfc
+                    else:
+                        a_nw = _diag_face_accel(
+                            omega2, x_nw, y_nw, -1.0, 1.0,
+                            has_jet, eff_jet_scale, nozzle_x_m, nozzle_y_m, w_ij
+                        )
+                        fnw, fcnw, spill_nw = _rim_outflow_flux(
+                            hij, cij, a_nw, 1.0, mob_ij, dx, dt_flux
+                        )
+                        h_nxt[i, j] -= dt_diag_over_dx * fnw
+                        c_nxt[i, j] -= dt_diag_over_dx * fcnw
+                        spun_off_total += _DIAG_DIV_WEIGHT * spill_nw
 
             # Finalize evap, chemistry aging, and next CFL rates
             wave_max = 0.0
@@ -1205,6 +1533,9 @@ def _advance_film_h_only_cfl_kernel_serial(
                 dt_flux = flux_rem
 
             dt_over_dx = dt_flux * inv_dx
+            dt_ax_over_dx = dt_over_dx * _AXIAL_STENCIL_WEIGHT
+            dt_diag_over_dx = dt_over_dx * _DIAG_DIV_WEIGHT
+            inv_d_diag = inv_dx * _INV_SQRT2
             evap_max = eff_evap_m_s * dt_flux
 
             for i in range(n):
@@ -1225,8 +1556,8 @@ def _advance_film_h_only_cfl_kernel_serial(
                         a_w = _face_accel(omega2, x_w, has_jet, eff_jet_scale, nozzle_x_m, w_ij)
                         q_w = -mob_ij * a_w * (hij * hij * hij)
                         if q_w > 0.0:
-                            h_nxt[i, j] -= dt_over_dx * q_w
-                            spun_off_total += q_w * dx * dt_flux
+                            h_nxt[i, j] -= dt_ax_over_dx * q_w
+                            spun_off_total += _AXIAL_STENCIL_WEIGHT * q_w * dx * dt_flux
 
                     x_e = x_ij + half_dx
                     if j + 1 < n and wafer_mask[i, j + 1]:
@@ -1238,15 +1569,15 @@ def _advance_film_h_only_cfl_kernel_serial(
                         fe = _interior_face_h_flux(
                             h_ll, hij, h_r, h_rr, a_e, mob_e, lg, inv_dx
                         )
-                        df = dt_over_dx * fe
+                        df = dt_ax_over_dx * fe
                         h_nxt[i, j] -= df
                         h_nxt[i, j + 1] += df
                     else:
                         a_e = _face_accel(omega2, x_e, has_jet, eff_jet_scale, nozzle_x_m, w_ij)
                         q_e = mob_ij * a_e * (hij * hij * hij)
                         if q_e > 0.0:
-                            h_nxt[i, j] -= dt_over_dx * q_e
-                            spun_off_total += q_e * dx * dt_flux
+                            h_nxt[i, j] -= dt_ax_over_dx * q_e
+                            spun_off_total += _AXIAL_STENCIL_WEIGHT * q_e * dx * dt_flux
 
             for i in range(n):
                 for j in range(n):
@@ -1262,8 +1593,8 @@ def _advance_film_h_only_cfl_kernel_serial(
                         a_s = _face_accel(omega2, y_s, has_jet, eff_jet_scale, nozzle_y_m, w_ij)
                         q_s = -mob_ij * a_s * (hij * hij * hij)
                         if q_s > 0.0:
-                            h_nxt[i, j] -= dt_over_dx * q_s
-                            spun_off_total += q_s * dx * dt_flux
+                            h_nxt[i, j] -= dt_ax_over_dx * q_s
+                            spun_off_total += _AXIAL_STENCIL_WEIGHT * q_s * dx * dt_flux
 
                     y_n = y_ij + half_dx
                     if i + 1 < n and wafer_mask[i + 1, j]:
@@ -1275,15 +1606,113 @@ def _advance_film_h_only_cfl_kernel_serial(
                         fn = _interior_face_h_flux(
                             h_ll, hij, h_u, h_rr, a_n, mob_n, lg, inv_dx
                         )
-                        df = dt_over_dx * fn
+                        df = dt_ax_over_dx * fn
                         h_nxt[i, j] -= df
                         h_nxt[i + 1, j] += df
                     else:
                         a_n = _face_accel(omega2, y_n, has_jet, eff_jet_scale, nozzle_y_m, w_ij)
                         q_n = mob_ij * a_n * (hij * hij * hij)
                         if q_n > 0.0:
-                            h_nxt[i, j] -= dt_over_dx * q_n
-                            spun_off_total += q_n * dx * dt_flux
+                            h_nxt[i, j] -= dt_ax_over_dx * q_n
+                            spun_off_total += _AXIAL_STENCIL_WEIGHT * q_n * dx * dt_flux
+
+            # Diagonal NE/SW faces
+            for i in range(n):
+                for j in range(n):
+                    if not wafer_mask[i, j]:
+                        continue
+                    hij = h_cur[i, j]
+                    mob_ij = mobility[i, j]
+                    x_ij = x_m[i, j]
+                    y_ij = y_m[i, j]
+                    w_ij = weights_buf[i, j] if has_jet else 0.0
+
+                    if i == 0 or j == 0 or not wafer_mask[i - 1, j - 1]:
+                        a_sw = _diag_face_accel(
+                            omega2, x_ij - half_dx, y_ij - half_dx, 1.0, 1.0,
+                            has_jet, eff_jet_scale, nozzle_x_m, nozzle_y_m, w_ij
+                        )
+                        q_sw = -mob_ij * a_sw * (hij * hij * hij)
+                        if q_sw > 0.0:
+                            h_nxt[i, j] -= dt_diag_over_dx * q_sw
+                            spun_off_total += _DIAG_DIV_WEIGHT * q_sw * dx * dt_flux
+
+                    x_ne = x_ij + half_dx
+                    y_ne = y_ij + half_dx
+                    if i + 1 < n and j + 1 < n and wafer_mask[i + 1, j + 1]:
+                        h_ne = h_cur[i + 1, j + 1]
+                        h_ll = h_cur[i - 1, j - 1] if (i - 1 >= 0 and j - 1 >= 0 and wafer_mask[i - 1, j - 1]) else hij
+                        h_rr = h_cur[i + 2, j + 2] if (i + 2 < n and j + 2 < n and wafer_mask[i + 2, j + 2]) else h_ne
+                        w_ne = 0.5 * (w_ij + weights_buf[i + 1, j + 1]) if has_jet else 0.0
+                        a_ne = _diag_face_accel(
+                            omega2, x_ne, y_ne, 1.0, 1.0,
+                            has_jet, eff_jet_scale, nozzle_x_m, nozzle_y_m, w_ne
+                        )
+                        mob_ne = 0.5 * (mob_ij + mobility[i + 1, j + 1])
+                        fne = _interior_face_h_flux(
+                            h_ll, hij, h_ne, h_rr, a_ne, mob_ne, lg, inv_d_diag
+                        )
+                        df = dt_diag_over_dx * fne
+                        h_nxt[i, j] -= df
+                        h_nxt[i + 1, j + 1] += df
+                    else:
+                        a_ne = _diag_face_accel(
+                            omega2, x_ne, y_ne, 1.0, 1.0,
+                            has_jet, eff_jet_scale, nozzle_x_m, nozzle_y_m, w_ij
+                        )
+                        q_ne = mob_ij * a_ne * (hij * hij * hij)
+                        if q_ne > 0.0:
+                            h_nxt[i, j] -= dt_diag_over_dx * q_ne
+                            spun_off_total += _DIAG_DIV_WEIGHT * q_ne * dx * dt_flux
+
+            # Diagonal NW/SE faces
+            for i in range(n):
+                for j in range(n):
+                    if not wafer_mask[i, j]:
+                        continue
+                    hij = h_cur[i, j]
+                    mob_ij = mobility[i, j]
+                    x_ij = x_m[i, j]
+                    y_ij = y_m[i, j]
+                    w_ij = weights_buf[i, j] if has_jet else 0.0
+
+                    if i == 0 or j + 1 >= n or not wafer_mask[i - 1, j + 1]:
+                        a_se = _diag_face_accel(
+                            omega2, x_ij + half_dx, y_ij - half_dx, -1.0, 1.0,
+                            has_jet, eff_jet_scale, nozzle_x_m, nozzle_y_m, w_ij
+                        )
+                        q_se = -mob_ij * a_se * (hij * hij * hij)
+                        if q_se > 0.0:
+                            h_nxt[i, j] -= dt_diag_over_dx * q_se
+                            spun_off_total += _DIAG_DIV_WEIGHT * q_se * dx * dt_flux
+
+                    x_nw = x_ij - half_dx
+                    y_nw = y_ij + half_dx
+                    if i + 1 < n and j - 1 >= 0 and wafer_mask[i + 1, j - 1]:
+                        h_nw = h_cur[i + 1, j - 1]
+                        h_ll = h_cur[i - 1, j + 1] if (i - 1 >= 0 and j + 1 < n and wafer_mask[i - 1, j + 1]) else hij
+                        h_rr = h_cur[i + 2, j - 2] if (i + 2 < n and j - 2 >= 0 and wafer_mask[i + 2, j - 2]) else h_nw
+                        w_nw = 0.5 * (w_ij + weights_buf[i + 1, j - 1]) if has_jet else 0.0
+                        a_nw = _diag_face_accel(
+                            omega2, x_nw, y_nw, -1.0, 1.0,
+                            has_jet, eff_jet_scale, nozzle_x_m, nozzle_y_m, w_nw
+                        )
+                        mob_nw = 0.5 * (mob_ij + mobility[i + 1, j - 1])
+                        fnw = _interior_face_h_flux(
+                            h_ll, hij, h_nw, h_rr, a_nw, mob_nw, lg, inv_d_diag
+                        )
+                        df = dt_diag_over_dx * fnw
+                        h_nxt[i, j] -= df
+                        h_nxt[i + 1, j - 1] += df
+                    else:
+                        a_nw = _diag_face_accel(
+                            omega2, x_nw, y_nw, -1.0, 1.0,
+                            has_jet, eff_jet_scale, nozzle_x_m, nozzle_y_m, w_ij
+                        )
+                        q_nw = mob_ij * a_nw * (hij * hij * hij)
+                        if q_nw > 0.0:
+                            h_nxt[i, j] -= dt_diag_over_dx * q_nw
+                            spun_off_total += _DIAG_DIV_WEIGHT * q_nw * dx * dt_flux
 
             wave_max = 0.0
             diff_max = 0.0

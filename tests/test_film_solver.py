@@ -734,4 +734,38 @@ class TestAdvectedChemicalActivity:
         solver.step(0.02, omega, diw, q_m3_s, center, track_chemistry=True)
         assert float(np.max(solver.state().c[grid.wafer_mask])) > 1.2
 
+    def test_center_dispense_rotational_isotropy(self) -> None:
+        """9-point isotropic stencil keeps 4-fold axis-vs-diagonal bias < 1% at 56x56."""
+        grid = build_wafer_grid(resolution=56, wafer_radius_m=0.15)
+        cfg_si = SimConfig(grid_resolution=56).to_si()
+        diw = DEFAULT_FLUID_PRESETS["DIW"].to_si()
+        q_m3_s = ml_per_min_to_m3_per_s(1000.0)
+        omega = rpm_to_rad_per_s(300.0, "ccw")
+        center = np.array([0.0, 0.0], dtype=np.float64)
+
+        solver = ContinuumFilmSolver(grid=grid, sim_config_si=cfg_si)
+        for _ in range(20):
+            solver.step(0.05, omega, diw, q_m3_s, center, track_chemistry=False)
+
+        h = solver.h
+        x_1d = grid.x_m[0, :]
+        y_1d = grid.y_m[:, 0]
+
+        def sample_bilinear(x_pt: float, y_pt: float) -> float:
+            j = int(np.searchsorted(x_1d, x_pt)) - 1
+            i = int(np.searchsorted(y_1d, y_pt)) - 1
+            tx = (x_pt - x_1d[j]) / (x_1d[j + 1] - x_1d[j])
+            ty = (y_pt - y_1d[i]) / (y_1d[i + 1] - y_1d[i])
+            return float(
+                (1.0 - ty) * ((1.0 - tx) * h[i, j] + tx * h[i, j + 1])
+                + ty * ((1.0 - tx) * h[i + 1, j] + tx * h[i + 1, j + 1])
+            )
+
+        for r_m in (0.02, 0.04, 0.07):
+            h_axis = sample_bilinear(r_m, 0.0)
+            h_diag = sample_bilinear(r_m * math.sqrt(0.5), r_m * math.sqrt(0.5))
+            rel_diff = abs(h_axis - h_diag) / (0.5 * (h_axis + h_diag))
+            assert rel_diff < 0.01
+
+
 

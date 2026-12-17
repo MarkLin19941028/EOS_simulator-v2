@@ -31,11 +31,15 @@ def get_external_dir() -> Path:
 
 
 def resolve_por_path() -> Path:
-    """Resolve POR.txt, preferring an external file beside the executable over bundled default."""
-    external_por = get_external_dir() / "POR.txt"
-    if external_por.is_file():
-        return external_por
-    return get_bundle_dir() / "POR.txt"
+    """Resolve default POR recipe, preferring external/bundled POR.json over POR.txt."""
+    ext_dir = get_external_dir()
+    bundle_dir = get_bundle_dir()
+    for directory in (ext_dir, bundle_dir):
+        for filename in ("POR.json", "POR.txt"):
+            candidate = directory / filename
+            if candidate.is_file():
+                return candidate
+    return bundle_dir / "POR.json"
 
 
 def _is_writable_dir(path: Path) -> bool:

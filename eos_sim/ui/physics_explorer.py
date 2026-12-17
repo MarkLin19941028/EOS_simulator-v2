@@ -643,7 +643,7 @@ def render_physics_explorer(
                 render_param_input(cfg, field_spec)
         st.session_state.sim_config = cfg
 
-    fast_res = max(24, min(56, cfg.grid_resolution))
+    fast_res = max(24, min(64, cfg.grid_resolution))
     sim_res = cfg.grid_resolution
     fast_key = compute_explorer_cache_key(
         mod,

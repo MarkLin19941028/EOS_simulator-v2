@@ -52,7 +52,7 @@ from eos_sim.core.models import (
 )
 from eos_sim.core.presets import PresetCategory, PresetLibrary
 from eos_sim.core.recipe_io import (
-    load_legacy_recipe,
+    load_recipe_bundle,
     parse_recipe_bytes,
     serialize_recipe_json,
 )
@@ -158,7 +158,7 @@ def _consume_component_nonce(session_key: str, payload: dict[str, Any]) -> bool:
 def _default_bundle() -> tuple[Recipe, MachineConfig, SimConfig]:
     por_path = resolve_por_path()
     if por_path.exists():
-        bundle = load_legacy_recipe(por_path)
+        bundle = load_recipe_bundle(por_path)
         return bundle.recipe, bundle.machine_config, bundle.sim_config
     default_recipe = Recipe(
         name="Default_Rinse",
@@ -482,7 +482,7 @@ def _render_live_preview_section(
         },
         sort_keys=True,
     )
-    fast_res = min(56, cfg.grid_resolution)
+    fast_res = min(64, cfg.grid_resolution)
     sim_res = cfg.grid_resolution
     fast_key = f"{base_key}|res={fast_res}"
     sim_key = f"{base_key}|res={sim_res}"
@@ -2245,7 +2245,7 @@ def _render_batch_export_page() -> None:
             st.rerun()
     with q3:
         por_path = resolve_por_path()
-        if por_path.exists() and st.button("Add POR.txt"):
+        if por_path.exists() and st.button(f"Add {por_path.name}"):
             queue.append(BatchRecipeInput(name="POR", recipe_path=por_path))
             st.rerun()
     with q4:
@@ -2276,7 +2276,7 @@ def _render_batch_export_page() -> None:
                 queue.pop(rem_idx)
                 st.rerun()
     else:
-        st.info("Queue is empty. Upload recipes or add the Active Editor Recipe / POR.txt above.")
+        st.info("Queue is empty. Upload recipes or add the Active Editor Recipe / POR above.")
 
     st.divider()
 

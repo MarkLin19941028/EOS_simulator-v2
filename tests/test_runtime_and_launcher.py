@@ -22,7 +22,30 @@ def test_resolve_por_path_dev_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("EOS_SIM_APP_DIR", raising=False)
     monkeypatch.setattr(runtime, "is_frozen", lambda: False)
     resolved = runtime.resolve_por_path()
-    assert resolved == Path(__file__).resolve().parents[1] / "POR.txt"
+    assert resolved == Path(__file__).resolve().parents[1] / "POR.json"
+
+
+def test_resolve_por_path_prefers_json_over_txt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle_dir = tmp_path / "bundle"
+    ext_dir = tmp_path / "ext"
+    bundle_dir.mkdir()
+    ext_dir.mkdir()
+    (bundle_dir / "POR.txt").write_text("[GLOBAL]\n", encoding="utf-8")
+    bundle_json = bundle_dir / "POR.json"
+    bundle_json.write_text("{}", encoding="utf-8")
+
+    monkeypatch.setenv("EOS_SIM_APP_DIR", str(ext_dir))
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(bundle_dir), raising=False)
+
+    assert runtime.resolve_por_path() == bundle_json.resolve()
+
+    ext_json = ext_dir / "POR.json"
+    ext_json.write_text("{}", encoding="utf-8")
+    assert runtime.resolve_por_path() == ext_json.resolve()
 
 
 def test_resolve_por_path_frozen_bundled_and_external_override(

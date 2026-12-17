@@ -243,7 +243,7 @@ function initExplorerCanvas(rootEl, B, opts) {
   const times = (B && Array.isArray(B.times)) ? B.times : [0];
   const N = times.length;
   const totalDur = Math.max(0, Number((B && B.total_duration_s) || (N > 0 ? times[N - 1] : 0) || 0));
-  const gn = Math.max(1, Number((B && B.gn) || 56));
+  const gn = Math.max(1, Number((B && B.gn) || 64));
   const frameSize = gn * gn;
   const rMm = Number((B && B.wafer_radius_mm) || 150);
   const edgeExclMm = Number((B && B.edge_exclusion_mm) || 0);

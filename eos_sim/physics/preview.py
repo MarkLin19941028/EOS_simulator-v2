@@ -203,7 +203,7 @@ class PreviewFilmData:
     def from_dict(cls, data: dict[str, Any]) -> PreviewFilmData:
         """Reconstruct a typed PreviewFilmData instance from its serialized JS dict."""
         return cls(
-            gn=int(data.get("gn", 56)),
+            gn=int(data.get("gn", 64)),
             times=tuple(float(x) for x in (data.get("times") or ())),
             angs=tuple(float(x) for x in (data.get("angs") or ())),
             h_crit_um=float(data.get("h_crit_um", 0.0)),
@@ -475,7 +475,7 @@ def _compute_preview_film_data(
     machine: MachineConfig,
     sim_config: SimConfig,
     *,
-    preview_grid_resolution: int = 56,
+    preview_grid_resolution: int = 64,
     film_fps: float = 30.0,
     max_film_frames: int = 450,
     cancel_event: threading.Event | None = None,
@@ -653,7 +653,7 @@ def compute_live_preview_film_data(
     machine: MachineConfig,
     sim_config: SimConfig,
     *,
-    preview_grid_resolution: int = 56,
+    preview_grid_resolution: int = 64,
     film_fps: float = 30.0,
     max_film_frames: int = 450,
     cancel_event: threading.Event | None = None,
@@ -681,7 +681,7 @@ def compute_live_preview_film(
     machine: MachineConfig,
     sim_config: SimConfig,
     *,
-    preview_grid_resolution: int = 56,
+    preview_grid_resolution: int = 64,
     film_fps: float = 30.0,
     max_film_frames: int = 450,
     cancel_event: threading.Event | None = None,
@@ -747,7 +747,7 @@ class LivePreviewFilmManager:
         *,
         session_id: str = "default",
         force: bool = False,
-        preview_grid_resolution: int = 56,
+        preview_grid_resolution: int = 64,
         environment: EnvironmentProperties | None = None,
     ) -> None:
         rec_copy = Recipe.from_dict(recipe.to_dict())
@@ -1075,7 +1075,7 @@ def build_live_preview_bundle(
     max_frames: int = 1800,
     include_film: bool = True,
     film_data: PreviewFilmData | dict[str, Any] | None = None,
-    preview_grid_resolution: int = 56,
+    preview_grid_resolution: int = 64,
     environment: EnvironmentProperties | None = None,
 ) -> LivePreviewBundle:
     """Sample analytical kinematics timeline and optional film data into a LivePreviewBundle."""
@@ -1255,7 +1255,7 @@ def build_live_preview_payload(
     max_frames: int = 1800,
     include_film: bool = True,
     film_data: PreviewFilmData | dict[str, Any] | None = None,
-    preview_grid_resolution: int = 56,
+    preview_grid_resolution: int = 64,
     environment: EnvironmentProperties | None = None,
 ) -> dict[str, Any]:
     """Sample analytical kinematics timeline into a compact JSON-serializable payload."""

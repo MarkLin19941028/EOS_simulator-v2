@@ -55,9 +55,10 @@ for meta_pkg in ("streamlit", "optuna"):
 hiddenimports.extend(collect_submodules("eos_sim"))
 datas.extend(_collect_package_sources(_ROOT / "eos_sim", "eos_sim"))
 
-por_file = _ROOT / "POR.txt"
-if por_file.is_file():
-    datas.append((str(por_file), "."))
+for por_name in ("POR.json", "POR.txt"):
+    por_file = _ROOT / por_name
+    if por_file.is_file():
+        datas.append((str(por_file), "."))
 
 
 a = Analysis(
