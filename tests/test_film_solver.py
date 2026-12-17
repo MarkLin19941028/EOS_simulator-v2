@@ -6,16 +6,27 @@ import math
 import numpy as np
 import pytest
 
+from eos_sim.core import DEFAULT_FLUID_PRESETS
 from eos_sim.core.config import SimConfig
-from eos_sim.core.models import FluidProperties
-from eos_sim.core.units import ml_per_min_to_m3_per_s, rpm_to_rad_per_s, um_to_m
+from eos_sim.core.models import (
+    EnvironmentProperties,
+    FluidProperties,
+    MachineConfig,
+    Process,
+    Recipe,
+    SpinParams,
+    Step,
+)
+from eos_sim.core.units import c_to_k, ml_per_min_to_m3_per_s, rpm_to_rad_per_s, um_to_m
 from eos_sim.physics.film_solver import (
     ContinuumFilmSolver,
     FilmSolverState,
+    _DEFAULT_NOZZLE_RADIUS_M,
     _advance_film_cfl_kernel,
     _advance_film_h_only_cfl_kernel,
     _advance_film_h_only_cfl_kernel_serial,
     _effective_leveling_gravity,
+    _nozzle_jet_accel_scale,
     effective_evaporation_rate_m_s,
 )
 from eos_sim.physics.radial import build_wafer_grid
@@ -202,6 +213,15 @@ class TestMassConservationAndPhysicsInvariants:
         nozzle_pos_m = np.array([0.04, -0.02], dtype=np.float64)
         g_eff = _effective_leveling_gravity(fluid)
         eff_evap = effective_evaporation_rate_m_s(fluid, omega, cfg_si.rpm_evap_coeff)
+        jet_scale = _nozzle_jet_accel_scale(
+            q_m3_s, _DEFAULT_NOZZLE_RADIUS_M, cfg_si.nozzle_impact_radius_m
+        )
+        s_par._update_thermal_and_viscosity(
+            0.0, omega, fluid, q_m3_s, float(nozzle_pos_m[0]), float(nozzle_pos_m[1])
+        )
+        s_par_ho._update_thermal_and_viscosity(
+            0.0, omega, fluid, q_m3_s, float(nozzle_pos_m[0]), float(nozzle_pos_m[1])
+        )
 
         for _ in range(8):
             inj_p, spun_p, evap_p, steps_p = _advance_film_cfl_kernel(
@@ -210,14 +230,13 @@ class TestMassConservationAndPhysicsInvariants:
                 s_par._h_buf,
                 s_par._c_buf,
                 s_par._weights_buf,
+                s_par._mobility,
                 g_par.x_m,
                 g_par.y_m,
                 g_par.wafer_mask,
                 g_par.dx_m,
                 0.05,
                 cfg_si.cfl_max,
-                fluid.density_kg_m3,
-                fluid.viscosity_pa_s,
                 omega,
                 g_eff,
                 cfg_si.leveling_coeff,
@@ -227,19 +246,19 @@ class TestMassConservationAndPhysicsInvariants:
                 float(nozzle_pos_m[0]),
                 float(nozzle_pos_m[1]),
                 cfg_si.nozzle_impact_radius_m,
+                jet_scale,
             )
             inj_pho, spun_pho, evap_pho, steps_pho = _advance_film_h_only_cfl_kernel(
                 s_par_ho.h,
                 s_par_ho._h_buf,
                 s_par_ho._weights_buf,
+                s_par_ho._mobility,
                 g_par_ho.x_m,
                 g_par_ho.y_m,
                 g_par_ho.wafer_mask,
                 g_par_ho.dx_m,
                 0.05,
                 cfg_si.cfl_max,
-                fluid.density_kg_m3,
-                fluid.viscosity_pa_s,
                 omega,
                 g_eff,
                 cfg_si.leveling_coeff,
@@ -248,6 +267,7 @@ class TestMassConservationAndPhysicsInvariants:
                 float(nozzle_pos_m[0]),
                 float(nozzle_pos_m[1]),
                 cfg_si.nozzle_impact_radius_m,
+                jet_scale,
             )
             assert steps_pho == steps_p
             assert inj_pho == pytest.approx(inj_p, rel=1e-12, abs=1e-15)
@@ -302,3 +322,337 @@ class TestMassConservationAndPhysicsInvariants:
         expected_rem = total_in - s_honly.spun_off_volume_m3 - s_honly.evaporated_volume_m3
         rel_err = abs(expected_rem - s_honly.remaining_volume_m3) / total_in
         assert rel_err < 1e-12
+
+
+class TestVaporPressureEvaporation:
+    def test_cold_aqueous_in_warm_humid_ambient_drops_to_zero(self) -> None:
+        cold_diw = FluidProperties(
+            name="ColdDIW",
+            temperature_c=10.0,
+            evaporation_rate_um_s=1.0,
+            solvent_type="aqueous",
+            auto_temp_scaling=True,
+        ).to_si()
+        warm_humid = EnvironmentProperties(
+            name="WarmHumid",
+            ambient_temp_c=30.0,
+            relative_humidity_pct=80.0,
+            exhaust_airflow_m_s=1.0,
+        ).to_si()
+
+        rate = effective_evaporation_rate_m_s(
+            cold_diw, omega_rad_s=50.0, rpm_evap_coeff=0.2, env_si=warm_humid
+        )
+        assert rate == 0.0
+
+    def test_heated_aqueous_in_saturated_ambient_continues_to_evaporate(self) -> None:
+        hot_sc1 = FluidProperties(
+            name="HotSC1",
+            temperature_c=60.0,
+            evaporation_rate_um_s=0.5,
+            solvent_type="aqueous",
+            auto_temp_scaling=True,
+        ).to_si()
+        saturated_23c = EnvironmentProperties(
+            name="Sat23",
+            ambient_temp_c=23.0,
+            relative_humidity_pct=100.0,
+            exhaust_airflow_m_s=0.5,
+        ).to_si()
+
+        rate = effective_evaporation_rate_m_s(
+            hot_sc1, omega_rad_s=0.0, rpm_evap_coeff=0.2, env_si=saturated_23c
+        )
+        assert rate > 0.0
+
+    def test_reference_aqueous_condition_matches_base_evaporation_rate(self) -> None:
+        ref_diw = FluidProperties(
+            name="RefDIW",
+            temperature_c=23.0,
+            evaporation_rate_um_s=0.3,
+            solvent_type="aqueous",
+            auto_temp_scaling=True,
+        ).to_si()
+        ref_env = EnvironmentProperties(
+            name="RefEnv",
+            ambient_temp_c=23.0,
+            relative_humidity_pct=45.0,
+            exhaust_airflow_m_s=0.0,
+        ).to_si()
+
+        rate = effective_evaporation_rate_m_s(
+            ref_diw, omega_rad_s=0.0, rpm_evap_coeff=0.2, env_si=ref_env
+        )
+        assert rate == pytest.approx(ref_diw.evaporation_rate_m_s, rel=1e-12)
+
+    def test_organic_solvent_unaffected_by_ambient_temp_and_rh(self) -> None:
+        ipa = FluidProperties.ipa().to_si()
+        env_cool_dry = EnvironmentProperties(
+            name="CoolDry", ambient_temp_c=18.0, relative_humidity_pct=5.0, exhaust_airflow_m_s=0.5
+        ).to_si()
+        env_warm_wet = EnvironmentProperties(
+            name="WarmWet", ambient_temp_c=35.0, relative_humidity_pct=95.0, exhaust_airflow_m_s=0.5
+        ).to_si()
+
+        rate_a = effective_evaporation_rate_m_s(
+            ipa, omega_rad_s=30.0, rpm_evap_coeff=0.2, env_si=env_cool_dry
+        )
+        rate_b = effective_evaporation_rate_m_s(
+            ipa, omega_rad_s=30.0, rpm_evap_coeff=0.2, env_si=env_warm_wet
+        )
+        assert rate_a == pytest.approx(rate_b, rel=1e-12)
+
+    def test_auto_temp_scaling_disabled_is_symmetric_in_warm_ambient(self) -> None:
+        fixed = FluidProperties(
+            name="Fixed30",
+            temperature_c=30.0,
+            evaporation_rate_um_s=0.4,
+            solvent_type="aqueous",
+            auto_temp_scaling=False,
+        ).to_si()
+        warm_ref_rh = EnvironmentProperties(
+            name="Warm45", ambient_temp_c=30.0, relative_humidity_pct=45.0, exhaust_airflow_m_s=0.0
+        ).to_si()
+
+        rate = effective_evaporation_rate_m_s(
+            fixed, omega_rad_s=0.0, rpm_evap_coeff=0.2, env_si=warm_ref_rh
+        )
+        assert rate == pytest.approx(fixed.evaporation_rate_m_s, rel=1e-12)
+
+
+class TestNozzleRadialMomentumProxy:
+    def test_low_rpm_high_flow_narrow_nozzle_reduces_mound_and_conserves_mass(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import eos_sim.physics.film_solver as fs_mod
+
+        grid = build_wafer_grid(resolution=64, wafer_radius_m=0.15)
+        cfg_si = SimConfig(grid_resolution=64, nozzle_impact_radius_mm=5.0).to_si()
+        fluid = FluidProperties.diw().to_si()
+        q_m3_s = ml_per_min_to_m3_per_s(1500.0)
+        omega = rpm_to_rad_per_s(50.0, "ccw")
+        nozzle_pos_m = np.array([0.0, 0.0], dtype=np.float64)
+        machine_si = MachineConfig(nozzle_radius_mm=2.0, nozzle_z_height_mm=15.0).to_si()
+
+        s_jet = ContinuumFilmSolver(grid=grid, sim_config_si=cfg_si, machine_si=machine_si)
+        for _ in range(10):
+            s_jet.step(0.05, omega, fluid, q_m3_s, nozzle_pos_m)
+
+        monkeypatch.setattr(fs_mod, "_NOZZLE_WALL_JET_COEFF", 0.0)
+        s_vert = ContinuumFilmSolver(grid=grid, sim_config_si=cfg_si, machine_si=machine_si)
+        for _ in range(10):
+            s_vert.step(0.05, omega, fluid, q_m3_s, nozzle_pos_m)
+
+        assert np.all(np.isfinite(s_jet.h))
+        assert np.all(s_jet.h >= 0.0)
+        peak_jet = float(np.max(s_jet.h[grid.wafer_mask]))
+        peak_vert = float(np.max(s_vert.h[grid.wafer_mask]))
+        assert peak_jet < peak_vert * 0.9
+
+        total_in = s_jet.initial_volume_m3 + s_jet.injected_volume_m3
+        expected_rem = total_in - s_jet.spun_off_volume_m3 - s_jet.evaporated_volume_m3
+        rel_err = abs(expected_rem - s_jet.remaining_volume_m3) / total_in
+        assert rel_err < 1e-6
+
+    def test_centered_nozzle_on_odd_grid_cell_center_stays_cfl_stable(self) -> None:
+        grid = build_wafer_grid(resolution=65, wafer_radius_m=0.15)
+        cfg_si = SimConfig(grid_resolution=65, nozzle_impact_radius_mm=3.0).to_si()
+        fluid = FluidProperties.diw().to_si()
+        q_m3_s = ml_per_min_to_m3_per_s(2000.0)
+        omega = rpm_to_rad_per_s(20.0, "ccw")
+        nozzle_pos_m = np.array([0.0, 0.0], dtype=np.float64)
+        machine_si = MachineConfig(nozzle_radius_mm=1.5, nozzle_z_height_mm=15.0).to_si()
+
+        solver = ContinuumFilmSolver(grid=grid, sim_config_si=cfg_si, machine_si=machine_si)
+        for _ in range(10):
+            solver.step(0.05, omega, fluid, q_m3_s, nozzle_pos_m)
+
+        assert np.all(np.isfinite(solver.h))
+        assert np.all(solver.h >= 0.0)
+        total_in = solver.initial_volume_m3 + solver.injected_volume_m3
+        expected_rem = total_in - solver.spun_off_volume_m3 - solver.evaporated_volume_m3
+        rel_err = abs(expected_rem - solver.remaining_volume_m3) / total_in
+        assert rel_err < 1e-6
+
+
+class TestThermalFilmCooling:
+    def test_heated_dispense_produces_radially_decreasing_t_film_and_airflow_cooling(self) -> None:
+        grid = build_wafer_grid(resolution=64, wafer_radius_m=0.15)
+        cfg_si = SimConfig(grid_resolution=64).to_si()
+        sc1_hot = DEFAULT_FLUID_PRESETS["SC1"].to_si()  # 60 C
+        q_m3_s = ml_per_min_to_m3_per_s(1200.0)
+        omega = rpm_to_rad_per_s(400.0, "ccw")
+        nozzle_pos_m = np.array([0.0, 0.0], dtype=np.float64)
+
+        env_low = EnvironmentProperties(
+            name="LowAir", ambient_temp_c=23.0, relative_humidity_pct=45.0, exhaust_airflow_m_s=0.2
+        ).to_si()
+        env_high = EnvironmentProperties(
+            name="HighAir", ambient_temp_c=23.0, relative_humidity_pct=45.0, exhaust_airflow_m_s=2.0
+        ).to_si()
+
+        s_low = ContinuumFilmSolver(grid=grid, sim_config_si=cfg_si, environment_si=env_low)
+        s_high = ContinuumFilmSolver(grid=grid, sim_config_si=cfg_si, environment_si=env_high)
+        for _ in range(10):
+            s_low.step(0.05, omega, sc1_hot, q_m3_s, nozzle_pos_m)
+            s_high.step(0.05, omega, sc1_hot, q_m3_s, nozzle_pos_m)
+
+        st_low = s_low.state()
+        st_high = s_high.state()
+        assert st_low.t_film_k is not None
+        assert st_low.t_film_k.shape == (64, 64)
+
+        wet = st_low.wet_mask
+        assert np.all(st_low.t_film_k[wet] >= env_low.ambient_temp_k - 1e-9)
+        assert np.all(st_low.t_film_k[wet] <= sc1_hot.temperature_k + 1e-9)
+
+        inner = wet & (grid.r_m < 0.03)
+        outer = wet & (grid.r_m > 0.11)
+        assert np.any(inner) and np.any(outer)
+        t_inner = float(np.mean(st_low.t_film_k[inner]))
+        t_outer = float(np.mean(st_low.t_film_k[outer]))
+        assert t_inner > t_outer + 0.5
+
+        assert st_high.t_film_k is not None
+        t_outer_high_air = float(np.mean(st_high.t_film_k[st_high.wet_mask & (grid.r_m > 0.11)]))
+        assert t_outer_high_air < t_outer
+
+    def test_local_viscosity_reflects_local_t_film_when_auto_scaling_enabled(self) -> None:
+        grid = build_wafer_grid(resolution=64, wafer_radius_m=0.15)
+        cfg_si = SimConfig(grid_resolution=64, leveling_coeff=0.0).to_si()
+        env = EnvironmentProperties(
+            name="CoolAir", ambient_temp_c=23.0, relative_humidity_pct=45.0, exhaust_airflow_m_s=1.5
+        ).to_si()
+        sc1_hot = DEFAULT_FLUID_PRESETS["SC1"].to_si()
+        sc1_fixed = FluidProperties(
+            name="SC1Fixed",
+            density_kg_m3=sc1_hot.density_kg_m3,
+            viscosity_mpa_s=0.93,
+            surface_tension_mn_m=72.0,
+            evaporation_rate_um_s=0.3,
+            temperature_c=60.0,
+            solvent_type="aqueous",
+            auto_temp_scaling=False,
+        ).to_si()
+
+        omega = rpm_to_rad_per_s(600.0, "ccw")
+        h0 = um_to_m(30.0)
+        s_scaled = ContinuumFilmSolver(
+            grid=grid, sim_config_si=cfg_si, initial_thickness_m=h0, environment_si=env
+        )
+        s_fixed = ContinuumFilmSolver(
+            grid=grid, sim_config_si=cfg_si, initial_thickness_m=h0, environment_si=env
+        )
+        # Impose a radial temperature gradient on both solvers via 1 dispense step
+        q_m3_s = ml_per_min_to_m3_per_s(1000.0)
+        noz = np.array([0.0, 0.0], dtype=np.float64)
+        s_scaled.step(0.05, omega, sc1_hot, q_m3_s, noz)
+        s_fixed.step(0.05, omega, sc1_fixed, q_m3_s, noz)
+
+        # Reset h to uniform h0 and update derived fields without resetting t_film_k
+        s_scaled.h[grid.wafer_mask] = h0
+        s_fixed.h[grid.wafer_mask] = h0
+        s_scaled.update_derived_fields(omega, sc1_hot)
+        s_fixed.update_derived_fields(omega, sc1_fixed)
+
+        # Ratio u / (r * omega^2) is proportional to 1 / mu_local
+        band_in = grid.wafer_mask & (grid.r_m > 0.015) & (grid.r_m < 0.035)
+        band_out = grid.wafer_mask & (grid.r_m > 0.11) & (grid.r_m < 0.13)
+        mob_in_scaled = float(np.mean(np.hypot(s_scaled.ux, s_scaled.uy)[band_in] / grid.r_m[band_in]))
+        mob_out_scaled = float(np.mean(np.hypot(s_scaled.ux, s_scaled.uy)[band_out] / grid.r_m[band_out]))
+        assert mob_in_scaled > mob_out_scaled
+
+        mob_in_fixed = float(np.mean(np.hypot(s_fixed.ux, s_fixed.uy)[band_in] / grid.r_m[band_in]))
+        mob_out_fixed = float(np.mean(np.hypot(s_fixed.ux, s_fixed.uy)[band_out] / grid.r_m[band_out]))
+        assert mob_in_fixed == pytest.approx(mob_out_fixed, rel=1e-4)
+
+
+class TestMultiProcessMassConservationAndCache:
+    def test_multi_process_recipe_mass_balance_and_cache_t_film(self, tmp_path) -> None:
+        from eos_sim.physics.liquid_cache import (
+            LiquidTrajectoryCache,
+            replay_coupled_modules,
+        )
+        from eos_sim.physics.runner import run_simulation
+
+        sc1 = DEFAULT_FLUID_PRESETS["SC1"]
+        diw = DEFAULT_FLUID_PRESETS["DIW"]
+        ipa = DEFAULT_FLUID_PRESETS["IPA"]
+        recipe = Recipe(
+            name="sc1_diw_ipa",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1000.0,
+                    total_duration_s=0.15,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=0.0, speed=50.0)],
+                    fluid=sc1,
+                ),
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1200.0,
+                    total_duration_s=0.15,
+                    spin_params=SpinParams(mode="Simple", rpm=500.0),
+                    steps=[Step(pos=0.0, speed=50.0)],
+                    fluid=diw,
+                ),
+                Process(
+                    arm_id=0,
+                    flow_rate_ml_min=0.0,
+                    total_duration_s=0.15,
+                    spin_params=SpinParams(mode="Simple", rpm=1000.0),
+                    steps=[],
+                    fluid=ipa,
+                ),
+            ],
+        )
+        cfg = SimConfig(grid_resolution=40, output_fps=20.0)
+        machine = MachineConfig.eos()
+
+        res = run_simulation(recipe, machine, cfg, dt_macro_s=0.05)
+        mb = res.mass_balance
+        total_in = mb.initial_volume_ml + mb.injected_volume_ml
+        expected_rem = total_in - mb.spun_off_volume_ml - mb.evaporated_volume_ml
+        rel_err = abs(expected_rem - mb.remaining_volume_ml) / total_in
+        assert rel_err < 1e-4
+
+        cache = LiquidTrajectoryCache(cache_dir=tmp_path)
+        traj = cache.get_or_compute(
+            recipe, machine, cfg, grid_resolution=40, dt_macro_s=0.05
+        )
+        assert traj is not None
+        mm = traj.open_fields_readonly()
+        assert mm is not None
+        assert mm.shape[1] == 6
+        replayed = replay_coupled_modules(traj, recipe, cfg, module_names=["etching"])
+        assert replayed is not None
+        assert "etching" in replayed.module_outputs
+
+    def test_cache_key_includes_memmap_schema_version(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import eos_sim.physics.liquid_cache as lc_mod
+
+        recipe = Recipe(
+            name="schema_spin",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=0,
+                    flow_rate_ml_min=0.0,
+                    total_duration_s=0.1,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        cfg = SimConfig(grid_resolution=40, output_fps=20.0)
+        machine = MachineConfig.eos()
+        assert lc_mod._MEMMAP_SCHEMA_VERSION >= 2
+        key_v2 = lc_mod.compute_liquid_cache_key(recipe, machine, cfg, grid_resolution=40)
+        monkeypatch.setattr(lc_mod, "_MEMMAP_SCHEMA_VERSION", lc_mod._MEMMAP_SCHEMA_VERSION + 1)
+        key_v3 = lc_mod.compute_liquid_cache_key(recipe, machine, cfg, grid_resolution=40)
+        assert key_v2 != key_v3

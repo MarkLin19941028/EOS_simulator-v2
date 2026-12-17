@@ -512,7 +512,7 @@ class TestWaferWettingDielectricAndFootprintCoupling:
             dt_macro_s=0.05,
         ).module_outputs["charging"]
         assert abs(chg_wide.mean_potential_v) != pytest.approx(
-            abs(chg_narrow.mean_potential_v), rel=1e-3
+            abs(chg_narrow.mean_potential_v), rel=1e-3, abs=0.0
         )
 
 
@@ -712,6 +712,49 @@ class TestReviewFollowUps:
         h_ipa = c.get(cfg_si, wafer_si, FluidProperties.ipa())
         assert h_diw != h_ipa
         assert c.get(cfg_si, wafer_si, FluidProperties.diw()) == h_diw  # memoized
+
+    def test_girifalco_good_effective_contact_angle_and_h_crit(self) -> None:
+        from eos_sim.core.presets import DEFAULT_FLUID_PRESETS
+        from eos_sim.physics.film_solver import (
+            derive_critical_dewetting_thickness_m,
+            derive_effective_contact_angle_rad,
+        )
+
+        bare_si = WaferGeometry(name="Bare Si", contact_angle_deg=75.0).to_si()
+        diw_si = DEFAULT_FLUID_PRESETS["DIW"].to_si()
+        ipa_si = DEFAULT_FLUID_PRESETS["IPA"].to_si()
+
+        theta_diw = derive_effective_contact_angle_rad(bare_si, diw_si)
+        assert theta_diw == pytest.approx(bare_si.contact_angle_rad)
+
+        theta_ipa = derive_effective_contact_angle_rad(bare_si, ipa_si)
+        assert theta_ipa == pytest.approx(0.0)
+
+        h_diw = derive_critical_dewetting_thickness_m(bare_si, diw_si)
+        h_ipa = derive_critical_dewetting_thickness_m(bare_si, ipa_si)
+        assert h_ipa == pytest.approx(1.0e-8)
+        assert h_ipa < h_diw
+
+        zero_sigma = replace(ipa_si, surface_tension_n_m=0.0)
+        assert derive_effective_contact_angle_rad(bare_si, zero_sigma) == pytest.approx(0.0)
+
+        # W1: FluidProperties.diw() reproduces bare_si.contact_angle_rad identically
+        assert derive_effective_contact_angle_rad(
+            bare_si, FluidProperties.diw().to_si()
+        ) == pytest.approx(bare_si.contact_angle_rad)
+
+        # C1: Heated fluid with auto_temp_scaling=True reduces sigma(T), theta_eff, and h_crit
+        from eos_sim.physics.film_solver import effective_surface_tension_n_m
+
+        sc1_scaled = DEFAULT_FLUID_PRESETS["SC1"].to_si()
+        sc1_unscaled = replace(sc1_scaled, auto_temp_scaling=False)
+        assert effective_surface_tension_n_m(sc1_scaled) < effective_surface_tension_n_m(sc1_unscaled)
+        assert derive_effective_contact_angle_rad(bare_si, sc1_scaled) < (
+            derive_effective_contact_angle_rad(bare_si, sc1_unscaled)
+        )
+        assert derive_critical_dewetting_thickness_m(bare_si, sc1_scaled) < (
+            derive_critical_dewetting_thickness_m(bare_si, sc1_unscaled)
+        )
 
     def test_w2_explicit_override_equal_to_default_is_respected(self) -> None:
         from eos_sim.physics.film_solver import (

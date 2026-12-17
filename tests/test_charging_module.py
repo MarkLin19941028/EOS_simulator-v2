@@ -51,7 +51,20 @@ def _diw_charge_recipe(
 
 class TestChargingPhysicsInvariants:
     def test_dt_convergence_and_diffusion_stability(self) -> None:
-        recipe = _diw_charge_recipe("dt_charge", flow_rate_ml_min=1500.0, rpm=1000.0, duration_s=0.4)
+        recipe = Recipe(
+            name="dt_charge",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1500.0,
+                    total_duration_s=0.4,
+                    spin_params=SpinParams(mode="Simple", rpm=1000.0),
+                    steps=[Step(pos=-50.0, speed=40.0), Step(pos=15.0, speed=40.0)],
+                    fluid=replace(FluidProperties.diw(), conductivity_s_m=5.0e-12),
+                )
+            ],
+        )
         cfg = SimConfig(
             grid_resolution=40,
             output_fps=20.0,

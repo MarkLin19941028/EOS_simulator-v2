@@ -38,6 +38,37 @@ CLAUSIUS_B_VAP_K: dict[SolventType, float] = {
     "organic": 5400.0,
 }
 ARRHENIUS_B_ETCH_K: float = 4000.0
+EOTVOS_DSIGMA_DT_MN_M_K: dict[SolventType, float] = {
+    "aqueous": 0.155,
+    "organic": 0.080,
+}
+
+
+def vapor_pressure_driving_factor(
+    solvent_type: SolventType,
+    fluid_temp_k: float,
+    auto_temp_scaling: bool,
+    *,
+    ambient_temp_k: float | None = None,
+    relative_humidity_frac: float | None = None,
+) -> float:
+    """Return dimensionless vapor-pressure evaporation driving factor relative to 23 C / 45% RH."""
+    if not auto_temp_scaling:
+        if solvent_type == "aqueous" and relative_humidity_frac is not None:
+            rh_denom = 1.0 - REF_HUMIDITY_PCT / 100.0
+            return max(0.0, 1.0 - float(relative_humidity_frac)) / rh_denom
+        return 1.0
+    b_vap = CLAUSIUS_B_VAP_K[solvent_type]
+    p_sat_f = math.exp(b_vap * (1.0 / REF_TEMP_K - 1.0 / float(fluid_temp_k)))
+    if (
+        solvent_type == "aqueous"
+        and ambient_temp_k is not None
+        and relative_humidity_frac is not None
+    ):
+        p_sat_amb = math.exp(b_vap * (1.0 / REF_TEMP_K - 1.0 / float(ambient_temp_k)))
+        rh_denom = 1.0 - REF_HUMIDITY_PCT / 100.0
+        return max(0.0, p_sat_f - float(relative_humidity_frac) * p_sat_amb) / rh_denom
+    return p_sat_f
 
 
 def normalize_angle_diff_rad(target_rad: float, source_rad: float) -> float:
@@ -306,6 +337,7 @@ class FluidPropertiesSI:
     solvent_type: SolventType = "aqueous"
     auto_temp_scaling: bool = True
     etch_activity: float = 0.0
+    ph: float = 7.0
 
 
 @dataclass
@@ -315,14 +347,15 @@ class FluidProperties:
     name: str = "DIW"
     density_kg_m3: float = 998.0
     viscosity_mpa_s: float = 1.0
-    surface_tension_mn_m: float = 72.8
+    surface_tension_mn_m: float = 72.3
     evaporation_rate_um_s: float = 0.3
-    conductivity_s_m: float = 5.0e-12
+    conductivity_s_m: float = 5.5e-6
     relative_permittivity: float = 80.0
     temperature_c: float = 23.0
     solvent_type: SolventType = "aqueous"
     auto_temp_scaling: bool = True
     etch_activity: float = 0.0
+    ph: float = 7.0
 
     def __post_init__(self) -> None:
         if self.density_kg_m3 <= 0.0:
@@ -349,6 +382,8 @@ class FluidProperties:
             )
         if self.etch_activity < 0.0:
             raise ValueError(f"etch_activity must be >= 0, got {self.etch_activity}")
+        if not (0.0 <= self.ph <= 14.0):
+            raise ValueError(f"ph must be in [0.0, 14.0], got {self.ph}")
 
     def copy(self) -> FluidProperties:
         return replace(self)
@@ -367,6 +402,7 @@ class FluidProperties:
             self.solvent_type,
             self.auto_temp_scaling,
             self.etch_activity,
+            self.ph,
         )
 
     def effective_viscosity_mpa_s(self) -> float:
@@ -380,16 +416,20 @@ class FluidProperties:
     def effective_evaporation_rate_um_s(
         self, env: EnvironmentProperties | None = None
     ) -> float:
-        """Return evaporation rate (um/s) with Clausius-Clapeyron and aqueous RH% scaling."""
+        """Return evaporation rate (um/s) via vapor-pressure driving force and aqueous RH% scaling."""
         evap = float(self.evaporation_rate_um_s)
-        if self.auto_temp_scaling:
-            t_k = c_to_k(self.temperature_c)
-            b_vap = CLAUSIUS_B_VAP_K[self.solvent_type]
-            evap *= math.exp(b_vap * (1.0 / REF_TEMP_K - 1.0 / t_k))
-        if env is not None and self.solvent_type == "aqueous":
-            rh_factor = max(0.0, (1.0 - env.relative_humidity_pct / 100.0) / (1.0 - REF_HUMIDITY_PCT / 100.0))
-            evap *= rh_factor
-        return evap
+        if evap <= 0.0:
+            return 0.0
+        amb_k = c_to_k(env.ambient_temp_c) if env is not None else None
+        rh_frac = env.relative_humidity_pct / 100.0 if env is not None else None
+        driving = vapor_pressure_driving_factor(
+            self.solvent_type,
+            c_to_k(self.temperature_c),
+            self.auto_temp_scaling,
+            ambient_temp_k=amb_k,
+            relative_humidity_frac=rh_frac,
+        )
+        return max(0.0, evap * driving)
 
     def effective_etch_activity(self) -> float:
         """Return effective etch activity with Arrhenius thermal scaling if enabled."""
@@ -402,11 +442,26 @@ class FluidProperties:
             ARRHENIUS_B_ETCH_K * (1.0 / REF_TEMP_K - 1.0 / t_k)
         )
 
+    def effective_surface_tension_mn_m(self) -> float:
+        """Return surface tension (mN/m), applying linear Eotvos thermal scaling if enabled."""
+        sigma = float(self.surface_tension_mn_m)
+        if not self.auto_temp_scaling:
+            return sigma
+        slope = EOTVOS_DSIGMA_DT_MN_M_K[self.solvent_type]
+        return max(0.0, sigma - slope * (float(self.temperature_c) - REF_TEMP_C))
+
+    def dlvo_repulsion_factor(self) -> float:
+        """Return dimensionless DLVO anti-redeposition repulsion factor in [0, 1] (0 for organics)."""
+        if self.solvent_type != "aqueous":
+            return 0.0
+        return 1.0 / (1.0 + math.exp(-(float(self.ph) - 7.0) / 1.5))
+
     def effective_properties(self, env: EnvironmentProperties | None = None) -> FluidProperties:
         """Return a FluidProperties copy with effective thermally/RH-scaled values applied."""
         return replace(
             self,
             viscosity_mpa_s=self.effective_viscosity_mpa_s(),
+            surface_tension_mn_m=self.effective_surface_tension_mn_m(),
             evaporation_rate_um_s=self.effective_evaporation_rate_um_s(env),
             etch_activity=self.effective_etch_activity(),
             auto_temp_scaling=False,
@@ -426,6 +481,7 @@ class FluidProperties:
             solvent_type=self.solvent_type,
             auto_temp_scaling=self.auto_temp_scaling,
             etch_activity=float(self.etch_activity),
+            ph=float(self.ph),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -456,6 +512,7 @@ class FluidProperties:
             solvent_type=solvent,
             auto_temp_scaling=bool(data.get("auto_temp_scaling", defaults.auto_temp_scaling)),
             etch_activity=float(data.get("etch_activity", defaults.etch_activity)),
+            ph=float(data.get("ph", defaults.ph)),
         )
 
     @classmethod
@@ -465,14 +522,15 @@ class FluidProperties:
             name="DIW",
             density_kg_m3=998.0,
             viscosity_mpa_s=1.0,
-            surface_tension_mn_m=72.8,
+            surface_tension_mn_m=72.3,
             evaporation_rate_um_s=0.3,
-            conductivity_s_m=5.0e-12,
+            conductivity_s_m=5.5e-6,
             relative_permittivity=80.0,
             temperature_c=23.0,
             solvent_type="aqueous",
             auto_temp_scaling=True,
             etch_activity=0.0,
+            ph=7.0,
         )
 
     @classmethod
@@ -490,6 +548,7 @@ class FluidProperties:
             solvent_type="organic",
             auto_temp_scaling=True,
             etch_activity=0.0,
+            ph=7.0,
         )
 
     @classmethod
@@ -507,6 +566,7 @@ class FluidProperties:
             solvent_type="aqueous",
             auto_temp_scaling=True,
             etch_activity=1.0,
+            ph=2.5,
         )
 
 

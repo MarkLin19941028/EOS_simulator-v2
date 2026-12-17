@@ -86,6 +86,9 @@ _LIQUID_CONFIG_FIELDS: tuple[str, ...] = (
 LIQUID_CONFIG_FIELDS: frozenset[str] = frozenset(_LIQUID_CONFIG_FIELDS)
 # Non-registry explicit-override flags that also change Liquid results.
 _LIQUID_OVERRIDE_FLAGS: tuple[str, ...] = ("critical_dewetting_override", "edge_exclusion_override")
+_MEMMAP_SCHEMA_VERSION = 2
+_MEMMAP_N_FIELDS = 6
+_CH_T_FILM_K = 5
 
 
 def compute_liquid_cache_key(
@@ -105,6 +108,7 @@ def compute_liquid_cache_key(
     cfg_subset = {name: getattr(sim_config, name) for name in _LIQUID_CONFIG_FIELDS}
     cfg_subset.update({name: bool(getattr(sim_config, name)) for name in _LIQUID_OVERRIDE_FLAGS})
     payload = {
+        "schema_version": _MEMMAP_SCHEMA_VERSION,
         "recipe": recipe.to_dict(),
         "machine": eff_machine.to_dict(),
         "wafer": eff_machine.wafer.to_dict(),
@@ -177,14 +181,14 @@ class LiquidTrajectory:
     machine_config: MachineConfig = field(default_factory=MachineConfig.eos)
 
     def open_fields_readonly(self) -> np.memmap[Any, Any] | None:
-        """Open the cached (n_steps, 5, gn, gn) float32 memmap in read-only mode."""
+        """Open the cached (n_steps, 6, gn, gn) float32 memmap in read-only mode."""
         if self.n_steps <= 0 or not self.memmap_path.exists():
             return None
         return np.memmap(
             self.memmap_path,
             dtype=np.float32,
             mode="r",
-            shape=(self.n_steps, 5, self.gn, self.gn),
+            shape=(self.n_steps, _MEMMAP_N_FIELDS, self.gn, self.gn),
         )
 
     def to_simulation_result(
@@ -642,7 +646,7 @@ def _compute_and_store_trajectory(
         return idx
 
     substep_meta: list[LiquidSubstepMeta] = []
-    step_buf = np.empty((5, gn, gn), dtype=np.float32)
+    step_buf = np.empty((_MEMMAP_N_FIELDS, gn, gn), dtype=np.float32)
 
     memmap_path.parent.mkdir(parents=True, exist_ok=True)
     write_path = memmap_path.with_name(f".{memmap_path.name}.{os.getpid()}.tmp")
@@ -661,6 +665,10 @@ def _compute_and_store_trajectory(
                 step_buf[2] = film_sub.uy_m_s
                 step_buf[3] = film_sub.tau_w_pa
                 step_buf[4] = film_sub.c
+                if film_sub.t_film_k is not None:
+                    step_buf[_CH_T_FILM_K] = film_sub.t_film_k
+                else:
+                    step_buf[_CH_T_FILM_K].fill(float(env_si.ambient_temp_k))
                 fh.write(step_buf.tobytes())
                 substep_meta.append(
                     LiquidSubstepMeta(
@@ -895,6 +903,7 @@ def replay_coupled_modules(
     uy_buf = np.empty((gn, gn), dtype=np.float64)
     tau_buf = np.empty((gn, gn), dtype=np.float64)
     c_buf = np.empty((gn, gn), dtype=np.float64)
+    t_film_buf = np.empty((gn, gn), dtype=np.float64)
     wet_buf = np.empty((gn, gn), dtype=np.bool_)
 
     point_arr_cache: dict[tuple[float, float], NDArray[np.float64]] = {}
@@ -922,6 +931,7 @@ def replay_coupled_modules(
             uy_buf[:] = step_slice[2]
             tau_buf[:] = step_slice[3]
             c_buf[:] = step_slice[4]
+            t_film_buf[:] = step_slice[_CH_T_FILM_K]
             np.greater_equal(h_buf, _h_crit_for(meta.fluid_idx), out=wet_buf)
             wet_buf &= wafer_mask
 
@@ -934,6 +944,7 @@ def replay_coupled_modules(
                 wet_mask=wet_buf,
                 wet_coverage_pct=meta.wet_coverage_pct,
                 remaining_volume_m3=meta.remaining_volume_m3,
+                t_film_k=t_film_buf,
             )
             kin_state = KinematicsState(
                 time_s=meta.t_end_s,

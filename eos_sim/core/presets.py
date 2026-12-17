@@ -69,10 +69,11 @@ DEFAULT_FLUID_PRESETS: MappingProxyType[str, FluidProperties] = MappingProxyType
             viscosity_mpa_s=0.93,
             surface_tension_mn_m=72.3,
             evaporation_rate_um_s=0.30,
-            conductivity_s_m=5.0e-12,
+            conductivity_s_m=5.5e-6,
             relative_permittivity=80.0,
             auto_temp_scaling=True,
             etch_activity=0.0,
+            ph=7.0,
         ),
         "DI-NH3": FluidProperties(
             name="DI-NH3",
@@ -86,6 +87,7 @@ DEFAULT_FLUID_PRESETS: MappingProxyType[str, FluidProperties] = MappingProxyType
             relative_permittivity=80.0,
             auto_temp_scaling=True,
             etch_activity=0.0,
+            ph=9.5,
         ),
         "IPA": FluidProperties(
             name="IPA",
@@ -99,6 +101,7 @@ DEFAULT_FLUID_PRESETS: MappingProxyType[str, FluidProperties] = MappingProxyType
             relative_permittivity=18.0,
             auto_temp_scaling=True,
             etch_activity=0.0,
+            ph=7.0,
         ),
         "DHF (1:500)": FluidProperties(
             name="DHF (1:500)",
@@ -112,6 +115,7 @@ DEFAULT_FLUID_PRESETS: MappingProxyType[str, FluidProperties] = MappingProxyType
             relative_permittivity=80.0,
             auto_temp_scaling=True,
             etch_activity=1.0,
+            ph=2.5,
         ),
         "SC1": FluidProperties(
             name="SC1",
@@ -125,6 +129,7 @@ DEFAULT_FLUID_PRESETS: MappingProxyType[str, FluidProperties] = MappingProxyType
             relative_permittivity=78.0,
             auto_temp_scaling=True,
             etch_activity=0.4,
+            ph=10.5,
         ),
         "SC2": FluidProperties(
             name="SC2",
@@ -138,6 +143,7 @@ DEFAULT_FLUID_PRESETS: MappingProxyType[str, FluidProperties] = MappingProxyType
             relative_permittivity=78.0,
             auto_temp_scaling=True,
             etch_activity=0.05,
+            ph=1.5,
         ),
     }
 )

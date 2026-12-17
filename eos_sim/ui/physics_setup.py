@@ -28,8 +28,10 @@ def derive_readouts(category: PresetCategory, item: PresetItem) -> dict[str, flo
         assert isinstance(item, FluidProperties)
         return {
             "mu_mpa_s": item.effective_viscosity_mpa_s(),
+            "sigma_mn_m": item.effective_surface_tension_mn_m(),
             "e0_um_s": item.effective_evaporation_rate_um_s(),
             "a_eff": item.effective_etch_activity(),
+            "dlvo_repulsion": item.dlvo_repulsion_factor(),
         }
     if category == "tool":
         assert isinstance(item, MachineConfig)
@@ -172,6 +174,14 @@ _READOUT_LABELS: dict[str, tuple[str, str, str]] = {
         "T_ref = 296.15 K (23 °C), B_μ = 1950 K (aqueous) or 2650 K (organic). "
         "Without scaling: μ(T) = viscosity_mpa_s.",
     ),
+    "sigma_mn_m": (
+        "σ(T) (mN/m)",
+        "{:.2f}",
+        "Effective surface tension at temperature_c. "
+        "With auto_temp_scaling: linear Eötvös scaling σ(T) = max(0, σ_ref - k_σ · (T - 23 °C)), "
+        "k_σ = 0.155 mN/(m·K) (aqueous) or 0.080 mN/(m·K) (organic). "
+        "Without scaling: σ(T) = surface_tension_mn_m.",
+    ),
     "e0_um_s": (
         "E₀(T) (µm/s)",
         "{:.4f}",
@@ -188,6 +198,12 @@ _READOUT_LABELS: dict[str, tuple[str, str, str]] = {
         "A_eff(T) = A₀ · exp(B_etch · (1/T_ref - 1/T)), "
         "T_ref = 296.15 K (23 °C), B_etch = 4000 K. "
         "Without scaling: A_eff(T) = etch_activity.",
+    ),
+    "dlvo_repulsion": (
+        "DLVO Repulsion",
+        "{:.3f}",
+        "Aqueous pH-driven electrostatic double-layer anti-redeposition factor in [0, 1]. "
+        "Higher pH increases negative zeta-potential repulsion; organic solvents return 0.",
     ),
     "r_imp_mm": (
         "r_imp (mm)",
@@ -227,8 +243,9 @@ def _edit_wafer(st: Any, item: WaferGeometry, k: str) -> WaferGeometry:
         )
     with c3:
         contact_angle_deg = _num(
-            st, "contact_angle_deg", item.contact_angle_deg, f"{k}_ca",
-            "Equilibrium liquid-wafer contact angle in degrees (0° = hydrophilic, 180° = superhydrophobic). Valid: [0, 180].",
+            st, "Water Contact Angle (deg)", item.contact_angle_deg, f"{k}_ca",
+            "Water Contact Angle (deg) measured with 23 °C DIW (σ_w = 72.3 mN/m; 0° = hydrophilic, 180° = superhydrophobic). "
+            "Effective contact angle θ_eff for any fluid is derived via Girifalco-Good. Valid: [0, 180].",
         )
         surface_charge_polarity = _num(
             st, "surface_charge_polarity", item.surface_charge_polarity, f"{k}_pol",
@@ -289,12 +306,18 @@ def _edit_fluid(st: Any, item: FluidProperties, k: str) -> FluidProperties:
             st, "relative_permittivity", item.relative_permittivity, f"{k}_epsr",
             "Static relative permittivity (dielectric constant) of the fluid. Valid: >= 1.0.",
         )
+        ph = _num(
+            st, "ph", item.ph, f"{k}_ph",
+            "Fluid pH in [0.0, 14.0] (aqueous DLVO anti-redeposition & etching; organic solvents default to 7.0).",
+            min_value=0.0,
+            max_value=14.0,
+        )
     auto_temp_scaling = bool(
         st.checkbox(
             "auto_temp_scaling",
             value=item.auto_temp_scaling,
             key=f"{k}_auto",
-            help="Automatically scale viscosity (Andrade), evaporation (Clausius-Clapeyron), and etch activity (Arrhenius) with temperature_c.",
+            help="Automatically scale viscosity (Andrade), surface tension (Eötvös), evaporation (Clausius-Clapeyron), and etch activity (Arrhenius) with temperature_c.",
         )
     )
     return replace(
@@ -309,6 +332,7 @@ def _edit_fluid(st: Any, item: FluidProperties, k: str) -> FluidProperties:
         evaporation_rate_um_s=evaporation_rate_um_s,
         conductivity_s_m=conductivity_s_m,
         relative_permittivity=relative_permittivity,
+        ph=ph,
     )
 
 

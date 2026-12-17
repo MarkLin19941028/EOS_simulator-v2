@@ -54,14 +54,14 @@ class TestFluidProperties:
         diw = FluidProperties.diw()
         assert diw.name == "DIW"
         assert diw.viscosity_mpa_s == pytest.approx(1.0)
-        assert diw.surface_tension_mn_m == pytest.approx(72.8)
+        assert diw.surface_tension_mn_m == pytest.approx(72.3)
         assert diw.evaporation_rate_um_s == pytest.approx(0.3)
 
         si = diw.to_si()
         assert isinstance(si, FluidPropertiesSI)
         assert si.density_kg_m3 == pytest.approx(998.0)
         assert si.viscosity_pa_s == pytest.approx(1e-3)
-        assert si.surface_tension_n_m == pytest.approx(0.0728)
+        assert si.surface_tension_n_m == pytest.approx(0.0723)
         assert si.evaporation_rate_m_s == pytest.approx(0.3e-6)
 
         ipa = FluidProperties.ipa()

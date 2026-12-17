@@ -387,3 +387,124 @@ class TestDeadParameterCleanup:
         )
         bundle = parse_legacy_recipe_text(legacy_txt, format_hint="txt", name="legacy_ghost")
         assert bundle.recipe.processes[0].total_duration_s == pytest.approx(5.0)
+
+
+class TestFluidPhAndPresets:
+    def test_fluid_ph_validation_and_cache_key(self) -> None:
+        sc1 = FluidProperties(name="SC1", ph=10.5)
+        diw = FluidProperties(name="DIW", ph=7.0)
+        assert sc1.ph == pytest.approx(10.5)
+        assert sc1.cache_key() != FluidProperties(name="SC1", ph=7.0).cache_key()
+        assert diw.to_si().ph == pytest.approx(7.0)
+
+        with pytest.raises(ValueError, match="ph"):
+            FluidProperties(ph=-0.1)
+        with pytest.raises(ValueError, match="ph"):
+            FluidProperties(ph=14.1)
+
+    def test_fluid_ph_roundtrip_and_legacy_deserialization_default(self) -> None:
+        custom = FluidProperties(name="Custom", ph=9.2)
+        restored = FluidProperties.from_dict(custom.to_dict())
+        assert restored.ph == pytest.approx(9.2)
+
+        legacy_dict = {
+            "name": "LegacyDIW",
+            "density_kg_m3": 998.0,
+            "viscosity_mpa_s": 1.0,
+            "surface_tension_mn_m": 72.3,
+        }
+        legacy = FluidProperties.from_dict(legacy_dict)
+        assert legacy.ph == pytest.approx(7.0)
+
+    def test_builtin_fluid_presets_have_expected_ph_and_upw_conductivity(self) -> None:
+        expected_ph = {
+            "DIW": 7.0,
+            "DI-NH3": 9.5,
+            "SC1": 10.5,
+            "DHF (1:500)": 2.5,
+            "SC2": 1.5,
+            "IPA": 7.0,
+        }
+        for name, ph in expected_ph.items():
+            assert DEFAULT_FLUID_PRESETS[name].ph == pytest.approx(ph)
+
+        assert DEFAULT_FLUID_PRESETS["DIW"].conductivity_s_m == pytest.approx(5.5e-6)
+        assert FluidProperties.diw().conductivity_s_m == pytest.approx(5.5e-6)
+        assert FluidProperties.diw().ph == pytest.approx(7.0)
+        assert FluidProperties.ipa().ph == pytest.approx(7.0)
+        assert FluidProperties.dhf().ph == pytest.approx(2.5)
+
+
+class TestSurfaceTensionAndDlvo:
+    @pytest.mark.parametrize("solvent_type", ["aqueous", "organic"])
+    def test_effective_surface_tension_eotvos_scaling(self, solvent_type: str) -> None:
+        base_sigma = 72.3 if solvent_type == "aqueous" else 21.7
+        f_23 = FluidProperties(
+            name="Ref23",
+            temperature_c=23.0,
+            solvent_type=solvent_type,  # type: ignore[arg-type]
+            surface_tension_mn_m=base_sigma,
+            auto_temp_scaling=True,
+        )
+        f_60 = FluidProperties(
+            name="Hot60",
+            temperature_c=60.0,
+            solvent_type=solvent_type,  # type: ignore[arg-type]
+            surface_tension_mn_m=base_sigma,
+            auto_temp_scaling=True,
+        )
+        f_off = FluidProperties(
+            name="Fixed60",
+            temperature_c=60.0,
+            solvent_type=solvent_type,  # type: ignore[arg-type]
+            surface_tension_mn_m=base_sigma,
+            auto_temp_scaling=False,
+        )
+
+        assert f_23.effective_surface_tension_mn_m() == pytest.approx(base_sigma)
+        assert 0.0 < f_60.effective_surface_tension_mn_m() < base_sigma
+        assert f_off.effective_surface_tension_mn_m() == pytest.approx(base_sigma)
+        assert f_60.effective_properties().surface_tension_mn_m == pytest.approx(
+            f_60.effective_surface_tension_mn_m()
+        )
+
+    def test_dlvo_repulsion_factor_aqueous_vs_organic(self) -> None:
+        sc2 = DEFAULT_FLUID_PRESETS["SC2"]
+        dhf = DEFAULT_FLUID_PRESETS["DHF (1:500)"]
+        diw = DEFAULT_FLUID_PRESETS["DIW"]
+        di_nh3 = DEFAULT_FLUID_PRESETS["DI-NH3"]
+        sc1 = DEFAULT_FLUID_PRESETS["SC1"]
+        ipa = DEFAULT_FLUID_PRESETS["IPA"]
+
+        assert ipa.dlvo_repulsion_factor() == pytest.approx(0.0)
+        assert 0.0 <= sc2.dlvo_repulsion_factor() <= dhf.dlvo_repulsion_factor()
+        assert dhf.dlvo_repulsion_factor() < diw.dlvo_repulsion_factor()
+        assert diw.dlvo_repulsion_factor() < di_nh3.dlvo_repulsion_factor()
+        assert di_nh3.dlvo_repulsion_factor() <= sc1.dlvo_repulsion_factor() <= 1.0
+
+    def test_effective_evaporation_rate_um_s_vapor_pressure_and_symmetry(self) -> None:
+        from eos_sim.core.models import EnvironmentProperties
+
+        cold = FluidProperties(
+            name="ColdDIW", temperature_c=10.0, evaporation_rate_um_s=1.0, auto_temp_scaling=True
+        )
+        warm_humid = EnvironmentProperties(
+            name="WarmHumid", ambient_temp_c=30.0, relative_humidity_pct=80.0
+        )
+        assert cold.effective_evaporation_rate_um_s(warm_humid) == pytest.approx(0.0)
+
+        hot = FluidProperties(
+            name="HotSC1", temperature_c=60.0, evaporation_rate_um_s=0.5, auto_temp_scaling=True
+        )
+        saturated_23 = EnvironmentProperties(
+            name="Sat23", ambient_temp_c=23.0, relative_humidity_pct=100.0
+        )
+        assert hot.effective_evaporation_rate_um_s(saturated_23) > 0.0
+
+        fixed = FluidProperties(
+            name="Fixed30", temperature_c=30.0, evaporation_rate_um_s=0.4, auto_temp_scaling=False
+        )
+        warm_ref_rh = EnvironmentProperties(
+            name="Warm45", ambient_temp_c=30.0, relative_humidity_pct=45.0
+        )
+        assert fixed.effective_evaporation_rate_um_s(warm_ref_rh) == pytest.approx(0.4)

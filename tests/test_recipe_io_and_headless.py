@@ -66,7 +66,7 @@ class TestLegacyPORImport:
         ]
 
         assert proc.fluid.viscosity_mpa_s == pytest.approx(1.0)
-        assert proc.fluid.surface_tension_mn_m == pytest.approx(72.8)
+        assert proc.fluid.surface_tension_mn_m == pytest.approx(72.3)
         assert proc.fluid.evaporation_rate_um_s == pytest.approx(0.3)
         assert proc.fluid.conductivity_s_m == pytest.approx(5e-9)
         assert proc.fluid.relative_permittivity == pytest.approx(80.0)
@@ -196,7 +196,7 @@ class TestLegacyCSVAndCompatibility:
         bundle = parse_legacy_recipe_text(txt, format_hint="txt", name="auto_test")
         fluid = bundle.recipe.processes[0].fluid
         assert fluid.viscosity_mpa_s == pytest.approx(1.0)
-        assert fluid.surface_tension_mn_m == pytest.approx(72.8)
+        assert fluid.surface_tension_mn_m == pytest.approx(72.3)
         assert fluid.evaporation_rate_um_s == pytest.approx(0.3)
 
 

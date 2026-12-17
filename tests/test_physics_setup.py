@@ -39,6 +39,8 @@ class TestDeriveReadouts:
         assert out["mu_mpa_s"] == pytest.approx(2.2)
         assert out["e0_um_s"] == pytest.approx(3.0)
         assert out["a_eff"] == 0.0
+        assert out["sigma_mn_m"] == pytest.approx(ipa.surface_tension_mn_m)
+        assert out["dlvo_repulsion"] == pytest.approx(0.0)
 
     def test_fluid_readout_scales_with_temperature_only_when_auto_scaling_enabled(self) -> None:
         hot = FluidProperties(name="h", temperature_c=60.0, viscosity_mpa_s=0.93,
@@ -52,9 +54,12 @@ class TestDeriveReadouts:
         assert scaled["mu_mpa_s"] < 0.93
         assert scaled["e0_um_s"] > 0.3
         assert scaled["a_eff"] > 1.0
+        assert scaled["sigma_mn_m"] < hot.surface_tension_mn_m
+        assert scaled["dlvo_repulsion"] == pytest.approx(hot.dlvo_repulsion_factor())
         assert unscaled["mu_mpa_s"] == pytest.approx(0.93)
         assert unscaled["e0_um_s"] == pytest.approx(0.3)
         assert unscaled["a_eff"] == pytest.approx(1.0)
+        assert unscaled["sigma_mn_m"] == pytest.approx(fixed.surface_tension_mn_m)
 
     def test_tool_readout_reports_impingement_radius(self) -> None:
         from eos_sim.core import MachineConfig
@@ -286,6 +291,16 @@ class TestPageRegistryAndRender:
                 assert cb.help, f"Missing help on checkbox {cb.label}"
             for mt in tab.metric:
                 assert mt.help, f"Missing help on metric {mt.label}"
+
+        wafer_labels = {ni.label for ni in at.tabs[0].number_input}
+        assert "Water Contact Angle (deg)" in wafer_labels
+
+        fluid_inputs = {ni.label for ni in at.tabs[1].number_input}
+        assert "ph" in fluid_inputs
+
+        fluid_metrics = {mt.label for mt in at.tabs[1].metric}
+        assert any("σ(T)" in lbl for lbl in fluid_metrics)
+        assert any("DLVO" in lbl for lbl in fluid_metrics)
 
 
 def _physics_setup_script() -> None:

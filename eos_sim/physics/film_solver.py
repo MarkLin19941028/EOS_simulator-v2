@@ -13,14 +13,15 @@ from numpy.typing import NDArray
 from eos_sim.core.config import PARAMETER_REGISTRY, SimConfigSI
 from eos_sim.core.models import (
     ANDRADE_B_MU_K,
-    CLAUSIUS_B_VAP_K,
-    REF_HUMIDITY_PCT,
+    EOTVOS_DSIGMA_DT_MN_M_K,
     REF_TEMP_K,
     EnvironmentPropertiesSI,
     FluidPropertiesSI,
     MachineConfig,
     MachineConfigSI,
+    SolventType,
     WaferGeometrySI,
+    vapor_pressure_driving_factor,
 )
 from eos_sim.core.runtime import numba_cache_enabled
 from eos_sim.core.units import mm_to_m, um_to_m
@@ -40,17 +41,29 @@ _INITIAL_WETTING_MAX_DT_S = 0.01
 # - _WETTING_H_REF_M [m]: reference film thickness scale in h_crit = H_ref * l_cap * sqrt(1-cos(theta)),
 #   empirically chosen so the default wafer/fluid lands near the legacy default h_crit.
 # - _MIN_H_CRIT_M [m]: numerical floor so the wet/dry mask never degenerates.
-_AMBIENT_TEMP_B_K = 1500.0
 _AIRFLOW_EVAP_COEFF = 0.25
 _WETTING_H_REF_M = 3.6e-3
 _MIN_H_CRIT_M = 1.0e-8
+_NOZZLE_WALL_JET_COEFF = 0.15
+_THERMAL_H0_W_M2K = 80.0
+_THERMAL_AIRFLOW_COEFF = 0.5
+_THERMAL_OMEGA_COEFF = 0.05
+_THERMAL_H_MIN_M = 1.0e-6
+_THERMAL_H_MEAN_FLOOR_M = 20.0e-6
+_THERMAL_U_CHAR_MIN_M_S = 0.05
+_CP_J_KG_K: dict[SolventType, float] = {
+    "aqueous": 4184.0,
+    "organic": 2500.0,
+}
 _DEFAULT_CRIT_DEWETTING_M = um_to_m(
     float(PARAMETER_REGISTRY["critical_dewetting_thickness_um"].default)
 )
 _DEFAULT_EDGE_EXCLUSION_M = mm_to_m(float(PARAMETER_REGISTRY["edge_exclusion_mm"].default))
 # Footprint of the default EOS tool; module radii are scaled by (tool r_imp / this base) so the
 # default machine reproduces legacy results exactly (derived, not hard-coded).
-_DEFAULT_IMPINGEMENT_BASE_M = MachineConfig.eos().to_si().impingement_radius_m()
+_DEFAULT_EOS_SI = MachineConfig.eos().to_si()
+_DEFAULT_IMPINGEMENT_BASE_M = _DEFAULT_EOS_SI.impingement_radius_m()
+_DEFAULT_NOZZLE_RADIUS_M = _DEFAULT_EOS_SI.nozzle_radius_m
 _DEFAULT_DIW_RHO_KG_M3 = 998.0
 _DEFAULT_DIW_SIGMA_N_M = 72.3e-3
 # Crossover thresholds measured at dt=0.05s, 300 RPM, 50um DIW:
@@ -72,6 +85,7 @@ class FilmSolverState:
     wet_mask: NDArray[np.bool_]
     wet_coverage_pct: float
     remaining_volume_m3: float
+    t_film_k: NDArray[np.float64] | None = None
 
 
 @njit(inline="always", nogil=True)  # type: ignore[untyped-decorator]
@@ -83,18 +97,81 @@ def _van_leer(a: float, b: float) -> float:
 
 
 @njit(inline="always", nogil=True)  # type: ignore[untyped-decorator]
+def _face_accel(
+    omega2: float,
+    coord_face: float,
+    has_jet: bool,
+    jet_accel_scale: float,
+    nozzle_coord: float,
+    w_face: float,
+) -> float:
+    """Compute effective radial/wall-jet acceleration at a cell face."""
+    acc = omega2 * coord_face
+    if has_jet:
+        acc += jet_accel_scale * (coord_face - nozzle_coord) * w_face
+    return acc
+
+
+@njit(inline="always", nogil=True)  # type: ignore[untyped-decorator]
+def _cell_wave_diff(
+    hij: float,
+    mob_ij: float,
+    omega2: float,
+    lg: float,
+    x_ij: float,
+    y_ij: float,
+    half_dx: float,
+    has_jet: bool,
+    eff_jet_scale: float,
+    nozzle_x_m: float,
+    nozzle_y_m: float,
+    w_ij: float,
+) -> tuple[float, float]:
+    """Compute conservative CFL wave speed and leveling diffusivity for cell (i, j)."""
+    h2 = hij * hij
+    ax_mag = abs(omega2 * x_ij)
+    ay_mag = abs(omega2 * y_ij)
+    if has_jet:
+        dx_eff = abs(x_ij - nozzle_x_m)
+        if dx_eff < half_dx:
+            dx_eff = half_dx
+        dy_eff = abs(y_ij - nozzle_y_m)
+        if dy_eff < half_dx:
+            dy_eff = half_dx
+        ax_mag += eff_jet_scale * dx_eff * w_ij
+        ay_mag += eff_jet_scale * dy_eff * w_ij
+    return 3.0 * mob_ij * (ax_mag + ay_mag) * h2, mob_ij * lg * h2 * hij
+
+
+@njit(inline="always", nogil=True)  # type: ignore[untyped-decorator]
+def _local_mobility(
+    rho: float,
+    mu_base: float,
+    b_mu: float,
+    auto_temp_scaling: bool,
+    t_loc: float,
+) -> float:
+    """Compute local lubrication mobility rho / (3 * mu(T_loc))."""
+    if auto_temp_scaling:
+        mu_loc = mu_base * math.exp(b_mu * (1.0 / t_loc - 1.0 / REF_TEMP_K))
+    else:
+        mu_loc = mu_base
+    return (rho / 3.0) / mu_loc
+
+
+@njit(inline="always", nogil=True)  # type: ignore[untyped-decorator]
 def _interior_face_h_flux(
     h_ll: float,
     h_left: float,
     h_right: float,
     h_rr: float,
-    coord_face: float,
-    cent_coeff: float,
-    diff_factor: float,
+    a_face: float,
+    mob_f: float,
+    lg: float,
     inv_dx: float,
 ) -> float:
     """Compute 2nd-order MUSCL-TVD volume flux across an interior cell face."""
-    if coord_face >= 0.0:
+    if a_face >= 0.0:
         slope = _van_leer(h_left - h_ll, h_right - h_left)
         h_up = h_left + 0.5 * slope
     else:
@@ -102,10 +179,10 @@ def _interior_face_h_flux(
         h_up = h_right + 0.5 * slope
     if h_up < 0.0:
         h_up = 0.0
-    q_cent = cent_coeff * coord_face * (h_up * h_up * h_up)
+    q_adv = mob_f * a_face * (h_up * h_up * h_up)
     h_face = 0.5 * (h_left + h_right)
-    q_lvl = -diff_factor * (h_face * h_face * h_face) * (h_right - h_left) * inv_dx
-    return q_cent + q_lvl
+    q_lvl = -mob_f * lg * (h_face * h_face * h_face) * (h_right - h_left) * inv_dx
+    return q_adv + q_lvl
 
 
 @njit(inline="always", nogil=True)  # type: ignore[untyped-decorator]
@@ -116,14 +193,14 @@ def _interior_face_flux(
     h_rr: float,
     c_left: float,
     c_right: float,
-    coord_face: float,
-    cent_coeff: float,
-    diff_factor: float,
+    a_face: float,
+    mob_f: float,
+    lg: float,
     inv_dx: float,
 ) -> tuple[float, float]:
     """Compute 2nd-order MUSCL-TVD volume flux and upwind chemical flux across an interior cell face."""
     flux = _interior_face_h_flux(
-        h_ll, h_left, h_right, h_rr, coord_face, cent_coeff, diff_factor, inv_dx
+        h_ll, h_left, h_right, h_rr, a_face, mob_f, lg, inv_dx
     )
     c_up = c_left if flux >= 0.0 else c_right
     return flux, flux * c_up
@@ -133,14 +210,14 @@ def _interior_face_flux(
 def _rim_outflow_flux(
     hij: float,
     cij: float,
-    coord_face: float,
+    a_face: float,
     outward_sign: float,
-    cent_coeff: float,
+    mob_ij: float,
     dx: float,
     dt_flux: float,
 ) -> tuple[float, float, float]:
-    """Compute outward centrifugal volume flux and rim spill volume at a wafer edge face."""
-    q_out = outward_sign * cent_coeff * coord_face * (hij * hij * hij)
+    """Compute outward centrifugal/jet volume flux and rim spill volume at a wafer edge face."""
+    q_out = outward_sign * mob_ij * a_face * (hij * hij * hij)
     if q_out < 0.0:
         q_out = 0.0
     return q_out, q_out * cij, q_out * dx * dt_flux
@@ -150,6 +227,8 @@ def _rim_outflow_flux(
 def _cell_flux_balance(
     h: NDArray[np.float64],
     c: NDArray[np.float64],
+    mobility: NDArray[np.float64],
+    weights_buf: NDArray[np.float64],
     x_m: NDArray[np.float64],
     y_m: NDArray[np.float64],
     wafer_mask: NDArray[np.bool_],
@@ -158,15 +237,21 @@ def _cell_flux_balance(
     n: int,
     dx: float,
     inv_dx: float,
-    cent_coeff: float,
-    diff_factor: float,
+    omega2: float,
+    lg: float,
+    jet_accel_scale: float,
+    nozzle_x_m: float,
+    nozzle_y_m: float,
     dt_flux: float,
 ) -> tuple[float, float, float]:
     """Compute net outward volume flux, chemical flux, and rim spill for cell (i, j)."""
     hij = h[i, j]
     cij = c[i, j]
+    mob_ij = mobility[i, j]
     x_ij = x_m[i, j]
     y_ij = y_m[i, j]
+    has_jet = jet_accel_scale > 0.0
+    w_ij = weights_buf[i, j] if has_jet else 0.0
 
     net_flux = 0.0
     net_c_flux = 0.0
@@ -177,13 +262,16 @@ def _cell_flux_balance(
     if j + 1 < n and wafer_mask[i, j + 1]:
         h_ll = h[i, j - 1] if (j - 1 >= 0 and wafer_mask[i, j - 1]) else hij
         h_rr = h[i, j + 2] if (j + 2 < n and wafer_mask[i, j + 2]) else h[i, j + 1]
+        a_e = _face_accel(omega2, x_e, has_jet, jet_accel_scale, nozzle_x_m, 0.5 * (w_ij + weights_buf[i, j + 1]))
+        mob_e = 0.5 * (mob_ij + mobility[i, j + 1])
         fe, fce = _interior_face_flux(
-            h_ll, hij, h[i, j + 1], h_rr, cij, c[i, j + 1], x_e, cent_coeff, diff_factor, inv_dx
+            h_ll, hij, h[i, j + 1], h_rr, cij, c[i, j + 1], a_e, mob_e, lg, inv_dx
         )
         net_flux += fe
         net_c_flux += fce
     else:
-        fe, fce, spill_e = _rim_outflow_flux(hij, cij, x_e, 1.0, cent_coeff, dx, dt_flux)
+        a_e = _face_accel(omega2, x_e, has_jet, jet_accel_scale, nozzle_x_m, w_ij)
+        fe, fce, spill_e = _rim_outflow_flux(hij, cij, a_e, 1.0, mob_ij, dx, dt_flux)
         net_flux += fe
         net_c_flux += fce
         spun += spill_e
@@ -193,13 +281,16 @@ def _cell_flux_balance(
     if j - 1 >= 0 and wafer_mask[i, j - 1]:
         h_ll = h[i, j - 2] if (j - 2 >= 0 and wafer_mask[i, j - 2]) else h[i, j - 1]
         h_rr = h[i, j + 1] if (j + 1 < n and wafer_mask[i, j + 1]) else hij
+        a_w = _face_accel(omega2, x_w, has_jet, jet_accel_scale, nozzle_x_m, 0.5 * (weights_buf[i, j - 1] + w_ij))
+        mob_w = 0.5 * (mobility[i, j - 1] + mob_ij)
         fw, fcw = _interior_face_flux(
-            h_ll, h[i, j - 1], hij, h_rr, c[i, j - 1], cij, x_w, cent_coeff, diff_factor, inv_dx
+            h_ll, h[i, j - 1], hij, h_rr, c[i, j - 1], cij, a_w, mob_w, lg, inv_dx
         )
         net_flux -= fw
         net_c_flux -= fcw
     else:
-        fw, fcw, spill_w = _rim_outflow_flux(hij, cij, x_w, -1.0, cent_coeff, dx, dt_flux)
+        a_w = _face_accel(omega2, x_w, has_jet, jet_accel_scale, nozzle_x_m, w_ij)
+        fw, fcw, spill_w = _rim_outflow_flux(hij, cij, a_w, -1.0, mob_ij, dx, dt_flux)
         net_flux += fw
         net_c_flux += fcw
         spun += spill_w
@@ -209,13 +300,16 @@ def _cell_flux_balance(
     if i + 1 < n and wafer_mask[i + 1, j]:
         h_ll = h[i - 1, j] if (i - 1 >= 0 and wafer_mask[i - 1, j]) else hij
         h_rr = h[i + 2, j] if (i + 2 < n and wafer_mask[i + 2, j]) else h[i + 1, j]
+        a_n = _face_accel(omega2, y_n, has_jet, jet_accel_scale, nozzle_y_m, 0.5 * (w_ij + weights_buf[i + 1, j]))
+        mob_n = 0.5 * (mob_ij + mobility[i + 1, j])
         fn, fcn = _interior_face_flux(
-            h_ll, hij, h[i + 1, j], h_rr, cij, c[i + 1, j], y_n, cent_coeff, diff_factor, inv_dx
+            h_ll, hij, h[i + 1, j], h_rr, cij, c[i + 1, j], a_n, mob_n, lg, inv_dx
         )
         net_flux += fn
         net_c_flux += fcn
     else:
-        fn, fcn, spill_n = _rim_outflow_flux(hij, cij, y_n, 1.0, cent_coeff, dx, dt_flux)
+        a_n = _face_accel(omega2, y_n, has_jet, jet_accel_scale, nozzle_y_m, w_ij)
+        fn, fcn, spill_n = _rim_outflow_flux(hij, cij, a_n, 1.0, mob_ij, dx, dt_flux)
         net_flux += fn
         net_c_flux += fcn
         spun += spill_n
@@ -225,13 +319,16 @@ def _cell_flux_balance(
     if i - 1 >= 0 and wafer_mask[i - 1, j]:
         h_ll = h[i - 2, j] if (i - 2 >= 0 and wafer_mask[i - 2, j]) else h[i - 1, j]
         h_rr = h[i + 1, j] if (i + 1 < n and wafer_mask[i + 1, j]) else hij
+        a_s = _face_accel(omega2, y_s, has_jet, jet_accel_scale, nozzle_y_m, 0.5 * (weights_buf[i - 1, j] + w_ij))
+        mob_s = 0.5 * (mobility[i - 1, j] + mob_ij)
         fs, fcs = _interior_face_flux(
-            h_ll, h[i - 1, j], hij, h_rr, c[i - 1, j], cij, y_s, cent_coeff, diff_factor, inv_dx
+            h_ll, h[i - 1, j], hij, h_rr, c[i - 1, j], cij, a_s, mob_s, lg, inv_dx
         )
         net_flux -= fs
         net_c_flux -= fcs
     else:
-        fs, fcs, spill_s = _rim_outflow_flux(hij, cij, y_s, -1.0, cent_coeff, dx, dt_flux)
+        a_s = _face_accel(omega2, y_s, has_jet, jet_accel_scale, nozzle_y_m, w_ij)
+        fs, fcs, spill_s = _rim_outflow_flux(hij, cij, a_s, -1.0, mob_ij, dx, dt_flux)
         net_flux += fs
         net_c_flux += fcs
         spun += spill_s
@@ -242,6 +339,8 @@ def _cell_flux_balance(
 @njit(inline="always", nogil=True)  # type: ignore[untyped-decorator]
 def _cell_h_flux_balance(
     h: NDArray[np.float64],
+    mobility: NDArray[np.float64],
+    weights_buf: NDArray[np.float64],
     x_m: NDArray[np.float64],
     y_m: NDArray[np.float64],
     wafer_mask: NDArray[np.bool_],
@@ -250,14 +349,20 @@ def _cell_h_flux_balance(
     n: int,
     dx: float,
     inv_dx: float,
-    cent_coeff: float,
-    diff_factor: float,
+    omega2: float,
+    lg: float,
+    jet_accel_scale: float,
+    nozzle_x_m: float,
+    nozzle_y_m: float,
     dt_flux: float,
 ) -> tuple[float, float]:
     """Compute net outward volume flux and rim spill for cell (i, j) without chemistry."""
     hij = h[i, j]
+    mob_ij = mobility[i, j]
     x_ij = x_m[i, j]
     y_ij = y_m[i, j]
+    has_jet = jet_accel_scale > 0.0
+    w_ij = weights_buf[i, j] if has_jet else 0.0
 
     net_flux = 0.0
     spun = 0.0
@@ -267,11 +372,14 @@ def _cell_h_flux_balance(
     if j + 1 < n and wafer_mask[i, j + 1]:
         h_ll = h[i, j - 1] if (j - 1 >= 0 and wafer_mask[i, j - 1]) else hij
         h_rr = h[i, j + 2] if (j + 2 < n and wafer_mask[i, j + 2]) else h[i, j + 1]
+        a_e = _face_accel(omega2, x_e, has_jet, jet_accel_scale, nozzle_x_m, 0.5 * (w_ij + weights_buf[i, j + 1]))
+        mob_e = 0.5 * (mob_ij + mobility[i, j + 1])
         net_flux += _interior_face_h_flux(
-            h_ll, hij, h[i, j + 1], h_rr, x_e, cent_coeff, diff_factor, inv_dx
+            h_ll, hij, h[i, j + 1], h_rr, a_e, mob_e, lg, inv_dx
         )
     else:
-        q_e = cent_coeff * x_e * (hij * hij * hij)
+        a_e = _face_accel(omega2, x_e, has_jet, jet_accel_scale, nozzle_x_m, w_ij)
+        q_e = mob_ij * a_e * (hij * hij * hij)
         if q_e > 0.0:
             net_flux += q_e
             spun += q_e * dx * dt_flux
@@ -281,11 +389,14 @@ def _cell_h_flux_balance(
     if j - 1 >= 0 and wafer_mask[i, j - 1]:
         h_ll = h[i, j - 2] if (j - 2 >= 0 and wafer_mask[i, j - 2]) else h[i, j - 1]
         h_rr = h[i, j + 1] if (j + 1 < n and wafer_mask[i, j + 1]) else hij
+        a_w = _face_accel(omega2, x_w, has_jet, jet_accel_scale, nozzle_x_m, 0.5 * (weights_buf[i, j - 1] + w_ij))
+        mob_w = 0.5 * (mobility[i, j - 1] + mob_ij)
         net_flux -= _interior_face_h_flux(
-            h_ll, h[i, j - 1], hij, h_rr, x_w, cent_coeff, diff_factor, inv_dx
+            h_ll, h[i, j - 1], hij, h_rr, a_w, mob_w, lg, inv_dx
         )
     else:
-        q_w = -cent_coeff * x_w * (hij * hij * hij)
+        a_w = _face_accel(omega2, x_w, has_jet, jet_accel_scale, nozzle_x_m, w_ij)
+        q_w = -mob_ij * a_w * (hij * hij * hij)
         if q_w > 0.0:
             net_flux += q_w
             spun += q_w * dx * dt_flux
@@ -295,11 +406,14 @@ def _cell_h_flux_balance(
     if i + 1 < n and wafer_mask[i + 1, j]:
         h_ll = h[i - 1, j] if (i - 1 >= 0 and wafer_mask[i - 1, j]) else hij
         h_rr = h[i + 2, j] if (i + 2 < n and wafer_mask[i + 2, j]) else h[i + 1, j]
+        a_n = _face_accel(omega2, y_n, has_jet, jet_accel_scale, nozzle_y_m, 0.5 * (w_ij + weights_buf[i + 1, j]))
+        mob_n = 0.5 * (mob_ij + mobility[i + 1, j])
         net_flux += _interior_face_h_flux(
-            h_ll, hij, h[i + 1, j], h_rr, y_n, cent_coeff, diff_factor, inv_dx
+            h_ll, hij, h[i + 1, j], h_rr, a_n, mob_n, lg, inv_dx
         )
     else:
-        q_n = cent_coeff * y_n * (hij * hij * hij)
+        a_n = _face_accel(omega2, y_n, has_jet, jet_accel_scale, nozzle_y_m, w_ij)
+        q_n = mob_ij * a_n * (hij * hij * hij)
         if q_n > 0.0:
             net_flux += q_n
             spun += q_n * dx * dt_flux
@@ -309,11 +423,14 @@ def _cell_h_flux_balance(
     if i - 1 >= 0 and wafer_mask[i - 1, j]:
         h_ll = h[i - 2, j] if (i - 2 >= 0 and wafer_mask[i - 2, j]) else h[i - 1, j]
         h_rr = h[i + 1, j] if (i + 1 < n and wafer_mask[i + 1, j]) else hij
+        a_s = _face_accel(omega2, y_s, has_jet, jet_accel_scale, nozzle_y_m, 0.5 * (weights_buf[i - 1, j] + w_ij))
+        mob_s = 0.5 * (mobility[i - 1, j] + mob_ij)
         net_flux -= _interior_face_h_flux(
-            h_ll, h[i - 1, j], hij, h_rr, y_s, cent_coeff, diff_factor, inv_dx
+            h_ll, h[i - 1, j], hij, h_rr, a_s, mob_s, lg, inv_dx
         )
     else:
-        q_s = -cent_coeff * y_s * (hij * hij * hij)
+        a_s = _face_accel(omega2, y_s, has_jet, jet_accel_scale, nozzle_y_m, w_ij)
+        q_s = -mob_ij * a_s * (hij * hij * hij)
         if q_s > 0.0:
             net_flux += q_s
             spun += q_s * dx * dt_flux
@@ -328,14 +445,13 @@ def _advance_film_cfl_kernel(
     h_buf: NDArray[np.float64],
     c_buf: NDArray[np.float64],
     weights_buf: NDArray[np.float64],
+    mobility: NDArray[np.float64],
     x_m: NDArray[np.float64],
     y_m: NDArray[np.float64],
     wafer_mask: NDArray[np.bool_],
     dx: float,
     dt_total: float,
     cfl_max: float,
-    rho: float,
-    mu: float,
     omega: float,
     g_eff: float,
     leveling_coeff: float,
@@ -345,14 +461,17 @@ def _advance_film_cfl_kernel(
     nozzle_x_m: float,
     nozzle_y_m: float,
     sigma_m: float,
+    jet_accel_scale: float,
 ) -> tuple[float, float, float, int]:
     """Advance thin-film PDE by dt_total inside parallel Numba with adaptive CFL."""
     n = h.shape[0]
     cell_area = dx * dx
     inv_dx = 1.0 / dx
-    cent_wave_factor = (rho * omega * omega) / mu
-    cent_coeff = (rho * omega * omega) / (3.0 * mu)
-    diff_factor = leveling_coeff * (rho * g_eff) / (3.0 * mu)
+    half_dx = 0.5 * dx
+    omega2 = omega * omega
+    lg = leveling_coeff * g_eff
+    has_jet = (active_flow > 0.0) and (jet_accel_scale > 0.0)
+    eff_jet_scale = jet_accel_scale if has_jet else 0.0
 
     row_wave_max = np.zeros(n, dtype=np.float64)
     row_diff_max = np.zeros(n, dtype=np.float64)
@@ -392,9 +511,21 @@ def _advance_film_cfl_kernel(
             hij = h[i, j]
             if hij <= _DRY_EPS_M:
                 continue
-            h2 = hij * hij
-            wave = cent_wave_factor * (abs(x_m[i, j]) + abs(y_m[i, j])) * h2
-            diff = diff_factor * h2 * hij
+            w_ij = weights_buf[i, j] if has_jet else 0.0
+            wave, diff = _cell_wave_diff(
+                hij,
+                mobility[i, j],
+                omega2,
+                lg,
+                x_m[i, j],
+                y_m[i, j],
+                half_dx,
+                has_jet,
+                eff_jet_scale,
+                nozzle_x_m,
+                nozzle_y_m,
+                w_ij,
+            )
             if wave > w_row:
                 w_row = wave
             if diff > d_row:
@@ -455,9 +586,20 @@ def _advance_film_cfl_kernel(
                             c[i, j] = c_val
                             hij = h_next
                         if hij > _DRY_EPS_M:
-                            h2 = hij * hij
-                            wave = cent_wave_factor * (abs(x_m[i, j]) + abs(y_m[i, j])) * h2
-                            diff = diff_factor * h2 * hij
+                            wave, diff = _cell_wave_diff(
+                                hij,
+                                mobility[i, j],
+                                omega2,
+                                lg,
+                                x_m[i, j],
+                                y_m[i, j],
+                                half_dx,
+                                has_jet,
+                                eff_jet_scale,
+                                nozzle_x_m,
+                                nozzle_y_m,
+                                w,
+                            )
                             if wave > w_row:
                                 w_row = wave
                             if diff > d_row:
@@ -497,7 +639,24 @@ def _advance_film_cfl_kernel(
                     hij = h[i, j]
                     cij = c[i, j]
                     net_flux, net_c_flux, spill_ij = _cell_flux_balance(
-                        h, c, x_m, y_m, wafer_mask, i, j, n, dx, inv_dx, cent_coeff, diff_factor, dt_flux
+                        h,
+                        c,
+                        mobility,
+                        weights_buf,
+                        x_m,
+                        y_m,
+                        wafer_mask,
+                        i,
+                        j,
+                        n,
+                        dx,
+                        inv_dx,
+                        omega2,
+                        lg,
+                        eff_jet_scale,
+                        nozzle_x_m,
+                        nozzle_y_m,
+                        dt_flux,
                     )
                     spun_i += spill_ij
 
@@ -532,9 +691,21 @@ def _advance_film_cfl_kernel(
                     h[i, j] = h_val
                     c[i, j] = c_buf[i, j]
                     if wafer_mask[i, j] and h_val > _DRY_EPS_M:
-                        h2 = h_val * h_val
-                        wave = cent_wave_factor * (abs(x_m[i, j]) + abs(y_m[i, j])) * h2
-                        diff = diff_factor * h2 * h_val
+                        w_ij = weights_buf[i, j] if has_jet else 0.0
+                        wave, diff = _cell_wave_diff(
+                            h_val,
+                            mobility[i, j],
+                            omega2,
+                            lg,
+                            x_m[i, j],
+                            y_m[i, j],
+                            half_dx,
+                            has_jet,
+                            eff_jet_scale,
+                            nozzle_x_m,
+                            nozzle_y_m,
+                            w_ij,
+                        )
                         if wave > w_row:
                             w_row = wave
                         if diff > d_row:
@@ -567,14 +738,13 @@ def _advance_film_cfl_kernel_serial(
     h_buf: NDArray[np.float64],
     c_buf: NDArray[np.float64],
     weights_buf: NDArray[np.float64],
+    mobility: NDArray[np.float64],
     x_m: NDArray[np.float64],
     y_m: NDArray[np.float64],
     wafer_mask: NDArray[np.bool_],
     dx: float,
     dt_total: float,
     cfl_max: float,
-    rho: float,
-    mu: float,
     omega: float,
     g_eff: float,
     leveling_coeff: float,
@@ -584,15 +754,17 @@ def _advance_film_cfl_kernel_serial(
     nozzle_x_m: float,
     nozzle_y_m: float,
     sigma_m: float,
+    jet_accel_scale: float,
 ) -> tuple[float, float, float, int]:
     """Face-based serial Numba CFL kernel avoiding duplicate interior face work on small grids."""
     n = h.shape[0]
     cell_area = dx * dx
     inv_dx = 1.0 / dx
     half_dx = 0.5 * dx
-    cent_wave_factor = (rho * omega * omega) / mu
-    cent_coeff = (rho * omega * omega) / (3.0 * mu)
-    diff_factor = leveling_coeff * (rho * g_eff) / (3.0 * mu)
+    omega2 = omega * omega
+    lg = leveling_coeff * g_eff
+    has_jet = (active_flow > 0.0) and (jet_accel_scale > 0.0)
+    eff_jet_scale = jet_accel_scale if has_jet else 0.0
 
     total_w = 0.0
     if active_flow > 0.0:
@@ -622,9 +794,21 @@ def _advance_film_cfl_kernel_serial(
             hij = h[i, j]
             if hij <= _DRY_EPS_M:
                 continue
-            h2 = hij * hij
-            wave = cent_wave_factor * (abs(x_m[i, j]) + abs(y_m[i, j])) * h2
-            diff = diff_factor * h2 * hij
+            w_ij = weights_buf[i, j] if has_jet else 0.0
+            wave, diff = _cell_wave_diff(
+                hij,
+                mobility[i, j],
+                omega2,
+                lg,
+                x_m[i, j],
+                y_m[i, j],
+                half_dx,
+                has_jet,
+                eff_jet_scale,
+                nozzle_x_m,
+                nozzle_y_m,
+                w_ij,
+            )
             if wave > wave_max:
                 wave_max = wave
             if diff > diff_max:
@@ -675,9 +859,20 @@ def _advance_film_cfl_kernel_serial(
                             c[i, j] = c_val
                             hij = h_next
                         if hij > _DRY_EPS_M:
-                            h2 = hij * hij
-                            wave = cent_wave_factor * (abs(x_m[i, j]) + abs(y_m[i, j])) * h2
-                            diff = diff_factor * h2 * hij
+                            wave, diff = _cell_wave_diff(
+                                hij,
+                                mobility[i, j],
+                                omega2,
+                                lg,
+                                x_m[i, j],
+                                y_m[i, j],
+                                half_dx,
+                                has_jet,
+                                eff_jet_scale,
+                                nozzle_x_m,
+                                nozzle_y_m,
+                                w,
+                            )
                             if wave > wave_max:
                                 wave_max = wave
                             if diff > diff_max:
@@ -718,11 +913,15 @@ def _advance_film_cfl_kernel_serial(
                         continue
                     hij = h_cur[i, j]
                     cij = c_cur[i, j]
+                    mob_ij = mobility[i, j]
                     x_ij = x_m[i, j]
+                    w_ij = weights_buf[i, j] if has_jet else 0.0
 
                     if j == 0 or not wafer_mask[i, j - 1]:
+                        x_w = x_ij - half_dx
+                        a_w = _face_accel(omega2, x_w, has_jet, eff_jet_scale, nozzle_x_m, w_ij)
                         fw, fcw, spill_w = _rim_outflow_flux(
-                            hij, cij, x_ij - half_dx, -1.0, cent_coeff, dx, dt_flux
+                            hij, cij, a_w, -1.0, mob_ij, dx, dt_flux
                         )
                         h_nxt[i, j] -= dt_over_dx * fw
                         c_nxt[i, j] -= dt_over_dx * fcw
@@ -733,8 +932,10 @@ def _advance_film_cfl_kernel_serial(
                         h_r = h_cur[i, j + 1]
                         h_ll = h_cur[i, j - 1] if (j - 1 >= 0 and wafer_mask[i, j - 1]) else hij
                         h_rr = h_cur[i, j + 2] if (j + 2 < n and wafer_mask[i, j + 2]) else h_r
+                        a_e = _face_accel(omega2, x_e, has_jet, eff_jet_scale, nozzle_x_m, 0.5 * (w_ij + weights_buf[i, j + 1]))
+                        mob_e = 0.5 * (mob_ij + mobility[i, j + 1])
                         fe, fce = _interior_face_flux(
-                            h_ll, hij, h_r, h_rr, cij, c_cur[i, j + 1], x_e, cent_coeff, diff_factor, inv_dx
+                            h_ll, hij, h_r, h_rr, cij, c_cur[i, j + 1], a_e, mob_e, lg, inv_dx
                         )
                         df = dt_over_dx * fe
                         dfc = dt_over_dx * fce
@@ -743,8 +944,9 @@ def _advance_film_cfl_kernel_serial(
                         c_nxt[i, j] -= dfc
                         c_nxt[i, j + 1] += dfc
                     else:
+                        a_e = _face_accel(omega2, x_e, has_jet, eff_jet_scale, nozzle_x_m, w_ij)
                         fe, fce, spill_e = _rim_outflow_flux(
-                            hij, cij, x_e, 1.0, cent_coeff, dx, dt_flux
+                            hij, cij, a_e, 1.0, mob_ij, dx, dt_flux
                         )
                         h_nxt[i, j] -= dt_over_dx * fe
                         c_nxt[i, j] -= dt_over_dx * fce
@@ -757,11 +959,15 @@ def _advance_film_cfl_kernel_serial(
                         continue
                     hij = h_cur[i, j]
                     cij = c_cur[i, j]
+                    mob_ij = mobility[i, j]
                     y_ij = y_m[i, j]
+                    w_ij = weights_buf[i, j] if has_jet else 0.0
 
                     if i == 0 or not wafer_mask[i - 1, j]:
+                        y_s = y_ij - half_dx
+                        a_s = _face_accel(omega2, y_s, has_jet, eff_jet_scale, nozzle_y_m, w_ij)
                         fs, fcs, spill_s = _rim_outflow_flux(
-                            hij, cij, y_ij - half_dx, -1.0, cent_coeff, dx, dt_flux
+                            hij, cij, a_s, -1.0, mob_ij, dx, dt_flux
                         )
                         h_nxt[i, j] -= dt_over_dx * fs
                         c_nxt[i, j] -= dt_over_dx * fcs
@@ -772,8 +978,10 @@ def _advance_film_cfl_kernel_serial(
                         h_u = h_cur[i + 1, j]
                         h_ll = h_cur[i - 1, j] if (i - 1 >= 0 and wafer_mask[i - 1, j]) else hij
                         h_rr = h_cur[i + 2, j] if (i + 2 < n and wafer_mask[i + 2, j]) else h_u
+                        a_n = _face_accel(omega2, y_n, has_jet, eff_jet_scale, nozzle_y_m, 0.5 * (w_ij + weights_buf[i + 1, j]))
+                        mob_n = 0.5 * (mob_ij + mobility[i + 1, j])
                         fn, fcn = _interior_face_flux(
-                            h_ll, hij, h_u, h_rr, cij, c_cur[i + 1, j], y_n, cent_coeff, diff_factor, inv_dx
+                            h_ll, hij, h_u, h_rr, cij, c_cur[i + 1, j], a_n, mob_n, lg, inv_dx
                         )
                         df = dt_over_dx * fn
                         dfc = dt_over_dx * fcn
@@ -782,8 +990,9 @@ def _advance_film_cfl_kernel_serial(
                         c_nxt[i, j] -= dfc
                         c_nxt[i + 1, j] += dfc
                     else:
+                        a_n = _face_accel(omega2, y_n, has_jet, eff_jet_scale, nozzle_y_m, w_ij)
                         fn, fcn, spill_n = _rim_outflow_flux(
-                            hij, cij, y_n, 1.0, cent_coeff, dx, dt_flux
+                            hij, cij, a_n, 1.0, mob_ij, dx, dt_flux
                         )
                         h_nxt[i, j] -= dt_over_dx * fn
                         c_nxt[i, j] -= dt_over_dx * fcn
@@ -815,9 +1024,21 @@ def _advance_film_cfl_kernel_serial(
                         c_nxt[i, j] = 0.0
 
                     if h_final > _DRY_EPS_M:
-                        h2 = h_final * h_final
-                        wave = cent_wave_factor * (abs(x_m[i, j]) + abs(y_m[i, j])) * h2
-                        diff = diff_factor * h2 * h_final
+                        w_ij = weights_buf[i, j] if has_jet else 0.0
+                        wave, diff = _cell_wave_diff(
+                            h_final,
+                            mobility[i, j],
+                            omega2,
+                            lg,
+                            x_m[i, j],
+                            y_m[i, j],
+                            half_dx,
+                            has_jet,
+                            eff_jet_scale,
+                            nozzle_x_m,
+                            nozzle_y_m,
+                            w_ij,
+                        )
                         if wave > wave_max:
                             wave_max = wave
                         if diff > diff_max:
@@ -845,14 +1066,13 @@ def _advance_film_h_only_cfl_kernel_serial(
     h: NDArray[np.float64],
     h_buf: NDArray[np.float64],
     weights_buf: NDArray[np.float64],
+    mobility: NDArray[np.float64],
     x_m: NDArray[np.float64],
     y_m: NDArray[np.float64],
     wafer_mask: NDArray[np.bool_],
     dx: float,
     dt_total: float,
     cfl_max: float,
-    rho: float,
-    mu: float,
     omega: float,
     g_eff: float,
     leveling_coeff: float,
@@ -861,15 +1081,17 @@ def _advance_film_h_only_cfl_kernel_serial(
     nozzle_x_m: float,
     nozzle_y_m: float,
     sigma_m: float,
+    jet_accel_scale: float,
 ) -> tuple[float, float, float, int]:
     """Height-only face-based serial Numba CFL kernel for fast preview (identical h physics)."""
     n = h.shape[0]
     cell_area = dx * dx
     inv_dx = 1.0 / dx
     half_dx = 0.5 * dx
-    cent_wave_factor = (rho * omega * omega) / mu
-    cent_coeff = (rho * omega * omega) / (3.0 * mu)
-    diff_factor = leveling_coeff * (rho * g_eff) / (3.0 * mu)
+    omega2 = omega * omega
+    lg = leveling_coeff * g_eff
+    has_jet = (active_flow > 0.0) and (jet_accel_scale > 0.0)
+    eff_jet_scale = jet_accel_scale if has_jet else 0.0
 
     total_w = 0.0
     if active_flow > 0.0:
@@ -899,9 +1121,21 @@ def _advance_film_h_only_cfl_kernel_serial(
             hij = h[i, j]
             if hij <= _DRY_EPS_M:
                 continue
-            h2 = hij * hij
-            wave = cent_wave_factor * (abs(x_m[i, j]) + abs(y_m[i, j])) * h2
-            diff = diff_factor * h2 * hij
+            w_ij = weights_buf[i, j] if has_jet else 0.0
+            wave, diff = _cell_wave_diff(
+                hij,
+                mobility[i, j],
+                omega2,
+                lg,
+                x_m[i, j],
+                y_m[i, j],
+                half_dx,
+                has_jet,
+                eff_jet_scale,
+                nozzle_x_m,
+                nozzle_y_m,
+                w_ij,
+            )
             if wave > wave_max:
                 wave_max = wave
             if diff > diff_max:
@@ -944,9 +1178,20 @@ def _advance_film_h_only_cfl_kernel_serial(
                             hij += dh_total * (w * inv_total_w)
                             h[i, j] = hij
                         if hij > _DRY_EPS_M:
-                            h2 = hij * hij
-                            wave = cent_wave_factor * (abs(x_m[i, j]) + abs(y_m[i, j])) * h2
-                            diff = diff_factor * h2 * hij
+                            wave, diff = _cell_wave_diff(
+                                hij,
+                                mobility[i, j],
+                                omega2,
+                                lg,
+                                x_m[i, j],
+                                y_m[i, j],
+                                half_dx,
+                                has_jet,
+                                eff_jet_scale,
+                                nozzle_x_m,
+                                nozzle_y_m,
+                                w,
+                            )
                             if wave > wave_max:
                                 wave_max = wave
                             if diff > diff_max:
@@ -976,10 +1221,14 @@ def _advance_film_h_only_cfl_kernel_serial(
                     if not wafer_mask[i, j]:
                         continue
                     hij = h_cur[i, j]
+                    mob_ij = mobility[i, j]
                     x_ij = x_m[i, j]
+                    w_ij = weights_buf[i, j] if has_jet else 0.0
 
                     if j == 0 or not wafer_mask[i, j - 1]:
-                        q_w = -cent_coeff * (x_ij - half_dx) * (hij * hij * hij)
+                        x_w = x_ij - half_dx
+                        a_w = _face_accel(omega2, x_w, has_jet, eff_jet_scale, nozzle_x_m, w_ij)
+                        q_w = -mob_ij * a_w * (hij * hij * hij)
                         if q_w > 0.0:
                             h_nxt[i, j] -= dt_over_dx * q_w
                             spun_off_total += q_w * dx * dt_flux
@@ -989,14 +1238,17 @@ def _advance_film_h_only_cfl_kernel_serial(
                         h_r = h_cur[i, j + 1]
                         h_ll = h_cur[i, j - 1] if (j - 1 >= 0 and wafer_mask[i, j - 1]) else hij
                         h_rr = h_cur[i, j + 2] if (j + 2 < n and wafer_mask[i, j + 2]) else h_r
+                        a_e = _face_accel(omega2, x_e, has_jet, eff_jet_scale, nozzle_x_m, 0.5 * (w_ij + weights_buf[i, j + 1]))
+                        mob_e = 0.5 * (mob_ij + mobility[i, j + 1])
                         fe = _interior_face_h_flux(
-                            h_ll, hij, h_r, h_rr, x_e, cent_coeff, diff_factor, inv_dx
+                            h_ll, hij, h_r, h_rr, a_e, mob_e, lg, inv_dx
                         )
                         df = dt_over_dx * fe
                         h_nxt[i, j] -= df
                         h_nxt[i, j + 1] += df
                     else:
-                        q_e = cent_coeff * x_e * (hij * hij * hij)
+                        a_e = _face_accel(omega2, x_e, has_jet, eff_jet_scale, nozzle_x_m, w_ij)
+                        q_e = mob_ij * a_e * (hij * hij * hij)
                         if q_e > 0.0:
                             h_nxt[i, j] -= dt_over_dx * q_e
                             spun_off_total += q_e * dx * dt_flux
@@ -1006,10 +1258,14 @@ def _advance_film_h_only_cfl_kernel_serial(
                     if not wafer_mask[i, j]:
                         continue
                     hij = h_cur[i, j]
+                    mob_ij = mobility[i, j]
                     y_ij = y_m[i, j]
+                    w_ij = weights_buf[i, j] if has_jet else 0.0
 
                     if i == 0 or not wafer_mask[i - 1, j]:
-                        q_s = -cent_coeff * (y_ij - half_dx) * (hij * hij * hij)
+                        y_s = y_ij - half_dx
+                        a_s = _face_accel(omega2, y_s, has_jet, eff_jet_scale, nozzle_y_m, w_ij)
+                        q_s = -mob_ij * a_s * (hij * hij * hij)
                         if q_s > 0.0:
                             h_nxt[i, j] -= dt_over_dx * q_s
                             spun_off_total += q_s * dx * dt_flux
@@ -1019,14 +1275,17 @@ def _advance_film_h_only_cfl_kernel_serial(
                         h_u = h_cur[i + 1, j]
                         h_ll = h_cur[i - 1, j] if (i - 1 >= 0 and wafer_mask[i - 1, j]) else hij
                         h_rr = h_cur[i + 2, j] if (i + 2 < n and wafer_mask[i + 2, j]) else h_u
+                        a_n = _face_accel(omega2, y_n, has_jet, eff_jet_scale, nozzle_y_m, 0.5 * (w_ij + weights_buf[i + 1, j]))
+                        mob_n = 0.5 * (mob_ij + mobility[i + 1, j])
                         fn = _interior_face_h_flux(
-                            h_ll, hij, h_u, h_rr, y_n, cent_coeff, diff_factor, inv_dx
+                            h_ll, hij, h_u, h_rr, a_n, mob_n, lg, inv_dx
                         )
                         df = dt_over_dx * fn
                         h_nxt[i, j] -= df
                         h_nxt[i + 1, j] += df
                     else:
-                        q_n = cent_coeff * y_n * (hij * hij * hij)
+                        a_n = _face_accel(omega2, y_n, has_jet, eff_jet_scale, nozzle_y_m, w_ij)
+                        q_n = mob_ij * a_n * (hij * hij * hij)
                         if q_n > 0.0:
                             h_nxt[i, j] -= dt_over_dx * q_n
                             spun_off_total += q_n * dx * dt_flux
@@ -1046,9 +1305,21 @@ def _advance_film_h_only_cfl_kernel_serial(
                     h_nxt[i, j] = h_final
 
                     if h_final > _DRY_EPS_M:
-                        h2 = h_final * h_final
-                        wave = cent_wave_factor * (abs(x_m[i, j]) + abs(y_m[i, j])) * h2
-                        diff = diff_factor * h2 * h_final
+                        w_ij = weights_buf[i, j] if has_jet else 0.0
+                        wave, diff = _cell_wave_diff(
+                            h_final,
+                            mobility[i, j],
+                            omega2,
+                            lg,
+                            x_m[i, j],
+                            y_m[i, j],
+                            half_dx,
+                            has_jet,
+                            eff_jet_scale,
+                            nozzle_x_m,
+                            nozzle_y_m,
+                            w_ij,
+                        )
                         if wave > wave_max:
                             wave_max = wave
                         if diff > diff_max:
@@ -1074,14 +1345,13 @@ def _advance_film_h_only_cfl_kernel(
     h: NDArray[np.float64],
     h_buf: NDArray[np.float64],
     weights_buf: NDArray[np.float64],
+    mobility: NDArray[np.float64],
     x_m: NDArray[np.float64],
     y_m: NDArray[np.float64],
     wafer_mask: NDArray[np.bool_],
     dx: float,
     dt_total: float,
     cfl_max: float,
-    rho: float,
-    mu: float,
     omega: float,
     g_eff: float,
     leveling_coeff: float,
@@ -1090,14 +1360,17 @@ def _advance_film_h_only_cfl_kernel(
     nozzle_x_m: float,
     nozzle_y_m: float,
     sigma_m: float,
+    jet_accel_scale: float,
 ) -> tuple[float, float, float, int]:
     """Advance height-only thin-film PDE by dt_total in parallel Numba with adaptive CFL."""
     n = h.shape[0]
     cell_area = dx * dx
     inv_dx = 1.0 / dx
-    cent_wave_factor = (rho * omega * omega) / mu
-    cent_coeff = (rho * omega * omega) / (3.0 * mu)
-    diff_factor = leveling_coeff * (rho * g_eff) / (3.0 * mu)
+    half_dx = 0.5 * dx
+    omega2 = omega * omega
+    lg = leveling_coeff * g_eff
+    has_jet = (active_flow > 0.0) and (jet_accel_scale > 0.0)
+    eff_jet_scale = jet_accel_scale if has_jet else 0.0
 
     row_wave_max = np.zeros(n, dtype=np.float64)
     row_diff_max = np.zeros(n, dtype=np.float64)
@@ -1137,9 +1410,21 @@ def _advance_film_h_only_cfl_kernel(
             hij = h[i, j]
             if hij <= _DRY_EPS_M:
                 continue
-            h2 = hij * hij
-            wave = cent_wave_factor * (abs(x_m[i, j]) + abs(y_m[i, j])) * h2
-            diff = diff_factor * h2 * hij
+            w_ij = weights_buf[i, j] if has_jet else 0.0
+            wave, diff = _cell_wave_diff(
+                hij,
+                mobility[i, j],
+                omega2,
+                lg,
+                x_m[i, j],
+                y_m[i, j],
+                half_dx,
+                has_jet,
+                eff_jet_scale,
+                nozzle_x_m,
+                nozzle_y_m,
+                w_ij,
+            )
             if wave > w_row:
                 w_row = wave
             if diff > d_row:
@@ -1192,9 +1477,20 @@ def _advance_film_h_only_cfl_kernel(
                             hij += dh_total * (w * inv_total_w)
                             h[i, j] = hij
                         if hij > _DRY_EPS_M:
-                            h2 = hij * hij
-                            wave = cent_wave_factor * (abs(x_m[i, j]) + abs(y_m[i, j])) * h2
-                            diff = diff_factor * h2 * hij
+                            wave, diff = _cell_wave_diff(
+                                hij,
+                                mobility[i, j],
+                                omega2,
+                                lg,
+                                x_m[i, j],
+                                y_m[i, j],
+                                half_dx,
+                                has_jet,
+                                eff_jet_scale,
+                                nozzle_x_m,
+                                nozzle_y_m,
+                                w,
+                            )
                             if wave > w_row:
                                 w_row = wave
                             if diff > d_row:
@@ -1237,7 +1533,23 @@ def _advance_film_h_only_cfl_kernel(
 
                     hij = h_cur[i, j]
                     net_flux, spill_ij = _cell_h_flux_balance(
-                        h_cur, x_m, y_m, wafer_mask, i, j, n, dx, inv_dx, cent_coeff, diff_factor, dt_flux
+                        h_cur,
+                        mobility,
+                        weights_buf,
+                        x_m,
+                        y_m,
+                        wafer_mask,
+                        i,
+                        j,
+                        n,
+                        dx,
+                        inv_dx,
+                        omega2,
+                        lg,
+                        eff_jet_scale,
+                        nozzle_x_m,
+                        nozzle_y_m,
+                        dt_flux,
                     )
                     spun_i += spill_ij
 
@@ -1251,9 +1563,21 @@ def _advance_film_h_only_cfl_kernel(
                     h_nxt[i, j] = h_final
 
                     if h_final > _DRY_EPS_M:
-                        h2 = h_final * h_final
-                        wave = cent_wave_factor * (abs(x_m[i, j]) + abs(y_m[i, j])) * h2
-                        diff = diff_factor * h2 * h_final
+                        w_ij = weights_buf[i, j] if has_jet else 0.0
+                        wave, diff = _cell_wave_diff(
+                            h_final,
+                            mobility[i, j],
+                            omega2,
+                            lg,
+                            x_m[i, j],
+                            y_m[i, j],
+                            half_dx,
+                            has_jet,
+                            eff_jet_scale,
+                            nozzle_x_m,
+                            nozzle_y_m,
+                            w_ij,
+                        )
                         if wave > w_row:
                             w_row = wave
                         if diff > d_row:
@@ -1295,12 +1619,12 @@ def _compute_derived_fields_kernel(
     ux: NDArray[np.float64],
     uy: NDArray[np.float64],
     tau_w: NDArray[np.float64],
+    mobility: NDArray[np.float64],
     x_m: NDArray[np.float64],
     y_m: NDArray[np.float64],
     wafer_mask: NDArray[np.bool_],
     dx: float,
     rho: float,
-    mu: float,
     omega: float,
     g_eff: float,
     leveling_coeff: float,
@@ -1308,7 +1632,6 @@ def _compute_derived_fields_kernel(
     n = h.shape[0]
     inv_2dx = 1.0 / (2.0 * dx)
     inv_dx = 1.0 / dx
-    inv_3mu = 1.0 / (3.0 * mu)
     omega2 = omega * omega
     lg = leveling_coeff * g_eff
 
@@ -1352,15 +1675,97 @@ def _compute_derived_fields_kernel(
             ax = omega2 * x_m[i, j] - lg * dh_dx
             ay = omega2 * y_m[i, j] - lg * dh_dy
 
-            vel_factor = rho * (hij * hij) * inv_3mu
+            vel_factor = mobility[i, j] * (hij * hij)
             ux[i, j] = vel_factor * ax
             uy[i, j] = vel_factor * ay
             tau_w[i, j] = rho * hij * math.hypot(ax, ay)
 
 
+@njit(cache=_NUMBA_CACHE, nogil=True)  # type: ignore[untyped-decorator]
+def _update_thermal_and_viscosity_kernel(
+    h: NDArray[np.float64],
+    t_film_k: NDArray[np.float64],
+    mobility: NDArray[np.float64],
+    x_m: NDArray[np.float64],
+    y_m: NDArray[np.float64],
+    wafer_mask: NDArray[np.bool_],
+    wafer_radius_m: float,
+    dt_s: float,
+    rho: float,
+    mu_base: float,
+    b_mu: float,
+    auto_temp_scaling: bool,
+    t_f: float,
+    t_amb: float,
+    cp: float,
+    v_air: float,
+    omega: float,
+    active_flow: float,
+    nozzle_x_m: float,
+    nozzle_y_m: float,
+    initialized: bool,
+) -> None:
+    """Update local film temperature T_film(x, y) and local advection mobility rho/(3*mu(T_film))."""
+    n = h.shape[0]
+    h_eff = _THERMAL_H0_W_M2K * (
+        1.0 + _THERMAL_AIRFLOW_COEFF * v_air + _THERMAL_OMEGA_COEFF * math.sqrt(abs(omega))
+    )
+
+    inv_u_char = 0.0
+    delta_t_f = t_f - t_amb
+    if active_flow > 0.0:
+        h_sum = 0.0
+        n_wet = 0
+        for i in range(n):
+            for j in range(n):
+                if wafer_mask[i, j] and h[i, j] > _DRY_EPS_M:
+                    h_sum += h[i, j]
+                    n_wet += 1
+        h_mean = (h_sum / n_wet) if n_wet > 0 else _THERMAL_H_MEAN_FLOOR_M
+        if h_mean < _THERMAL_H_MEAN_FLOOR_M:
+            h_mean = _THERMAL_H_MEAN_FLOOR_M
+        u_char = active_flow / (2.0 * math.pi * wafer_radius_m * h_mean)
+        if u_char < _THERMAL_U_CHAR_MIN_M_S:
+            u_char = _THERMAL_U_CHAR_MIN_M_S
+        inv_u_char = 1.0 / u_char
+
+    for i in range(n):
+        for j in range(n):
+            if not wafer_mask[i, j]:
+                t_film_k[i, j] = t_amb
+                mobility[i, j] = 0.0
+                continue
+            hij = h[i, j]
+            if hij > _DRY_EPS_M:
+                h_th = hij if hij > _THERMAL_H_MIN_M else _THERMAL_H_MIN_M
+                tau_th = (rho * cp * h_th) / h_eff
+                if active_flow > 0.0:
+                    d = math.hypot(x_m[i, j] - nozzle_x_m, y_m[i, j] - nozzle_y_m)
+                    t_loc = t_amb + delta_t_f * math.exp(-(d * inv_u_char) / tau_th)
+                else:
+                    t_cur = t_film_k[i, j] if initialized else t_f
+                    if dt_s > 0.0:
+                        t_loc = t_amb + (t_cur - t_amb) * math.exp(-dt_s / tau_th)
+                    else:
+                        t_loc = t_cur
+            else:
+                t_loc = t_amb
+            t_film_k[i, j] = t_loc
+            mobility[i, j] = _local_mobility(rho, mu_base, b_mu, auto_temp_scaling, t_loc)
+
+
+def effective_surface_tension_n_m(fluid_si: FluidPropertiesSI) -> float:
+    """Return surface tension (N/m), applying linear Eotvos thermal scaling when enabled."""
+    sigma = float(fluid_si.surface_tension_n_m)
+    if not fluid_si.auto_temp_scaling:
+        return max(0.0, sigma)
+    slope_n_m_k = EOTVOS_DSIGMA_DT_MN_M_K[fluid_si.solvent_type] * 1.0e-3
+    return max(0.0, sigma - slope_n_m_k * (float(fluid_si.temperature_k) - REF_TEMP_K))
+
+
 def _effective_leveling_gravity(fluid_si: FluidPropertiesSI) -> float:
     """Combine hydrostatic gravity and effective capillary pressure spreading."""
-    capillary_term = fluid_si.surface_tension_n_m / (
+    capillary_term = effective_surface_tension_n_m(fluid_si) / (
         fluid_si.density_kg_m3 * _CAPILLARY_LENGTH_M * _CAPILLARY_LENGTH_M
     )
     return _GRAVITY_M_S2 + capillary_term
@@ -1375,43 +1780,65 @@ def effective_viscosity_pa_s(fluid_si: FluidPropertiesSI) -> float:
     return mu * math.exp(b_mu * (1.0 / fluid_si.temperature_k - 1.0 / REF_TEMP_K))
 
 
+def _nozzle_jet_accel_scale(
+    active_flow: float, nozzle_radius_m: float, sigma_m: float
+) -> float:
+    """Return radial wall-jet acceleration scale (1/s^2) inside the nozzle footprint."""
+    if active_flow <= 0.0 or nozzle_radius_m <= 0.0 or sigma_m <= 0.0:
+        return 0.0
+    v_jet = active_flow / (math.pi * nozzle_radius_m * nozzle_radius_m)
+    return _NOZZLE_WALL_JET_COEFF * (v_jet * v_jet) / (2.0 * sigma_m * sigma_m)
+
+
 def effective_evaporation_rate_m_s(
     fluid_si: FluidPropertiesSI,
     omega_rad_s: float,
     rpm_evap_coeff: float,
     env_si: EnvironmentPropertiesSI | None = None,
 ) -> float:
-    """Return convective evaporation rate (m/s) with thermal, aqueous RH%, airflow, and sqrt(|omega|)."""
+    """Return convective evaporation rate (m/s) via vapor-pressure driving force, airflow, and sqrt(|omega|)."""
     evap = float(fluid_si.evaporation_rate_m_s)
     if evap <= 0.0:
         return 0.0
-    if fluid_si.auto_temp_scaling:
-        b_vap = CLAUSIUS_B_VAP_K[fluid_si.solvent_type]
-        evap *= math.exp(b_vap * (1.0 / REF_TEMP_K - 1.0 / fluid_si.temperature_k))
-    v_air = 0.0
-    if env_si is not None:
-        evap *= math.exp(_AMBIENT_TEMP_B_K * (1.0 / REF_TEMP_K - 1.0 / env_si.ambient_temp_k))
-        if fluid_si.solvent_type == "aqueous":
-            rh_denom = 1.0 - REF_HUMIDITY_PCT / 100.0
-            rh_factor = max(0.0, (1.0 - env_si.relative_humidity_frac) / rh_denom)
-            evap *= rh_factor
-        v_air = max(0.0, float(env_si.exhaust_airflow_m_s))
+    v_air = max(0.0, float(env_si.exhaust_airflow_m_s)) if env_si is not None else 0.0
+    driving = vapor_pressure_driving_factor(
+        fluid_si.solvent_type,
+        fluid_si.temperature_k,
+        fluid_si.auto_temp_scaling,
+        ambient_temp_k=env_si.ambient_temp_k if env_si is not None else None,
+        relative_humidity_frac=env_si.relative_humidity_frac if env_si is not None else None,
+    )
     conv_factor = (
         1.0
         + float(rpm_evap_coeff) * math.sqrt(abs(float(omega_rad_s)))
         + _AIRFLOW_EVAP_COEFF * v_air
     )
-    return max(0.0, evap * conv_factor)
+    return max(0.0, evap * driving * conv_factor)
+
+
+def derive_effective_contact_angle_rad(
+    wafer_si: WaferGeometrySI, fluid_si: FluidPropertiesSI | None = None
+) -> float:
+    """Derive effective contact angle (rad) from Water Contact Angle via Girifalco-Good."""
+    if fluid_si is None:
+        return wafer_si.contact_angle_rad
+    sigma = effective_surface_tension_n_m(fluid_si)
+    if sigma <= 0.0:
+        return 0.0
+    cos_w = math.cos(wafer_si.contact_angle_rad)
+    cos_eff = (1.0 + cos_w) * math.sqrt(_DEFAULT_DIW_SIGMA_N_M / sigma) - 1.0
+    return math.acos(max(-1.0, min(1.0, cos_eff)))
 
 
 def derive_critical_dewetting_thickness_m(
     wafer_si: WaferGeometrySI, fluid_si: FluidPropertiesSI | None = None
 ) -> float:
-    """Derive baseline h_crit (m) from wafer contact angle and capillary length."""
-    sigma = fluid_si.surface_tension_n_m if fluid_si is not None else _DEFAULT_DIW_SIGMA_N_M
+    """Derive baseline h_crit (m) from effective contact angle and capillary length."""
+    sigma = effective_surface_tension_n_m(fluid_si) if fluid_si is not None else _DEFAULT_DIW_SIGMA_N_M
     rho = fluid_si.density_kg_m3 if fluid_si is not None else _DEFAULT_DIW_RHO_KG_M3
     l_cap = math.sqrt(max(0.0, sigma) / (max(1.0, rho) * _GRAVITY_M_S2))
-    sin_half = math.sqrt(max(0.0, 1.0 - math.cos(wafer_si.contact_angle_rad)))
+    theta_eff = derive_effective_contact_angle_rad(wafer_si, fluid_si)
+    sin_half = math.sqrt(max(0.0, 1.0 - math.cos(theta_eff)))
     return max(_MIN_H_CRIT_M, _WETTING_H_REF_M * l_cap * sin_half)
 
 
@@ -1521,6 +1948,11 @@ class ContinuumFilmSolver:
         self.ux: NDArray[np.float64] = np.zeros((n, n), dtype=np.float64)
         self.uy: NDArray[np.float64] = np.zeros((n, n), dtype=np.float64)
         self.tau_w: NDArray[np.float64] = np.zeros((n, n), dtype=np.float64)
+        t_amb = environment_si.ambient_temp_k if environment_si is not None else REF_TEMP_K
+        self.t_film_k: NDArray[np.float64] = np.full((n, n), t_amb, dtype=np.float64)
+        self._mobility: NDArray[np.float64] = np.zeros((n, n), dtype=np.float64)
+        self._t_film_initialized: bool = False
+        self._isothermal_uniform: bool = False
 
         self.initial_volume_m3: float = float(np.sum(self.h) * grid.cell_area_m2)
         self.injected_volume_m3: float = 0.0
@@ -1533,21 +1965,74 @@ class ContinuumFilmSolver:
         """Current integrated liquid volume on the wafer (m^3)."""
         return float(np.sum(self.h[self.grid.wafer_mask]) * self.grid.cell_area_m2)
 
+    def _update_thermal_and_viscosity(
+        self,
+        dt_s: float,
+        omega_rad_s: float,
+        fluid_si: FluidPropertiesSI,
+        active_flow: float,
+        nx: float,
+        ny: float,
+    ) -> None:
+        t_amb = self.environment_si.ambient_temp_k if self.environment_si is not None else REF_TEMP_K
+        is_isothermal = abs(fluid_si.temperature_k - t_amb) <= 1.0e-9
+        if (
+            self._t_film_initialized
+            and is_isothermal
+            and self._isothermal_uniform
+            and self._last_fluid_si is fluid_si
+        ):
+            return
+        v_air = (
+            max(0.0, float(self.environment_si.exhaust_airflow_m_s))
+            if self.environment_si is not None
+            else 0.0
+        )
+        b_mu = ANDRADE_B_MU_K[fluid_si.solvent_type]
+        cp = _CP_J_KG_K[fluid_si.solvent_type]
+        _update_thermal_and_viscosity_kernel(
+            self.h,
+            self.t_film_k,
+            self._mobility,
+            self.grid.x_m,
+            self.grid.y_m,
+            self.grid.wafer_mask,
+            self.grid.wafer_radius_m,
+            dt_s,
+            fluid_si.density_kg_m3,
+            fluid_si.viscosity_pa_s,
+            b_mu,
+            fluid_si.auto_temp_scaling,
+            fluid_si.temperature_k,
+            t_amb,
+            cp,
+            v_air,
+            float(omega_rad_s),
+            active_flow,
+            nx,
+            ny,
+            self._t_film_initialized,
+        )
+        was_initialized = self._t_film_initialized
+        self._t_film_initialized = True
+        self._isothermal_uniform = is_isothermal and (self._isothermal_uniform or not was_initialized)
+
     def update_derived_fields(self, omega_rad_s: float, fluid_si: FluidPropertiesSI) -> None:
         """Recompute depth-averaged velocity (ux, uy) and wall shear stress tau_w."""
+        if (not self._t_film_initialized) or (self._last_fluid_si is not fluid_si):
+            self._update_thermal_and_viscosity(0.0, omega_rad_s, fluid_si, 0.0, 0.0, 0.0)
         self._last_fluid_si = fluid_si
-        mu_eff = effective_viscosity_pa_s(fluid_si)
         _compute_derived_fields_kernel(
             self.h,
             self.ux,
             self.uy,
             self.tau_w,
+            self._mobility,
             self.grid.x_m,
             self.grid.y_m,
             self.grid.wafer_mask,
             self.grid.dx_m,
             fluid_si.density_kg_m3,
-            mu_eff,
             float(omega_rad_s),
             _effective_leveling_gravity(fluid_si),
             self.cfg_si.leveling_coeff,
@@ -1568,8 +2053,6 @@ class ContinuumFilmSolver:
         if dt_s <= 0.0:
             return
 
-        self._last_fluid_si = fluid_si
-        mu_eff = effective_viscosity_pa_s(fluid_si)
         eff_evap = effective_evaporation_rate_m_s(
             fluid_si,
             omega_rad_s=omega_rad_s,
@@ -1584,6 +2067,21 @@ class ContinuumFilmSolver:
             if (flow_rate_m3_s > 0.0 and nozzle_pos_wafer_m is not None)
             else 0.0
         )
+        nozzle_radius_m = (
+            self.machine_si.nozzle_radius_m
+            if self.machine_si is not None
+            else _DEFAULT_NOZZLE_RADIUS_M
+        )
+        jet_accel_scale = _nozzle_jet_accel_scale(active_flow, nozzle_radius_m, sigma_m)
+
+        self._update_thermal_and_viscosity(
+            0.0 if active_flow > 0.0 else float(dt_s),
+            omega_rad_s,
+            fluid_si,
+            active_flow,
+            nx,
+            ny,
+        )
 
         g_eff = _effective_leveling_gravity(fluid_si)
         if not track_chemistry:
@@ -1596,14 +2094,13 @@ class ContinuumFilmSolver:
                 self.h,
                 self._h_buf,
                 self._weights_buf,
+                self._mobility,
                 self.grid.x_m,
                 self.grid.y_m,
                 self.grid.wafer_mask,
                 self.grid.dx_m,
                 float(dt_s),
                 self.cfg_si.cfl_max,
-                fluid_si.density_kg_m3,
-                mu_eff,
                 float(omega_rad_s),
                 g_eff,
                 self.cfg_si.leveling_coeff,
@@ -1612,6 +2109,7 @@ class ContinuumFilmSolver:
                 nx,
                 ny,
                 sigma_m,
+                jet_accel_scale,
             )
         else:
             kernel = (
@@ -1625,14 +2123,13 @@ class ContinuumFilmSolver:
                 self._h_buf,
                 self._c_buf,
                 self._weights_buf,
+                self._mobility,
                 self.grid.x_m,
                 self.grid.y_m,
                 self.grid.wafer_mask,
                 self.grid.dx_m,
                 float(dt_s),
                 self.cfg_si.cfl_max,
-                fluid_si.density_kg_m3,
-                mu_eff,
                 float(omega_rad_s),
                 g_eff,
                 self.cfg_si.leveling_coeff,
@@ -1642,11 +2139,17 @@ class ContinuumFilmSolver:
                 nx,
                 ny,
                 sigma_m,
+                jet_accel_scale,
             )
         self.injected_volume_m3 += inj_vol
         self.spun_off_volume_m3 += spun_vol
         self.evaporated_volume_m3 += evap_vol
         self.substeps_taken += steps
+
+        t_amb = self.environment_si.ambient_temp_k if self.environment_si is not None else REF_TEMP_K
+        if active_flow > 0.0 and abs(fluid_si.temperature_k - t_amb) > 1.0e-9:
+            self._update_thermal_and_viscosity(0.0, omega_rad_s, fluid_si, active_flow, nx, ny)
+        self._last_fluid_si = fluid_si
 
         if update_derived:
             self.update_derived_fields(omega_rad_s=omega_rad_s, fluid_si=fluid_si)
@@ -1670,4 +2173,5 @@ class ContinuumFilmSolver:
             wet_mask=wet_mask,
             wet_coverage_pct=wet_pct,
             remaining_volume_m3=self.remaining_volume_m3,
+            t_film_k=self.t_film_k,
         )
