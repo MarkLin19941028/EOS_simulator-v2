@@ -210,6 +210,7 @@ def _etching_figure_2d(
             ),
             vmax=vmax_global,
             nozzle_pos_wafer_mm=kf.nozzle_pos_wafer_mm,
+            side_nozzle_pos_wafer_mm=kf.side_nozzle_pos_wafer_mm,
             edge_exclusion_mm=result.edge_exclusion_mm,
         )
     return build_etching_heatmap_figure(
@@ -278,6 +279,7 @@ def _pre_figure_2d(
             ),
             vmax_dose=vmax_dose,
             nozzle_pos_wafer_mm=kf.nozzle_pos_wafer_mm,
+            side_nozzle_pos_wafer_mm=kf.side_nozzle_pos_wafer_mm,
             edge_exclusion_mm=result.edge_exclusion_mm,
         )
     return build_pre_defect_map_figure(
@@ -346,6 +348,7 @@ def _charging_figure_2d(
             ),
             vmax_abs_v=vmax_global,
             nozzle_pos_wafer_mm=kf.nozzle_pos_wafer_mm,
+            side_nozzle_pos_wafer_mm=kf.side_nozzle_pos_wafer_mm,
             edge_exclusion_mm=result.edge_exclusion_mm,
         )
     return build_charging_heatmap_figure(

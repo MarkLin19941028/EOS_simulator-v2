@@ -30,6 +30,31 @@ _PALETTE = (
 )
 
 
+def _add_nozzle_marker(
+    fig: go.Figure,
+    pos_wafer_mm: tuple[float, float] | None,
+    *,
+    name: str,
+    hover_label: str,
+    color: str,
+    size: int = 11,
+) -> None:
+    """Add a single wafer-frame nozzle position marker trace when present."""
+    if pos_wafer_mm is None:
+        return
+    nx, ny = pos_wafer_mm
+    fig.add_trace(
+        go.Scatter(
+            x=[nx],
+            y=[ny],
+            mode="markers",
+            marker={"size": size, "color": color, "line": {"color": "#ffffff", "width": 2}},
+            name=name,
+            hovertemplate=f"{hover_label}<br>x: %{{x:.1f}} mm<br>y: %{{y:.1f}} mm<extra></extra>",
+        )
+    )
+
+
 def build_film_heatmap_figure(
     keyframe: FilmKeyframe,
     grid: WaferGrid,
@@ -99,18 +124,22 @@ def build_film_heatmap_figure(
             )
         )
 
-    if keyframe.nozzle_pos_wafer_mm is not None:
-        nx, ny = keyframe.nozzle_pos_wafer_mm
-        fig.add_trace(
-            go.Scatter(
-                x=[nx],
-                y=[ny],
-                mode="markers",
-                marker={"size": 11, "color": "#ff9500", "line": {"color": "#ffffff", "width": 2}},
-                name="Active Nozzle",
-                hovertemplate="Nozzle (wafer frame)<br>x: %{x:.1f} mm<br>y: %{y:.1f} mm<extra></extra>",
-            )
-        )
+    _add_nozzle_marker(
+        fig,
+        keyframe.nozzle_pos_wafer_mm,
+        name="Active Nozzle",
+        hover_label="Nozzle (wafer frame)",
+        color="#ff9500",
+        size=11,
+    )
+    _add_nozzle_marker(
+        fig,
+        keyframe.side_nozzle_pos_wafer_mm,
+        name="Side Nozzle",
+        hover_label="Side Nozzle (wafer frame)",
+        color="#f43f5e",
+        size=10,
+    )
 
     fig.update_layout(
         title=(
@@ -368,9 +397,11 @@ def _add_wafer_overlays_and_layout(
     *,
     title: str,
     nozzle_pos_wafer_mm: tuple[float, float] | None = None,
+    side_nozzle_pos_wafer_mm: tuple[float, float] | None = None,
     edge_exclusion_mm: float = 0.0,
     ee_line_color: str = "rgba(255, 165, 0, 0.85)",
     nozzle_color: str = "#00d4ff",
+    side_nozzle_color: str = "#f43f5e",
     height: int = 520,
 ) -> None:
     """Add wafer perimeter, optional edge-exclusion ring, nozzle marker, and square axes."""
@@ -400,18 +431,22 @@ def _add_wafer_overlays_and_layout(
             )
         )
 
-    if nozzle_pos_wafer_mm is not None:
-        nx, ny = nozzle_pos_wafer_mm
-        fig.add_trace(
-            go.Scatter(
-                x=[nx],
-                y=[ny],
-                mode="markers",
-                marker={"size": 11, "color": nozzle_color, "line": {"color": "#ffffff", "width": 2}},
-                name="Active Nozzle",
-                hovertemplate="Nozzle (wafer frame)<br>x: %{x:.1f} mm<br>y: %{y:.1f} mm<extra></extra>",
-            )
-        )
+    _add_nozzle_marker(
+        fig,
+        nozzle_pos_wafer_mm,
+        name="Active Nozzle",
+        hover_label="Nozzle (wafer frame)",
+        color=nozzle_color,
+        size=11,
+    )
+    _add_nozzle_marker(
+        fig,
+        side_nozzle_pos_wafer_mm,
+        name="Side Nozzle",
+        hover_label="Side Nozzle (wafer frame)",
+        color=side_nozzle_color,
+        size=10,
+    )
 
     fig.update_layout(
         title=title,
@@ -493,6 +528,7 @@ def build_etching_heatmap_figure(
     title: str = "2D Etching Amount",
     vmax: float | None = None,
     nozzle_pos_wafer_mm: tuple[float, float] | None = None,
+    side_nozzle_pos_wafer_mm: tuple[float, float] | None = None,
     edge_exclusion_mm: float = 0.0,
 ) -> go.Figure:
     """Build an interactive 2D Etching Amount wafer heatmap with edge/nozzle overlays."""
@@ -516,6 +552,7 @@ def build_etching_heatmap_figure(
         grid,
         title=title,
         nozzle_pos_wafer_mm=nozzle_pos_wafer_mm,
+        side_nozzle_pos_wafer_mm=side_nozzle_pos_wafer_mm,
         edge_exclusion_mm=edge_exclusion_mm,
     )
     return fig
@@ -554,6 +591,7 @@ def build_pre_defect_map_figure(
     title: str = "2D Cleaning Dose & Defect Map",
     vmax_dose: float | None = None,
     nozzle_pos_wafer_mm: tuple[float, float] | None = None,
+    side_nozzle_pos_wafer_mm: tuple[float, float] | None = None,
     edge_exclusion_mm: float = 0.0,
     max_scatter_points: int | None = None,
 ) -> go.Figure:
@@ -605,6 +643,7 @@ def build_pre_defect_map_figure(
         grid,
         title=title,
         nozzle_pos_wafer_mm=nozzle_pos_wafer_mm,
+        side_nozzle_pos_wafer_mm=side_nozzle_pos_wafer_mm,
         edge_exclusion_mm=edge_exclusion_mm,
     )
     return fig
@@ -640,6 +679,7 @@ def build_charging_heatmap_figure(
     title: str = "2D Surface Potential (KPFM)",
     vmax_abs_v: float | None = None,
     nozzle_pos_wafer_mm: tuple[float, float] | None = None,
+    side_nozzle_pos_wafer_mm: tuple[float, float] | None = None,
     edge_exclusion_mm: float = 0.0,
 ) -> go.Figure:
     """Build an interactive diverging 2D KPFM Surface Potential heatmap centered at 0 V."""
@@ -672,6 +712,7 @@ def build_charging_heatmap_figure(
         grid,
         title=title,
         nozzle_pos_wafer_mm=nozzle_pos_wafer_mm,
+        side_nozzle_pos_wafer_mm=side_nozzle_pos_wafer_mm,
         edge_exclusion_mm=edge_exclusion_mm,
     )
     return fig

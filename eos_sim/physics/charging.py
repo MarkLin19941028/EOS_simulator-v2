@@ -61,6 +61,7 @@ class ChargingKeyframe:
     max_abs_potential_v: float
     surface_charge_share_pct: float = 0.0
     liquid_charge_share_pct: float = 0.0
+    side_nozzle_pos_wafer_mm: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +107,9 @@ def _evolve_charging_kernel(
     has_nozzle: bool,
     nozzle_x_m: float,
     nozzle_y_m: float,
+    has_side_nozzle: bool,
+    side_nozzle_x_m: float,
+    side_nozzle_y_m: float,
 ) -> None:
     """Evolve charge separation and separated bulk vs. interfacial relaxation in SI units."""
     n = sigma_s.shape[0]
@@ -122,7 +126,7 @@ def _evolve_charging_kernel(
     relax_int = math.exp(-x_int)
     phi1_int = _phi1_neg(x_int)
 
-    use_spray = has_nozzle and (spray_radius_m > 0.0)
+    use_spray = (has_nozzle or has_side_nozzle) and (spray_radius_m > 0.0)
     inv_two_sig2 = (1.0 / (2.0 * spray_radius_m * spray_radius_m)) if use_spray else 0.0
     cutoff_r2 = (4.5 * spray_radius_m) ** 2 if use_spray else 0.0
 
@@ -140,11 +144,20 @@ def _evolve_charging_kernel(
             if hij > _DRY_EPS_M:
                 imp = 1.0
                 if use_spray:
-                    dx_n = x_m[i, j] - nozzle_x_m
-                    dy_n = y_m[i, j] - nozzle_y_m
-                    r2 = dx_n * dx_n + dy_n * dy_n
-                    if r2 <= cutoff_r2:
-                        imp = 1.0 + math.exp(-r2 * inv_two_sig2)
+                    # Binary active-nozzle footprint (flow > 0) preserves legacy single-nozzle
+                    # charging amplitude; only PREModule weights impingement by jet dynamic pressure.
+                    if has_nozzle:
+                        dx_n = x_m[i, j] - nozzle_x_m
+                        dy_n = y_m[i, j] - nozzle_y_m
+                        r2 = dx_n * dx_n + dy_n * dy_n
+                        if r2 <= cutoff_r2:
+                            imp += math.exp(-r2 * inv_two_sig2)
+                    if has_side_nozzle:
+                        dx_s = x_m[i, j] - side_nozzle_x_m
+                        dy_s = y_m[i, j] - side_nozzle_y_m
+                        r2_s = dx_s * dx_s + dy_s * dy_s
+                        if r2_s <= cutoff_r2:
+                            imp += math.exp(-r2_s * inv_two_sig2)
 
                 j_sep = eff_base * tau_w_pa[i, j] * imp
                 if hij >= h_crit_m:
@@ -450,6 +463,7 @@ class ChargingModule:
         time_s: float,
         rpm: float,
         nozzle_mm: tuple[float, float] | None,
+        side_nozzle_mm: tuple[float, float] | None,
     ) -> ChargingKeyframe:
         assert self._potential_v is not None
         return ChargingKeyframe(
@@ -461,6 +475,7 @@ class ChargingModule:
             max_abs_potential_v=self._max_abs_v,
             surface_charge_share_pct=self._surface_share_pct,
             liquid_charge_share_pct=self._liquid_share_pct,
+            side_nozzle_pos_wafer_mm=side_nozzle_mm,
         )
 
     def _alloc_arrays(self, resolution: int) -> None:
@@ -507,6 +522,10 @@ class ChargingModule:
         has_nozzle = (kin_state.flow_rate_m3_s > 0.0) and (nozzle_m is not None)
         nx = float(nozzle_m[0]) if nozzle_m is not None else 0.0
         ny = float(nozzle_m[1]) if nozzle_m is not None else 0.0
+        side_nozzle_m = kin_state.side_nozzle_pos_wafer_m
+        has_side_nozzle = (kin_state.side_flow_rate_m3_s > 0.0) and (side_nozzle_m is not None)
+        snx = float(side_nozzle_m[0]) if side_nozzle_m is not None else 0.0
+        sny = float(side_nozzle_m[1]) if side_nozzle_m is not None else 0.0
 
         cond = (
             kin_state.fluid.conductivity_s_m
@@ -555,6 +574,9 @@ class ChargingModule:
             has_nozzle,
             nx,
             ny,
+            has_side_nozzle,
+            snx,
+            sny,
         )
 
         _advect_liquid_charge_kernel(

@@ -42,6 +42,7 @@ class EtchingKeyframe:
     nozzle_pos_wafer_mm: tuple[float, float] | None
     etch_amount: NDArray[np.float32]
     mean_etch_amount: float
+    side_nozzle_pos_wafer_mm: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,9 @@ def _accumulate_etching_kernel(
     has_nozzle: bool,
     nozzle_x_m: float,
     nozzle_y_m: float,
+    has_side_nozzle: bool,
+    side_nozzle_x_m: float,
+    side_nozzle_y_m: float,
     has_t_film: bool,
     arrhenius_b_k: float,
     ref_temp_k: float,
@@ -86,7 +90,7 @@ def _accumulate_etching_kernel(
     imp_excess = imp_bonus - 1.0
     if imp_excess < 0.0:
         imp_excess = 0.0
-    use_imp = has_nozzle and (imp_excess > 0.0) and (sigma_m > 0.0)
+    use_imp = (has_nozzle or has_side_nozzle) and (imp_excess > 0.0) and (sigma_m > 0.0)
     inv_two_sig2 = (1.0 / (2.0 * sigma_m * sigma_m)) if use_imp else 0.0
     cutoff_r2 = (4.5 * sigma_m) ** 2 if use_imp else 0.0
 
@@ -114,11 +118,22 @@ def _accumulate_etching_kernel(
                             temp_factor = math.exp(arrhenius_b_k * (1.0 / ref_temp_k - 1.0 / t_ij))
                     imp_factor = 1.0
                     if use_imp:
-                        dx_n = x_m[i, j] - nozzle_x_m
-                        dy_n = y_m[i, j] - nozzle_y_m
-                        r2 = dx_n * dx_n + dy_n * dy_n
-                        if r2 <= cutoff_r2:
-                            imp_factor = 1.0 + imp_excess * math.exp(-r2 * inv_two_sig2)
+                        # Binary active-nozzle footprint (flow > 0) preserves legacy single-nozzle
+                        # etching scale; only PREModule weights impingement by jet dynamic pressure.
+                        imp_sum = 0.0
+                        if has_nozzle:
+                            dx_n = x_m[i, j] - nozzle_x_m
+                            dy_n = y_m[i, j] - nozzle_y_m
+                            r2 = dx_n * dx_n + dy_n * dy_n
+                            if r2 <= cutoff_r2:
+                                imp_sum += math.exp(-r2 * inv_two_sig2)
+                        if has_side_nozzle:
+                            dx_s = x_m[i, j] - side_nozzle_x_m
+                            dy_s = y_m[i, j] - side_nozzle_y_m
+                            r2_s = dx_s * dx_s + dy_s * dy_s
+                            if r2_s <= cutoff_r2:
+                                imp_sum += math.exp(-r2_s * inv_two_sig2)
+                        imp_factor = 1.0 + imp_excess * imp_sum
                     rate = global_scale * cij * temp_factor * sat_factor * shear_factor * imp_factor
                     if rate > 0.0:
                         etch[i, j] += rate * dt_s
@@ -179,6 +194,7 @@ class EtchingModule:
         time_s: float,
         rpm: float,
         nozzle_mm: tuple[float, float] | None,
+        side_nozzle_mm: tuple[float, float] | None,
     ) -> EtchingKeyframe:
         assert self._etch is not None
         return EtchingKeyframe(
@@ -187,6 +203,7 @@ class EtchingModule:
             nozzle_pos_wafer_mm=nozzle_mm,
             etch_amount=self._etch.astype(np.float32),
             mean_etch_amount=self._mean_etch,
+            side_nozzle_pos_wafer_mm=side_nozzle_mm,
         )
 
     def _ensure_initialized(
@@ -229,6 +246,10 @@ class EtchingModule:
             has_nozzle = (kin_state.flow_rate_m3_s > 0.0) and (nozzle_m is not None)
             nx = float(nozzle_m[0]) if nozzle_m is not None else 0.0
             ny = float(nozzle_m[1]) if nozzle_m is not None else 0.0
+            side_nozzle_m = kin_state.side_nozzle_pos_wafer_m
+            has_side_nozzle = (kin_state.side_flow_rate_m3_s > 0.0) and (side_nozzle_m is not None)
+            snx = float(side_nozzle_m[0]) if side_nozzle_m is not None else 0.0
+            sny = float(side_nozzle_m[1]) if side_nozzle_m is not None else 0.0
             sigma_m = resolve_nozzle_footprint_m(
                 sim_config_si.nozzle_impact_radius_m, self._machine_si
             )
@@ -268,6 +289,9 @@ class EtchingModule:
                     has_nozzle,
                     nx,
                     ny,
+                    has_side_nozzle,
+                    snx,
+                    sny,
                     has_t_film,
                     ARRHENIUS_B_ETCH_K,
                     REF_TEMP_K,

@@ -23,6 +23,16 @@ def to_nozzle_mm_tuple(kin_state: KinematicsState) -> tuple[float, float] | None
     return (float(kin_state.nozzle_pos_wafer_mm[0]), float(kin_state.nozzle_pos_wafer_mm[1]))
 
 
+def to_side_nozzle_mm_tuple(kin_state: KinematicsState) -> tuple[float, float] | None:
+    """Convert optional wafer-frame side nozzle position array to an immutable (x, y) tuple."""
+    if kin_state.side_nozzle_pos_wafer_mm is None:
+        return None
+    return (
+        float(kin_state.side_nozzle_pos_wafer_mm[0]),
+        float(kin_state.side_nozzle_pos_wafer_mm[1]),
+    )
+
+
 def _advance_cadence(next_t: float, elapsed_s: float, interval_s: float) -> float:
     while next_t <= elapsed_s + 1.0e-12:
         next_t += interval_s
@@ -46,6 +56,7 @@ class StepCadenceRecorder(Generic[TKeyframe]):
         self.elapsed_s: float = 0.0
         self.last_rpm: float = 0.0
         self.last_nozzle_mm: tuple[float, float] | None = None
+        self.last_side_nozzle_mm: tuple[float, float] | None = None
         self.time_history: list[float] = []
         self.keyframes: list[TKeyframe] = []
 
@@ -65,17 +76,21 @@ class StepCadenceRecorder(Generic[TKeyframe]):
         self,
         kin_state: KinematicsState,
         sim_config_si: SimConfigSI,
-        make_keyframe: Callable[[float, float, tuple[float, float] | None], TKeyframe],
+        make_keyframe: Callable[
+            [float, float, tuple[float, float] | None, tuple[float, float] | None], TKeyframe
+        ],
     ) -> None:
         """Initialize t=0.0 history and emit initial keyframe/callback if enabled."""
         self.time_history = [0.0]
+        self.last_nozzle_mm = to_nozzle_mm_tuple(kin_state)
+        self.last_side_nozzle_mm = to_side_nozzle_mm_tuple(kin_state)
         self._next_log_s = sim_config_si.report_log_interval_s
 
         kf_interval = 1.0 / max(1.0e-6, sim_config_si.keyframe_fps)
         cb_interval = self._callback_interval_s(sim_config_si)
 
         if self._record_keyframes or self._frame_callback is not None:
-            kf0 = make_keyframe(0.0, kin_state.rpm, to_nozzle_mm_tuple(kin_state))
+            kf0 = make_keyframe(0.0, kin_state.rpm, self.last_nozzle_mm, self.last_side_nozzle_mm)
             if self._record_keyframes:
                 self.keyframes.append(kf0)
                 self._next_kf_s = kf_interval
@@ -88,7 +103,9 @@ class StepCadenceRecorder(Generic[TKeyframe]):
         dt_s: float,
         kin_state: KinematicsState,
         sim_config_si: SimConfigSI,
-        make_keyframe: Callable[[float, float, tuple[float, float] | None], TKeyframe],
+        make_keyframe: Callable[
+            [float, float, tuple[float, float] | None, tuple[float, float] | None], TKeyframe
+        ],
     ) -> bool:
         """Advance elapsed time and emit scheduled log/keyframe/callback entries.
 
@@ -97,6 +114,7 @@ class StepCadenceRecorder(Generic[TKeyframe]):
         self.elapsed_s += float(dt_s)
         self.last_rpm = kin_state.rpm
         self.last_nozzle_mm = to_nozzle_mm_tuple(kin_state)
+        self.last_side_nozzle_mm = to_side_nozzle_mm_tuple(kin_state)
 
         logged = False
         if self.elapsed_s + 1.0e-12 >= self._next_log_s:
@@ -111,7 +129,9 @@ class StepCadenceRecorder(Generic[TKeyframe]):
             self.elapsed_s + 1.0e-12 >= self._next_cb_s
         )
         if need_kf or need_cb:
-            kf = make_keyframe(self.elapsed_s, self.last_rpm, self.last_nozzle_mm)
+            kf = make_keyframe(
+                self.elapsed_s, self.last_rpm, self.last_nozzle_mm, self.last_side_nozzle_mm
+            )
             if need_kf:
                 self.keyframes.append(kf)
                 kf_interval = 1.0 / max(1.0e-6, sim_config_si.keyframe_fps)
@@ -125,7 +145,9 @@ class StepCadenceRecorder(Generic[TKeyframe]):
 
     def finalize(
         self,
-        make_keyframe: Callable[[float, float, tuple[float, float] | None], TKeyframe],
+        make_keyframe: Callable[
+            [float, float, tuple[float, float] | None, tuple[float, float] | None], TKeyframe
+        ],
     ) -> bool:
         """Flush trailing time_history and keyframe entries if needed.
 
@@ -139,6 +161,10 @@ class StepCadenceRecorder(Generic[TKeyframe]):
         if self._record_keyframes and (
             not self.keyframes or self.elapsed_s > self.keyframes[-1].time_s + 1.0e-12
         ):
-            self.keyframes.append(make_keyframe(self.elapsed_s, self.last_rpm, self.last_nozzle_mm))
+            self.keyframes.append(
+                make_keyframe(
+                    self.elapsed_s, self.last_rpm, self.last_nozzle_mm, self.last_side_nozzle_mm
+                )
+            )
 
         return logged_trailing

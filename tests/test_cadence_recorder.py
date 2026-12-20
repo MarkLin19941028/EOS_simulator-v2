@@ -46,7 +46,10 @@ def _dummy_kin(
 
 
 def _make_kf(
-    time_s: float, rpm: float, nozzle_mm: tuple[float, float] | None
+    time_s: float,
+    rpm: float,
+    nozzle_mm: tuple[float, float] | None,
+    _side_nozzle_mm: tuple[float, float] | None = None,
 ) -> _DummyKeyframe:
     return _DummyKeyframe(time_s=time_s, rpm=rpm, nozzle_mm=nozzle_mm)
 

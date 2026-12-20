@@ -45,6 +45,7 @@ class PREKeyframe:
     defect_y_mm: NDArray[np.float32]
     defect_state: NDArray[np.int8]
     pre_pct: float
+    side_nozzle_pos_wafer_mm: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -101,10 +102,18 @@ def _accumulate_cleaning_dose_kernel(
     has_nozzle: bool,
     nozzle_x_m: float,
     nozzle_y_m: float,
+    p_jet_side_pa: float,
+    has_side_nozzle: bool,
+    side_nozzle_x_m: float,
+    side_nozzle_y_m: float,
 ) -> None:
     """Compute instantaneous hydrodynamic, jet-impingement, and undercut rate and accumulate dose."""
     n = dose.shape[0]
-    use_imp = has_nozzle and (pre_beta > 0.0) and (p_jet_pa > 0.0) and (sigma_m > 0.0)
+    use_main_imp = has_nozzle and (pre_beta > 0.0) and (p_jet_pa > 0.0) and (sigma_m > 0.0)
+    use_side_imp = (
+        has_side_nozzle and (pre_beta > 0.0) and (p_jet_side_pa > 0.0) and (sigma_m > 0.0)
+    )
+    use_imp = use_main_imp or use_side_imp
     inv_two_sig2 = (1.0 / (2.0 * sigma_m * sigma_m)) if use_imp else 0.0
     cutoff_r2 = (4.5 * sigma_m) ** 2 if use_imp else 0.0
     use_undercut = pre_undercut_coeff > 0.0
@@ -118,11 +127,18 @@ def _accumulate_cleaning_dose_kernel(
             r_shear = pre_alpha * tau_w_pa[i, j]
             r_imp = 0.0
             if use_imp:
-                dx_n = x_m[i, j] - nozzle_x_m
-                dy_n = y_m[i, j] - nozzle_y_m
-                r2 = dx_n * dx_n + dy_n * dy_n
-                if r2 <= cutoff_r2:
-                    r_imp = pre_beta * p_jet_pa * math.exp(-r2 * inv_two_sig2)
+                if use_main_imp:
+                    dx_n = x_m[i, j] - nozzle_x_m
+                    dy_n = y_m[i, j] - nozzle_y_m
+                    r2 = dx_n * dx_n + dy_n * dy_n
+                    if r2 <= cutoff_r2:
+                        r_imp += pre_beta * p_jet_pa * math.exp(-r2 * inv_two_sig2)
+                if use_side_imp:
+                    dx_s = x_m[i, j] - side_nozzle_x_m
+                    dy_s = y_m[i, j] - side_nozzle_y_m
+                    r2_s = dx_s * dx_s + dy_s * dy_s
+                    if r2_s <= cutoff_r2:
+                        r_imp += pre_beta * p_jet_side_pa * math.exp(-r2_s * inv_two_sig2)
 
             r_undercut = 0.0
             if use_undercut:
@@ -264,6 +280,7 @@ class PREModule:
         time_s: float,
         rpm: float,
         nozzle_mm: tuple[float, float] | None,
+        side_nozzle_mm: tuple[float, float] | None,
     ) -> PREKeyframe:
         assert self._dose is not None
         assert self._px_m is not None
@@ -279,6 +296,7 @@ class PREModule:
             defect_y_mm=(self._py_m * scale_mm).astype(np.float32),
             defect_state=self._state.copy(),
             pre_pct=self._pre_pct,
+            side_nozzle_pos_wafer_mm=side_nozzle_mm,
         )
 
     def _init_particles(self, grid: WaferGrid, sim_config_si: SimConfigSI) -> None:
@@ -340,6 +358,8 @@ class PREModule:
 
         nozzle_m = kin_state.nozzle_pos_wafer_m
         has_nozzle = (kin_state.flow_rate_m3_s > 0.0) and (nozzle_m is not None)
+        side_nozzle_m = kin_state.side_nozzle_pos_wafer_m
+        has_side_nozzle = (kin_state.side_flow_rate_m3_s > 0.0) and (side_nozzle_m is not None)
         nozzle_radius_m = (
             self._machine_si.nozzle_radius_m
             if self._machine_si is not None
@@ -351,8 +371,17 @@ class PREModule:
             p_jet_pa = 0.5 * rho_kg_m3 * v_jet * v_jet
         else:
             p_jet_pa = 0.0
+        if has_side_nozzle and nozzle_radius_m > 0.0:
+            v_jet_side = float(kin_state.side_flow_rate_m3_s) / (
+                math.pi * nozzle_radius_m * nozzle_radius_m
+            )
+            p_jet_side_pa = 0.5 * rho_kg_m3 * v_jet_side * v_jet_side
+        else:
+            p_jet_side_pa = 0.0
         nx = float(nozzle_m[0]) if nozzle_m is not None else 0.0
         ny = float(nozzle_m[1]) if nozzle_m is not None else 0.0
+        snx = float(side_nozzle_m[0]) if side_nozzle_m is not None else 0.0
+        sny = float(side_nozzle_m[1]) if side_nozzle_m is not None else 0.0
 
         sigma_m = resolve_nozzle_footprint_m(sim_config_si.nozzle_impact_radius_m, self._machine_si)
         _accumulate_cleaning_dose_kernel(
@@ -373,6 +402,10 @@ class PREModule:
             has_nozzle,
             nx,
             ny,
+            p_jet_side_pa,
+            has_side_nozzle,
+            snx,
+            sny,
         )
 
         h_crit_m = self._h_crit_cache.get(sim_config_si, self._wafer_si, kin_state.fluid)
