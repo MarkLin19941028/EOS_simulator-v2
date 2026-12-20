@@ -356,3 +356,55 @@ class TestPORIntegrationAndHeadless:
             )
             is None
         )
+
+
+class TestDualNozzleRunner:
+    def test_treos_dual_nozzle_keyframes_and_global_mass_balance(self) -> None:
+        machine = MachineConfig.treos()
+        cfg = SimConfig(grid_resolution=40, output_fps=10.0, keyframe_fps=10.0)
+        recipe = Recipe(
+            name="treos_dual_balance",
+            spin_dir="ccw",
+            processes=[
+                # Main-only
+                Process(
+                    arm_id=2,
+                    flow_rate_ml_min=1000.0,
+                    side_flow_rate_ml_min=0.0,
+                    total_duration_s=0.3,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=0.0, speed=40.0)],
+                    fluid=FluidProperties.diw(),
+                ),
+                # Side-only
+                Process(
+                    arm_id=2,
+                    flow_rate_ml_min=0.0,
+                    side_flow_rate_ml_min=600.0,
+                    total_duration_s=0.3,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=0.0, speed=40.0)],
+                    fluid=FluidProperties.diw(),
+                ),
+                # Both active
+                Process(
+                    arm_id=2,
+                    flow_rate_ml_min=800.0,
+                    side_flow_rate_ml_min=400.0,
+                    total_duration_s=0.3,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=0.0, speed=40.0)],
+                    fluid=FluidProperties.diw(),
+                ),
+            ],
+        )
+        res = run_simulation(recipe, machine, cfg, record_keyframes=True)
+        # Expected injected volume in mL: (1000 + 600 + 1200) * (0.3 / 60) = 14.0 mL
+        expected_ml = (1000.0 + 600.0 + 800.0 + 400.0) * (0.3 / 60.0)
+        assert res.mass_balance.injected_volume_ml == pytest.approx(expected_ml, rel=0.02)
+        assert res.mass_balance.relative_error < 1e-5
+        dual_kfs = [kf for kf in res.keyframes if kf.side_flow_rate_ml_min > 0.0]
+        assert len(dual_kfs) > 0
+        assert all(kf.side_nozzle_pos_wafer_mm is not None for kf in dual_kfs)
+        assert all(kf.side_nozzle_pos_chamber_mm is not None for kf in dual_kfs)
+

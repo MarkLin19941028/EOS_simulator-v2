@@ -104,6 +104,10 @@ class FilmKeyframe:
     wet_mask: NDArray[np.bool_]
     wet_coverage_pct: float
     dry_out_front_radius_mm: float
+    side_nozzle_pos_chamber_mm: tuple[float, float] | None = None
+    side_nozzle_pos_wafer_mm: tuple[float, float] | None = None
+    flow_rate_ml_min: float = 0.0
+    side_flow_rate_ml_min: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -155,7 +159,7 @@ class _DryOutTracker:
     ) -> None:
         self.threshold = dry_out_threshold_pct
         self.was_wet = initial_wet_pct > dry_out_threshold_pct
-        self.prev_flowing = initial_kin.flow_rate_m3_s > 0.0
+        self.prev_flowing = (initial_kin.flow_rate_m3_s + initial_kin.side_flow_rate_m3_s) > 0.0
         self.spin_dry_start_s: float | None = (
             0.0 if (self.was_wet and not self.prev_flowing and initial_kin.active_arm_id == 0) else None
         )
@@ -163,7 +167,7 @@ class _DryOutTracker:
         self.dry_out_time_s: float | None = None
 
     def update(self, t_s: float, kin_state: KinematicsState, wet_pct: float) -> None:
-        is_flowing = kin_state.flow_rate_m3_s > 0.0
+        is_flowing = (kin_state.flow_rate_m3_s + kin_state.side_flow_rate_m3_s) > 0.0
         is_wet = wet_pct > self.threshold
 
         if is_wet:
@@ -232,6 +236,10 @@ def _make_keyframe(
         wet_mask=film_state.wet_mask.copy(),
         wet_coverage_pct=film_state.wet_coverage_pct,
         dry_out_front_radius_mm=front_radius_mm,
+        side_nozzle_pos_chamber_mm=_to_point_tuple(kin_state.side_nozzle_pos_chamber_mm),
+        side_nozzle_pos_wafer_mm=_to_point_tuple(kin_state.side_nozzle_pos_wafer_mm),
+        flow_rate_ml_min=float(kin_state.flow_rate_ml_min),
+        side_flow_rate_ml_min=float(kin_state.side_flow_rate_ml_min),
     )
 
 
@@ -345,6 +353,8 @@ def step_film_interval(
             fluid_si=fluid_cache.get(st),
             flow_rate_m3_s=st.flow_rate_m3_s,
             nozzle_pos_wafer_m=st.nozzle_pos_wafer_m,
+            side_flow_rate_m3_s=st.side_flow_rate_m3_s,
+            side_nozzle_pos_wafer_m=st.side_nozzle_pos_wafer_m,
             track_chemistry=track_chemistry,
             update_derived=update_derived,
         )

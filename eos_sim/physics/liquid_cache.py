@@ -141,6 +141,10 @@ class LiquidSubstepMeta:
     fluid_idx: int
     wet_coverage_pct: float
     remaining_volume_m3: float
+    side_flow_rate_ml_min: float = 0.0
+    side_flow_rate_m3_s: float = 0.0
+    side_nozzle_pos_chamber_mm: tuple[float, float] | None = None
+    side_nozzle_pos_wafer_mm: tuple[float, float] | None = None
 
 
 @dataclass
@@ -687,6 +691,14 @@ def _compute_and_store_trajectory(
                         fluid_idx=_intern_fluid(kin_sub.fluid),
                         wet_coverage_pct=float(film_sub.wet_coverage_pct),
                         remaining_volume_m3=float(film_sub.remaining_volume_m3),
+                        side_flow_rate_ml_min=float(kin_sub.side_flow_rate_ml_min),
+                        side_flow_rate_m3_s=float(kin_sub.side_flow_rate_m3_s),
+                        side_nozzle_pos_chamber_mm=_point_tuple_from_arr(
+                            kin_sub.side_nozzle_pos_chamber_mm
+                        ),
+                        side_nozzle_pos_wafer_mm=_point_tuple_from_arr(
+                            kin_sub.side_nozzle_pos_wafer_mm
+                        ),
                     )
                 )
 
@@ -963,6 +975,10 @@ def replay_coupled_modules(
                 nozzle_speed_mms=meta.nozzle_speed_mms,
                 step_label=meta.step_label,
                 fluid=trajectory.fluids[meta.fluid_idx],
+                side_flow_rate_ml_min=meta.side_flow_rate_ml_min,
+                side_flow_rate_m3_s=meta.side_flow_rate_m3_s,
+                side_nozzle_pos_chamber_mm=_arr_for_pt(meta.side_nozzle_pos_chamber_mm),
+                side_nozzle_pos_wafer_mm=_arr_for_pt(meta.side_nozzle_pos_wafer_mm),
             )
             for mod in modules:
                 mod.on_step(meta.dt_s, film_state, kin_state, grid, cfg_si)

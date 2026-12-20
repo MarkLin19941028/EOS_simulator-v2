@@ -263,3 +263,77 @@ class TestUnifiedSimulationManager:
             assert pre_status.result is not None
         finally:
             mgr.shutdown(wait=True)
+
+    def test_dual_nozzle_cache_key_sensitivity_and_replay_metadata(
+        self, tmp_path: Path
+    ) -> None:
+        machine = MachineConfig.treos()
+        cfg = SimConfig(grid_resolution=32, output_fps=10.0, keyframe_fps=10.0)
+        base_recipe = Recipe(
+            name="treos_cache",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=2,
+                    flow_rate_ml_min=800.0,
+                    side_flow_rate_ml_min=400.0,
+                    total_duration_s=0.2,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=0.0, speed=40.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        base_key = compute_liquid_cache_key(base_recipe, machine, cfg, grid_resolution=32)
+
+        # Changing only side_flow_rate_ml_min invalidates cache key
+        recipe_diff_side_flow = Recipe(
+            name="treos_cache",
+            spin_dir="ccw",
+            processes=[replace(base_recipe.processes[0], side_flow_rate_ml_min=550.0)],
+        )
+        assert (
+            compute_liquid_cache_key(
+                recipe_diff_side_flow, machine, cfg, grid_resolution=32
+            )
+            != base_key
+        )
+
+        # Changing each side-arm geometry parameter invalidates cache key
+        arm2 = machine.arms[2]
+        for field_name, new_val in (
+            ("side_arm_length_mm", (arm2.side_arm_length_mm or 0.0) + 15.0),
+            ("side_arm_angle_offset_deg", (arm2.side_arm_angle_offset_deg or 0.0) + 5.0),
+            ("side_arm_branch_dist_mm", (arm2.side_arm_branch_dist_mm or 0.0) + 10.0),
+        ):
+            mod_arms = dict(machine.arms)
+            mod_arms[2] = replace(arm2, **{field_name: new_val})
+            mod_machine = replace(machine, arms=mod_arms)
+            assert (
+                compute_liquid_cache_key(
+                    base_recipe, mod_machine, cfg, grid_resolution=32
+                )
+                != base_key
+            )
+
+        # Replay preserves dual-nozzle flow rates & coordinates in substep metadata and KinematicsState
+        cache = LiquidTrajectoryCache(max_entries=2, cache_dir=tmp_path)
+        try:
+            traj = cache.get_or_compute(base_recipe, machine, cfg, grid_resolution=32)
+            assert traj is not None
+            dual_meta = [m for m in traj.substep_meta if m.side_flow_rate_ml_min > 0.0]
+            assert len(dual_meta) > 0
+            assert all(m.side_nozzle_pos_wafer_mm is not None for m in dual_meta)
+            assert all(m.side_nozzle_pos_chamber_mm is not None for m in dual_meta)
+            replayed = replay_coupled_modules(
+                traj,
+                base_recipe,
+                cfg,
+                module_names=("etching",),
+                record_keyframes=False,
+            )
+            assert replayed is not None
+            assert replayed.mass_balance.relative_error < 1e-5
+        finally:
+            cache.clear()
+

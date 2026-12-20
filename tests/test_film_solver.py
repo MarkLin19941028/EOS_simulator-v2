@@ -23,6 +23,7 @@ from eos_sim.physics.film_solver import (
     FilmSolverState,
     _DEFAULT_NOZZLE_RADIUS_M,
     _advance_film_cfl_kernel,
+    _advance_film_cfl_kernel_serial,
     _advance_film_h_only_cfl_kernel,
     _advance_film_h_only_cfl_kernel_serial,
     _effective_leveling_gravity,
@@ -230,6 +231,7 @@ class TestMassConservationAndPhysicsInvariants:
                 s_par._h_buf,
                 s_par._c_buf,
                 s_par._weights_buf,
+                s_par._side_weights_buf,
                 s_par._mobility,
                 g_par.x_m,
                 g_par.y_m,
@@ -252,6 +254,7 @@ class TestMassConservationAndPhysicsInvariants:
                 s_par_ho.h,
                 s_par_ho._h_buf,
                 s_par_ho._weights_buf,
+                s_par_ho._side_weights_buf,
                 s_par_ho._mobility,
                 g_par_ho.x_m,
                 g_par_ho.y_m,
@@ -766,6 +769,340 @@ class TestAdvectedChemicalActivity:
             h_diag = sample_bilinear(r_m * math.sqrt(0.5), r_m * math.sqrt(0.5))
             rel_diff = abs(h_axis - h_diag) / (0.5 * (h_axis + h_diag))
             assert rel_diff < 0.01
+
+
+class TestDualNozzleFilmSolver:
+    @staticmethod
+    def _make_solver(
+        resolution: int = 48,
+        nozzle_impact_radius_mm: float = 5.0,
+    ) -> tuple[ContinuumFilmSolver, object]:
+        grid = build_wafer_grid(resolution=resolution, wafer_radius_m=0.15)
+        cfg_si = SimConfig(
+            grid_resolution=resolution,
+            nozzle_impact_radius_mm=nozzle_impact_radius_mm,
+        ).to_si()
+        return ContinuumFilmSolver(grid=grid, sim_config_si=cfg_si), cfg_si
+
+    def test_main_only_equivalence_with_explicit_zero_side_nozzle(self) -> None:
+        s_legacy, _ = self._make_solver()
+        s_dual_zero, _ = self._make_solver()
+        fluid = FluidProperties.dhf().to_si()
+        q_main = ml_per_min_to_m3_per_s(1200.0)
+        omega = rpm_to_rad_per_s(300.0, "ccw")
+        p_main = np.array([0.02, -0.01], dtype=np.float64)
+        p_side = np.array([-0.06, 0.04], dtype=np.float64)
+
+        for _ in range(4):
+            s_legacy.step(0.05, omega, fluid, q_main, p_main, track_chemistry=True)
+            s_dual_zero.step(
+                0.05,
+                omega,
+                fluid,
+                q_main,
+                p_main,
+                side_flow_rate_m3_s=0.0,
+                side_nozzle_pos_wafer_m=p_side,
+                track_chemistry=True,
+            )
+
+        np.testing.assert_allclose(s_dual_zero.h, s_legacy.h, rtol=1e-12, atol=1e-15)
+        np.testing.assert_allclose(s_dual_zero.c, s_legacy.c, rtol=1e-12, atol=1e-15)
+        np.testing.assert_allclose(s_dual_zero.tau_w, s_legacy.tau_w, rtol=1e-12, atol=1e-15)
+        assert s_dual_zero.injected_volume_m3 == pytest.approx(
+            s_legacy.injected_volume_m3, rel=1e-12
+        )
+
+    def test_side_only_injects_strictly_at_side_footprint(self) -> None:
+        solver, _ = self._make_solver()
+        grid = solver.grid
+        fluid = FluidProperties.dhf().to_si()
+        q_side = ml_per_min_to_m3_per_s(900.0)
+        p_main = np.array([0.05, 0.05], dtype=np.float64)
+        p_side = np.array([-0.06, -0.04], dtype=np.float64)
+
+        solver.step(
+            dt_s=0.05,
+            omega_rad_s=rpm_to_rad_per_s(100.0, "ccw"),
+            fluid_si=fluid,
+            flow_rate_m3_s=0.0,
+            nozzle_pos_wafer_m=p_main,
+            side_flow_rate_m3_s=q_side,
+            side_nozzle_pos_wafer_m=p_side,
+            track_chemistry=True,
+        )
+
+        st = solver.state()
+        assert solver.injected_volume_m3 == pytest.approx(q_side * 0.05, rel=1e-9)
+        dist_main = np.hypot(grid.x_m - p_main[0], grid.y_m - p_main[1])
+        dist_side = np.hypot(grid.x_m - p_side[0], grid.y_m - p_side[1])
+        near_main = grid.wafer_mask & (dist_main < 0.015)
+        near_side = grid.wafer_mask & (dist_side < 0.015)
+        assert float(np.max(st.h_m[near_side])) > 0.0
+        assert float(np.max(st.c[near_side])) > 0.0
+        assert float(np.max(st.tau_w_pa[near_side])) > 0.0
+        assert float(np.max(st.h_m[near_main])) == pytest.approx(0.0, abs=1e-12)
+        assert float(np.max(st.c[near_main])) == pytest.approx(0.0, abs=1e-12)
+
+    @pytest.mark.parametrize("track_chemistry", [True, False])
+    @pytest.mark.parametrize(
+        ("q_main_ml", "q_side_ml"),
+        [
+            (0.0, 0.0),
+            (0.0, 1500.0),
+            (1500.0, 0.0),
+            (3000.0, 1.0),
+            (2500.0, 2500.0),
+        ],
+    )
+    def test_both_nozzles_extreme_flow_ratios_and_mass_balance(
+        self, q_main_ml: float, q_side_ml: float, track_chemistry: bool
+    ) -> None:
+        solver, _ = self._make_solver()
+        fluid = FluidProperties.dhf().to_si()
+        q_main = ml_per_min_to_m3_per_s(q_main_ml)
+        q_side = ml_per_min_to_m3_per_s(q_side_ml)
+        p_main = np.array([0.04, 0.0], dtype=np.float64)
+        p_side = np.array([-0.05, 0.03], dtype=np.float64)
+        dt_s = 0.05
+
+        solver.step(
+            dt_s=dt_s,
+            omega_rad_s=rpm_to_rad_per_s(300.0, "ccw"),
+            fluid_si=fluid,
+            flow_rate_m3_s=q_main,
+            nozzle_pos_wafer_m=p_main,
+            side_flow_rate_m3_s=q_side,
+            side_nozzle_pos_wafer_m=p_side,
+            track_chemistry=track_chemistry,
+        )
+
+        st = solver.state()
+        assert np.all(np.isfinite(st.h_m))
+        assert np.all(st.h_m >= 0.0)
+        assert np.all(np.isfinite(st.c))
+        assert np.all(st.c >= 0.0)
+        assert np.all(np.isfinite(st.tau_w_pa))
+
+        expected_inj = (q_main + q_side) * dt_s
+        assert solver.injected_volume_m3 == pytest.approx(expected_inj, rel=1e-9, abs=1e-18)
+        total_in = solver.initial_volume_m3 + solver.injected_volume_m3
+        if total_in > 0.0:
+            expected_rem = total_in - solver.spun_off_volume_m3 - solver.evaporated_volume_m3
+            assert abs(expected_rem - solver.remaining_volume_m3) / total_in < 1e-6
+
+    @pytest.mark.parametrize("track_chemistry", [True, False])
+    def test_large_dt_triggers_stable_cfl_substepping(self, track_chemistry: bool) -> None:
+        solver, _ = self._make_solver()
+        fluid = FluidProperties.dhf().to_si()
+        q_main = ml_per_min_to_m3_per_s(1200.0)
+        q_side = ml_per_min_to_m3_per_s(800.0)
+        dt_s = 0.5
+        solver.step(
+            dt_s=dt_s,
+            omega_rad_s=rpm_to_rad_per_s(300.0, "ccw"),
+            fluid_si=fluid,
+            flow_rate_m3_s=q_main,
+            nozzle_pos_wafer_m=np.array([0.03, 0.0], dtype=np.float64),
+            side_flow_rate_m3_s=q_side,
+            side_nozzle_pos_wafer_m=np.array([-0.04, 0.02], dtype=np.float64),
+            track_chemistry=track_chemistry,
+        )
+        assert solver.substeps_taken > 1
+        assert np.all(np.isfinite(solver.h))
+        assert np.all(solver.h >= 0.0)
+        total_in = solver.initial_volume_m3 + solver.injected_volume_m3
+        expected_rem = total_in - solver.spun_off_volume_m3 - solver.evaporated_volume_m3
+        assert solver.injected_volume_m3 == pytest.approx((q_main + q_side) * dt_s, rel=1e-9)
+        assert abs(expected_rem - solver.remaining_volume_m3) / total_in < 1e-6
+
+    def test_off_wafer_and_coincident_nozzles_are_stable(self) -> None:
+        fluid = FluidProperties.dhf().to_si()
+        q_main = ml_per_min_to_m3_per_s(800.0)
+        q_side = ml_per_min_to_m3_per_s(600.0)
+        omega = rpm_to_rad_per_s(200.0, "ccw")
+
+        # Main off-wafer, Side on-wafer
+        s_off, _ = self._make_solver()
+        p_off = np.array([0.25, 0.25], dtype=np.float64)
+        p_on = np.array([0.0, 0.0], dtype=np.float64)
+        s_off.step(
+            0.05,
+            omega,
+            fluid,
+            q_main,
+            p_off,
+            side_flow_rate_m3_s=q_side,
+            side_nozzle_pos_wafer_m=p_on,
+        )
+        assert np.all(np.isfinite(s_off.h))
+        assert np.all(np.isfinite(s_off.c))
+        assert s_off.injected_volume_m3 == pytest.approx((q_main + q_side) * 0.05, rel=1e-9)
+        assert s_off.spun_off_volume_m3 >= q_main * 0.05 * (1.0 - 1e-9)
+        assert s_off.remaining_volume_m3 > 0.0
+
+        # Both off-wafer -> zero phantom mass on wafer
+        s_both_off, _ = self._make_solver()
+        s_both_off.step(
+            0.05,
+            omega,
+            fluid,
+            q_main,
+            p_off,
+            side_flow_rate_m3_s=q_side,
+            side_nozzle_pos_wafer_m=np.array([-0.25, -0.25], dtype=np.float64),
+        )
+        assert np.all(np.isfinite(s_both_off.h))
+        assert np.all(np.isfinite(s_both_off.c))
+        assert s_both_off.remaining_volume_m3 == pytest.approx(0.0, abs=1e-18)
+        assert s_both_off.spun_off_volume_m3 == pytest.approx(
+            s_both_off.injected_volume_m3, rel=1e-9
+        )
+
+        # Coincident nozzles (distance -> 0) and dry-wafer start
+        s_coin, _ = self._make_solver()
+        s_coin.step(
+            0.05,
+            omega,
+            fluid,
+            q_main,
+            np.array([0.02, 0.02], dtype=np.float64),
+            side_flow_rate_m3_s=q_side,
+            side_nozzle_pos_wafer_m=np.array([0.02 + 1e-9, 0.02], dtype=np.float64),
+        )
+        assert np.all(np.isfinite(s_coin.h))
+        assert np.all(s_coin.h >= 0.0)
+        assert np.all(np.isfinite(s_coin.c))
+        assert np.all((s_coin.c >= 0.0) & (s_coin.c <= 1.0 + 1e-9))
+
+        # dt_s = 0.0 is a safe no-op
+        h_before = s_coin.h.copy()
+        s_coin.step(
+            0.0,
+            omega,
+            fluid,
+            q_main,
+            p_on,
+            side_flow_rate_m3_s=q_side,
+            side_nozzle_pos_wafer_m=p_on,
+        )
+        assert np.array_equal(s_coin.h, h_before)
+
+    def test_dual_nozzle_serial_vs_parallel_parity_same_resolution(self) -> None:
+        fluid = FluidProperties.dhf().to_si()
+        q_main = ml_per_min_to_m3_per_s(1000.0)
+        q_side = ml_per_min_to_m3_per_s(600.0)
+        omega = rpm_to_rad_per_s(300.0, "ccw")
+        sigma_m = 0.006
+        jet_main = _nozzle_jet_accel_scale(q_main, _DEFAULT_NOZZLE_RADIUS_M, sigma_m)
+        jet_side = _nozzle_jet_accel_scale(q_side, _DEFAULT_NOZZLE_RADIUS_M, sigma_m)
+        g_eff = _effective_leveling_gravity(fluid)
+        eff_evap = effective_evaporation_rate_m_s(fluid, omega, 0.0)
+        nx, ny = 0.03, 0.01
+        snx, sny = -0.04, -0.02
+        dt_s = 0.05
+
+        # Full chemistry parity at identical resolution
+        s_ser, cfg_si = self._make_solver(resolution=80, nozzle_impact_radius_mm=6.0)
+        s_par, _ = self._make_solver(resolution=80, nozzle_impact_radius_mm=6.0)
+        s_ser._update_thermal_and_viscosity(0.0, omega, fluid, q_main, nx, ny, q_side, snx, sny)
+        s_par._update_thermal_and_viscosity(0.0, omega, fluid, q_main, nx, ny, q_side, snx, sny)
+        grid = s_ser.grid
+        assert isinstance(cfg_si, type(s_ser.cfg_si))
+        inj_s, spun_s, evap_s, _ = _advance_film_cfl_kernel_serial(
+            s_ser.h, s_ser.c, s_ser._h_buf, s_ser._c_buf, s_ser._weights_buf,
+            s_ser._side_weights_buf, s_ser._mobility, grid.x_m, grid.y_m, grid.wafer_mask,
+            grid.dx_m, dt_s, cfg_si.cfl_max, omega, g_eff, cfg_si.leveling_coeff,
+            eff_evap, cfg_si.etching_tau_s, q_main, nx, ny, sigma_m, jet_main,
+            float(fluid.etch_activity), q_side, snx, sny, jet_side,
+        )
+        inj_p, spun_p, evap_p, _ = _advance_film_cfl_kernel(
+            s_par.h, s_par.c, s_par._h_buf, s_par._c_buf, s_par._weights_buf,
+            s_par._side_weights_buf, s_par._mobility, grid.x_m, grid.y_m, grid.wafer_mask,
+            grid.dx_m, dt_s, cfg_si.cfl_max, omega, g_eff, cfg_si.leveling_coeff,
+            eff_evap, cfg_si.etching_tau_s, q_main, nx, ny, sigma_m, jet_main,
+            float(fluid.etch_activity), q_side, snx, sny, jet_side,
+        )
+        np.testing.assert_allclose(s_par.h, s_ser.h, rtol=1e-12, atol=1e-15)
+        np.testing.assert_allclose(s_par.c, s_ser.c, rtol=1e-12, atol=1e-15)
+        assert inj_p == pytest.approx(inj_s, rel=1e-12)
+        assert spun_p == pytest.approx(spun_s, rel=1e-12, abs=1e-18)
+        assert evap_p == pytest.approx(evap_s, rel=1e-12, abs=1e-18)
+
+        # H-only parity at identical resolution
+        h_ser, _ = self._make_solver(resolution=80, nozzle_impact_radius_mm=6.0)
+        h_par, _ = self._make_solver(resolution=80, nozzle_impact_radius_mm=6.0)
+        h_ser._update_thermal_and_viscosity(0.0, omega, fluid, q_main, nx, ny, q_side, snx, sny)
+        h_par._update_thermal_and_viscosity(0.0, omega, fluid, q_main, nx, ny, q_side, snx, sny)
+        hinj_s, hspun_s, hevap_s, _ = _advance_film_h_only_cfl_kernel_serial(
+            h_ser.h, h_ser._h_buf, h_ser._weights_buf, h_ser._side_weights_buf,
+            h_ser._mobility, grid.x_m, grid.y_m, grid.wafer_mask, grid.dx_m, dt_s,
+            cfg_si.cfl_max, omega, g_eff, cfg_si.leveling_coeff, eff_evap,
+            q_main, nx, ny, sigma_m, jet_main, q_side, snx, sny, jet_side,
+        )
+        hinj_p, hspun_p, hevap_p, _ = _advance_film_h_only_cfl_kernel(
+            h_par.h, h_par._h_buf, h_par._weights_buf, h_par._side_weights_buf,
+            h_par._mobility, grid.x_m, grid.y_m, grid.wafer_mask, grid.dx_m, dt_s,
+            cfg_si.cfl_max, omega, g_eff, cfg_si.leveling_coeff, eff_evap,
+            q_main, nx, ny, sigma_m, jet_main, q_side, snx, sny, jet_side,
+        )
+        np.testing.assert_allclose(h_par.h, h_ser.h, rtol=1e-12, atol=1e-15)
+        assert hinj_p == pytest.approx(hinj_s, rel=1e-12)
+        assert hspun_p == pytest.approx(hspun_s, rel=1e-12, abs=1e-18)
+        assert hevap_p == pytest.approx(hevap_s, rel=1e-12, abs=1e-18)
+
+    def test_dual_nozzle_thermal_update_warms_both_footprints_and_scales_by_flow(self) -> None:
+        hot_fluid = FluidProperties(
+            name="HotDIW",
+            density_kg_m3=998.0,
+            viscosity_mpa_s=1.0,
+            surface_tension_mn_m=72.8,
+            temperature_c=60.0,
+        ).to_si()
+        p_main = np.array([0.05, 0.0], dtype=np.float64)
+        p_side = np.array([-0.06, 0.0], dtype=np.float64)
+        solver, _ = self._make_solver()
+        grid = solver.grid
+        solver.step(
+            0.05,
+            rpm_to_rad_per_s(100.0, "ccw"),
+            hot_fluid,
+            ml_per_min_to_m3_per_s(1000.0),
+            p_main,
+            side_flow_rate_m3_s=ml_per_min_to_m3_per_s(1000.0),
+            side_nozzle_pos_wafer_m=p_side,
+        )
+        t_film = solver.state().t_film_k
+        assert t_film is not None
+        near_main = grid.wafer_mask & (np.hypot(grid.x_m - p_main[0], grid.y_m - p_main[1]) < 0.01)
+        near_side = grid.wafer_mask & (np.hypot(grid.x_m - p_side[0], grid.y_m - p_side[1]) < 0.01)
+        assert float(np.max(t_film[near_main])) > 320.0
+        assert float(np.max(t_film[near_side])) > 320.0
+
+        # Extreme ratio (3000 / 1 mL/min): main footprint stays warmer over a wider ring than tiny side trickle
+        s_ext, _ = self._make_solver()
+        ring_main = grid.wafer_mask & (
+            np.abs(np.hypot(grid.x_m - p_main[0], grid.y_m - p_main[1]) - 0.025) < 0.008
+        )
+        ring_side = grid.wafer_mask & (
+            np.abs(np.hypot(grid.x_m - p_side[0], grid.y_m - p_side[1]) - 0.025) < 0.008
+        )
+        s_ext.h[grid.wafer_mask] = um_to_m(50.0)
+        s_ext._update_thermal_and_viscosity(
+            0.0,
+            rpm_to_rad_per_s(100.0, "ccw"),
+            hot_fluid,
+            ml_per_min_to_m3_per_s(3000.0),
+            float(p_main[0]),
+            float(p_main[1]),
+            ml_per_min_to_m3_per_s(1.0),
+            float(p_side[0]),
+            float(p_side[1]),
+        )
+        assert float(np.mean(s_ext.t_film_k[ring_main])) > float(
+            np.mean(s_ext.t_film_k[ring_side])
+        )
+
 
 
 
