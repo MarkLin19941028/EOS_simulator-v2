@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Sequence
 
 import numpy as np
+from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfig
 from eos_sim.core.kinematics import KinematicsState, build_kinematics_timeline
@@ -774,7 +775,9 @@ def export_moving_pattern_csv(
         recipe, machine_config, sim_config, sample_fps=sample_fps
     )
 
-    def _pair_or_nan(pos: tuple[float, float] | None) -> tuple[float, float]:
+    def _pair_or_nan(
+        pos: tuple[float, float] | NDArray[np.float64] | None,
+    ) -> tuple[float, float]:
         return (float(pos[0]), float(pos[1])) if pos is not None else (math.nan, math.nan)
 
     with path.open("w", encoding="utf-8-sig", newline="") as f:
@@ -874,7 +877,7 @@ def render_moving_pattern_png(
     t_side_list: list[float] = []
     def _append_active_point(
         is_active: bool,
-        pos: tuple[float, float] | None,
+        pos: tuple[float, float] | NDArray[np.float64] | None,
         t_val: float,
         xs: list[float],
         ys: list[float],

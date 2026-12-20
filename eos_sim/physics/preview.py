@@ -896,7 +896,7 @@ def _is_on_wafer(cx: float | None, cy: float | None, wafer_radius_mm: float | No
 def _append_optional_pair(
     xs: list[float | None],
     ys: list[float | None],
-    pair: tuple[float, float] | None,
+    pair: tuple[float, float] | NDArray[np.float64] | None,
 ) -> None:
     if pair is not None:
         xs.append(round(float(pair[0]), 2))
@@ -1293,7 +1293,7 @@ def build_live_preview_bundle(
             f_wy.append(None)
 
         active_arm_obj = machine.arms.get(st.active_arm_id)
-        branch_pair: tuple[float, float] | None = None
+        branch_pair: tuple[float, float] | NDArray[np.float64] | None = None
         if (
             active_arm_obj is not None
             and active_arm_obj.has_side_nozzle
