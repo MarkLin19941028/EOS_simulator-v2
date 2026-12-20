@@ -2,7 +2,25 @@
 
 from __future__ import annotations
 
-from eos_sim.core.models import FluidProperties, Process, SpinParams, Step
+from eos_sim.core.config import SimConfig
+from eos_sim.core.kinematics import (
+    build_kinematics_timeline,
+    find_incompatible_process_arms,
+)
+from eos_sim.core.models import (
+    FluidProperties,
+    MachineConfig,
+    Process,
+    Recipe,
+    SpinParams,
+    Step,
+)
+import pytest
+from eos_sim.ui.app import (
+    DEFAULT_DUAL_MAIN_FLOW_ML_MIN,
+    DEFAULT_DUAL_SIDE_FLOW_ML_MIN,
+    apply_arm_change,
+)
 from eos_sim.ui.process_strip import (
     apply_process_strip_action,
     build_process_cards_payload,
@@ -70,6 +88,48 @@ class TestProcessStripPayload:
     def test_single_process_disables_delete(self) -> None:
         payload = build_process_cards_payload([default_new_process()], selected_idx=0)
         assert payload["cards"][0]["can_delete"] is False
+
+    def test_dual_nozzle_keeps_concise_arm_label_and_flags_missing_arms(self) -> None:
+        procs = [
+            Process(
+                arm_id=2,
+                flow_rate_ml_min=1000.0,
+                side_flow_rate_ml_min=500.0,
+                total_duration_s=5.0,
+            ),
+            Process(arm_id=3, flow_rate_ml_min=800.0, total_duration_s=4.0),
+            Process(arm_id=0, flow_rate_ml_min=0.0, total_duration_s=3.0),
+        ]
+        treos = MachineConfig.treos()
+        recipe = Recipe(name="eos_to_treos", processes=procs)
+
+        incompat = find_incompatible_process_arms(recipe, treos)
+        assert incompat == [(1, 3)]
+        assert procs[1].arm_id == 3  # unmodified
+
+        with pytest.raises(ValueError, match="Arm 3"):
+            build_kinematics_timeline(recipe, treos, SimConfig())
+
+        payload = build_process_cards_payload(
+            procs, selected_idx=0, available_arm_ids=treos.arms.keys()
+        )
+        cards = payload["cards"]
+        assert cards[0]["arm_label"] == "Arm 2"
+        assert cards[0]["arm_missing"] is False
+        assert cards[1]["arm_label"] == "Arm 3"
+        assert cards[1]["arm_missing"] is True
+        assert cards[2]["arm_label"] == "Dry Spin"
+        assert cards[2]["arm_missing"] is False
+
+    def test_clone_process_preserves_side_flow_rate(self) -> None:
+        orig = Process(
+            arm_id=2,
+            flow_rate_ml_min=1000.0,
+            side_flow_rate_ml_min=450.0,
+            total_duration_s=6.0,
+        )
+        copied = clone_process(orig)
+        assert copied.side_flow_rate_ml_min == pytest.approx(450.0)
 
 
 class TestProcessStripActions:
@@ -178,3 +238,50 @@ class TestProcessStripActions:
         assert sel == 1
         assert mutated is False
         assert [p.fluid.name for p in procs] == ["DIW", "DHF", "IPA"]
+
+    def test_switch_dry_spin_to_dual_nozzle_initializes_steps_and_default_flows(self) -> None:
+        treos = MachineConfig.treos()
+        proc = Process(
+            arm_id=0,
+            flow_rate_ml_min=0.0,
+            side_flow_rate_ml_min=0.0,
+            total_duration_s=10.0,
+            steps=[],
+        )
+        reset_flows = apply_arm_change(proc, prev_arm_id=0, new_arm_id=2, machine=treos)
+        assert reset_flows is True
+        assert proc.arm_id == 2
+        assert proc.flow_rate_ml_min == DEFAULT_DUAL_MAIN_FLOW_ML_MIN
+        assert proc.side_flow_rate_ml_min == DEFAULT_DUAL_SIDE_FLOW_ML_MIN
+        assert proc.steps == [Step(pos=0.0, speed=0.0)]
+
+    def test_switch_single_arm_to_dual_nozzle_resets_flows_and_preserves_steps(self) -> None:
+        treos = MachineConfig.treos()
+        existing_steps = [Step(pos=-50.0, speed=20.0), Step(pos=50.0, speed=40.0)]
+        proc = Process(
+            arm_id=1,
+            flow_rate_ml_min=300.0,
+            side_flow_rate_ml_min=0.0,
+            total_duration_s=10.0,
+            steps=list(existing_steps),
+        )
+        reset_flows = apply_arm_change(proc, prev_arm_id=1, new_arm_id=2, machine=treos)
+        assert reset_flows is True
+        assert proc.flow_rate_ml_min == DEFAULT_DUAL_MAIN_FLOW_ML_MIN
+        assert proc.side_flow_rate_ml_min == DEFAULT_DUAL_SIDE_FLOW_ML_MIN
+        assert proc.steps == existing_steps
+
+    def test_switch_dry_spin_to_single_nozzle_initializes_steps_without_flow_reset(self) -> None:
+        treos = MachineConfig.treos()
+        proc = Process(
+            arm_id=0,
+            flow_rate_ml_min=250.0,
+            side_flow_rate_ml_min=0.0,
+            total_duration_s=10.0,
+            steps=[],
+        )
+        reset_flows = apply_arm_change(proc, prev_arm_id=0, new_arm_id=1, machine=treos)
+        assert reset_flows is False
+        assert proc.arm_id == 1
+        assert proc.flow_rate_ml_min == 250.0
+        assert proc.steps == [Step(pos=0.0, speed=0.0)]

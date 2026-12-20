@@ -7,10 +7,15 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from eos_sim.core.models import (
+    DEFAULT_SIDE_NOZZLE_ANGLE_OFFSET_DEG,
+    DEFAULT_SIDE_NOZZLE_BRANCH_DIST_MM,
+    DEFAULT_SIDE_NOZZLE_LENGTH_MM,
+    DispenseArm,
     EnvironmentProperties,
     FluidProperties,
     MachineConfig,
     WaferGeometry,
+    make_default_dispense_arm,
 )
 from eos_sim.core.presets import PresetCategory, PresetItem, PresetLibrary
 from eos_sim.physics.film_solver import derive_critical_dewetting_thickness_m
@@ -123,6 +128,48 @@ _ACTIVE_KEYS: dict[str, str] = {
     "tool": "active_tool",
     "environment": "active_environment",
 }
+
+
+def add_tool_arm(tool: MachineConfig) -> MachineConfig:
+    """Return a copy of ``tool`` with one new default dispense arm appended."""
+    next_id = max(tool.arms.keys(), default=0) + 1
+    arms = dict(tool.arms)
+    arms[next_id] = make_default_dispense_arm(next_id)
+    return replace(tool, arms=arms)
+
+
+def remove_tool_arm(tool: MachineConfig, arm_id: int) -> MachineConfig:
+    """Return a copy of ``tool`` without ``arm_id``, enforcing at least 1 arm remains."""
+    if arm_id not in tool.arms:
+        raise KeyError(f"Arm {arm_id} not found on tool {tool.name!r}")
+    if len(tool.arms) <= 1:
+        raise ValueError("Tool must keep at least 1 dispense arm")
+    arms = {aid: arm for aid, arm in tool.arms.items() if aid != arm_id}
+    return replace(tool, arms=arms)
+
+
+def set_arm_side_nozzle(
+    arm: DispenseArm,
+    enabled: bool,
+    *,
+    length_mm: float = DEFAULT_SIDE_NOZZLE_LENGTH_MM,
+    angle_offset_deg: float = DEFAULT_SIDE_NOZZLE_ANGLE_OFFSET_DEG,
+    branch_dist_mm: float = DEFAULT_SIDE_NOZZLE_BRANCH_DIST_MM,
+) -> DispenseArm:
+    """Return a copy of ``arm`` with side-nozzle geometry enabled or cleared."""
+    if not enabled:
+        return replace(
+            arm,
+            side_arm_length_mm=None,
+            side_arm_angle_offset_deg=None,
+            side_arm_branch_dist_mm=None,
+        )
+    return replace(
+        arm,
+        side_arm_length_mm=float(length_mm),
+        side_arm_angle_offset_deg=float(angle_offset_deg),
+        side_arm_branch_dist_mm=float(branch_dist_mm),
+    )
 
 
 def apply_active_selection(
@@ -374,21 +421,37 @@ def _edit_tool(st: Any, item: MachineConfig, k: str) -> MachineConfig:
         nozzle_radius_mm=nozzle_radius_mm,
         nozzle_z_height_mm=nozzle_z_height_mm,
     )
-    arms = dict(edited.arms)
+    draft_key = f"_ps_tool_arms_draft_{k}"
+    state = st.session_state
+    source_arms = state.get(draft_key)
+    if not isinstance(source_arms, dict) or not source_arms:
+        source_arms = dict(edited.arms)
+    arms: dict[int, DispenseArm] = {}
     _ARM_PT_HELP = {
         "pivot_mm": "Chamber (X, Y) coordinates of the arm pivot axis in mm. Valid: finite real numbers.",
         "home_mm": "Chamber (X, Y) coordinates of the arm home/park position in mm. Valid: finite real numbers.",
         "p_start_mm": "Chamber (X, Y) coordinates of the sweep arc start (-100%) in mm. Valid: finite real numbers.",
         "p_end_mm": "Chamber (X, Y) coordinates of the sweep arc end (+100%) in mm. Valid: finite real numbers.",
     }
-    for arm_id, arm in sorted(item.arms.items()):
+    can_delete_arm = len(source_arms) > 1
+    for arm_id, arm in sorted(source_arms.items()):
         with st.expander(f"Arm Geometry (Arm {arm_id})"):
-            ca, _, _ = st.columns(3)
+            ca, _, c_del = st.columns([2, 2, 1])
             with ca:
                 length = _num(
                     st, "arm_length_mm", arm.arm_length_mm, f"{k}_a{arm_id}_len",
                     "Rigid arm radius from pivot to nozzle tip in mm. Valid: > 0.",
                 )
+            with c_del:
+                if st.button(
+                    "Delete Arm",
+                    key=f"{k}_a{arm_id}_del",
+                    disabled=not can_delete_arm,
+                    use_container_width=True,
+                ):
+                    updated = remove_tool_arm(replace(edited, arms=source_arms), arm_id)
+                    state[draft_key] = dict(updated.arms)
+                    st.rerun()
             pts: dict[str, Any] = {}
             pt_fields = ("pivot_mm", "home_mm", "p_start_mm", "p_end_mm")
             for row_start in (0, 2):
@@ -401,7 +464,61 @@ def _edit_tool(st: Any, item: MachineConfig, k: str) -> MachineConfig:
                     with cols[pair_idx * 2 + 1]:
                         y = _num(st, f"{fld} y", y0, f"{k}_a{arm_id}_{fld}_y", h_txt)
                     pts[fld] = (x, y)
-            arms[arm_id] = replace(arm, arm_length_mm=length, **pts)
+            has_side = bool(
+                st.checkbox(
+                    "Has Side Nozzle",
+                    value=arm.has_side_nozzle,
+                    key=f"{k}_a{arm_id}_has_side",
+                    help="Enable optional secondary side-nozzle arm branching off the main dispense arm.",
+                )
+            )
+            updated_arm = replace(arm, arm_length_mm=length, **pts)
+            if has_side:
+                cs1, cs2, cs3 = st.columns(3)
+                with cs1:
+                    s_len = _num(
+                        st,
+                        "side_arm_length_mm",
+                        arm.side_arm_length_mm
+                        if arm.side_arm_length_mm is not None
+                        else DEFAULT_SIDE_NOZZLE_LENGTH_MM,
+                        f"{k}_a{arm_id}_side_len",
+                        "Length of the secondary side arm from branch point to side nozzle tip (mm). Valid: > 0.",
+                    )
+                with cs2:
+                    s_off = _num(
+                        st,
+                        "side_arm_angle_offset_deg",
+                        arm.side_arm_angle_offset_deg
+                        if arm.side_arm_angle_offset_deg is not None
+                        else DEFAULT_SIDE_NOZZLE_ANGLE_OFFSET_DEG,
+                        f"{k}_a{arm_id}_side_off",
+                        "Angle offset of the side arm relative to the main arm direction (degrees).",
+                    )
+                with cs3:
+                    s_br = _num(
+                        st,
+                        "side_arm_branch_dist_mm",
+                        arm.side_arm_branch_dist_mm
+                        if arm.side_arm_branch_dist_mm is not None
+                        else min(DEFAULT_SIDE_NOZZLE_BRANCH_DIST_MM, length),
+                        f"{k}_a{arm_id}_side_br",
+                        "Distance from the main arm pivot to the side arm branch point (mm). Valid: [0, arm_length_mm].",
+                    )
+                updated_arm = set_arm_side_nozzle(
+                    updated_arm,
+                    True,
+                    length_mm=s_len,
+                    angle_offset_deg=s_off,
+                    branch_dist_mm=s_br,
+                )
+            else:
+                updated_arm = set_arm_side_nozzle(updated_arm, False)
+            arms[arm_id] = updated_arm
+    if st.button("+ Add Arm", key=f"{k}_add_arm"):
+        updated = add_tool_arm(replace(edited, arms=arms))
+        state[draft_key] = dict(updated.arms)
+        st.rerun()
     return replace(edited, arms=arms)
 
 
@@ -496,6 +613,8 @@ def _render_category_tab(st: Any, library: PresetLibrary, category: PresetCatego
 
     def _apply_action_result(res: ActionResult, *, reset_confirm: bool = False) -> None:
         if res.ok:
+            if category == "tool":
+                state.pop(f"_ps_tool_arms_draft_{k}", None)
             if res.active_name is not None:
                 state[pending_sel_key] = res.active_name
             if reset_confirm:

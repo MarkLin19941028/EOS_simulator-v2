@@ -39,6 +39,7 @@ from eos_sim.calibration import (
     should_use_log_scale,
 )
 from eos_sim.core.config import PARAMETER_REGISTRY, SimConfig
+from eos_sim.core.kinematics import find_incompatible_process_arms
 from eos_sim.core.models import (
     EnvironmentProperties,
     FluidProperties,
@@ -487,6 +488,9 @@ def _render_live_preview_section(
     fast_key = f"{base_key}|res={fast_res}"
     sim_key = f"{base_key}|res={sim_res}"
 
+    incompatible_arms = find_incompatible_process_arms(recipe, machine)
+    has_incompatible_arms = bool(incompatible_arms)
+
     with st.container(key="sim_header_row"):
         h_title, h_btn, h_run, h_status = st.columns(
             [0.9, 1.05, 1.35, 2.7], vertical_alignment="center"
@@ -495,14 +499,26 @@ def _render_live_preview_section(
             st.subheader("Simulator")
         with h_btn:
             refresh_clicked = st.button(
-                "Refresh Preview", key="btn_refresh_live_preview", type="primary"
+                "Refresh Preview",
+                key="btn_refresh_live_preview",
+                type="primary",
+                disabled=has_incompatible_arms,
             )
         with h_run:
             run_sim_clicked = st.button(
                 "Run Liquid Simulation",
                 key="btn_run_film_simulation",
                 help=f"Run high-resolution {sim_res}×{sim_res} continuum film simulation using Rendor Settings.",
+                disabled=has_incompatible_arms,
             )
+
+    if has_incompatible_arms:
+        details = _format_incompatible_arms(incompatible_arms)
+        st.error(
+            f"Simulation blocked: active Tool '{machine.name}' is missing {details}. "
+            "Switch Tools or update the affected Dispense Arm(s)."
+        )
+        return
 
     auto_update = bool(st.session_state.live_preview_auto_update)
 
@@ -836,26 +852,85 @@ def _format_fluid_option(
     return f"{raw_item.name} ({raw_item.temperature_c:g}°C, {etch_tag})"
 
 
+DEFAULT_DUAL_MAIN_FLOW_ML_MIN: float = 1000.0
+DEFAULT_DUAL_SIDE_FLOW_ML_MIN: float = 500.0
+
+
+def _format_incompatible_arms(incompatible_arms: list[tuple[int, int]]) -> str:
+    return ", ".join(f"Process {i + 1} (Arm {a})" for i, a in incompatible_arms)
+
+
+def apply_arm_change(
+    proc: Process,
+    prev_arm_id: int,
+    new_arm_id: int,
+    machine: MachineConfig,
+) -> bool:
+    """Apply an arm selection change to ``proc``.
+
+    Initializes a default static step when transitioning from Dry Spin (0) to a
+    wet arm, and applies default Main/Side flows when switching onto a
+    dual-nozzle arm. Returns True when default flows were applied.
+    """
+    proc.arm_id = int(new_arm_id)
+    if proc.arm_id == prev_arm_id:
+        return False
+    if prev_arm_id == 0 and proc.arm_id != 0 and not proc.steps:
+        proc.steps = [Step(pos=0.0, speed=0.0)]
+    chosen_arm = machine.arms.get(proc.arm_id)
+    if chosen_arm is not None and chosen_arm.has_side_nozzle:
+        proc.flow_rate_ml_min = DEFAULT_DUAL_MAIN_FLOW_ML_MIN
+        proc.side_flow_rate_ml_min = DEFAULT_DUAL_SIDE_FLOW_ML_MIN
+        return True
+    return False
+
+
 def _render_process_controls(
     idx: int,
     proc: Process,
     *,
     rev: int,
     library: PresetLibrary | None = None,
+    machine: MachineConfig | None = None,
 ) -> None:
-    """Render process kinematics, fluid preset, and spin controls."""
+    """Render process kinematics, fluid preset, and spin controls in a 4-row aligned layout."""
     lib = library or st.session_state.get("preset_library") or PresetLibrary()
+    tool = machine or st.session_state.get("active_tool") or MachineConfig.eos()
 
-    # Row 1: Dispense Arm | Fluid | Flow Rate
-    r1_c1, r1_c2, r1_c3 = st.columns([0.95, 1.35, 1.0], gap="small")
-    with r1_c1:
-        proc.arm_id = st.selectbox(
-            "Dispense Arm",
-            options=[0, 1, 2, 3],
-            index=[0, 1, 2, 3].index(proc.arm_id),
-            format_func=lambda a: "None (Dry Spin)" if a == 0 else f"Arm {a}",
-            key=f"arm_{rev}_{idx}",
+    arm_options = [0, *sorted(tool.arms.keys())]
+    if proc.arm_id not in arm_options:
+        arm_options.append(proc.arm_id)
+    prev_arm_id = proc.arm_id
+
+    if proc.arm_id != 0 and proc.arm_id not in tool.arms:
+        st.warning(
+            f"Arm {proc.arm_id} is not available on active Tool '{tool.name}'. "
+            "Simulation is blocked until you switch Tools or choose an available Dispense Arm."
         )
+
+    # Row 1: Dispense Arm | Fluid
+    r1_c1, r1_c2 = st.columns([1.0, 1.0], gap="small")
+    with r1_c1:
+        def _fmt_arm(a: int) -> str:
+            if a == 0:
+                return "None (Dry Spin)"
+            if a not in tool.arms:
+                return f"Arm {a} (missing)"
+            return f"Arm {a}"
+
+        selected_arm_id = int(
+            st.selectbox(
+                "Dispense Arm",
+                options=arm_options,
+                index=arm_options.index(proc.arm_id),
+                format_func=_fmt_arm,
+                key=f"arm_{rev}_{idx}",
+            )
+        )
+        if apply_arm_change(proc, prev_arm_id, selected_arm_id, tool):
+            st.session_state[f"flow_{rev}_{idx}"] = DEFAULT_DUAL_MAIN_FLOW_ML_MIN
+            st.session_state[f"side_flow_{rev}_{idx}"] = DEFAULT_DUAL_SIDE_FLOW_ML_MIN
+            st.rerun()
     with r1_c2:
         fluid_names = lib.list_preset_names("fluid")
         fluid_options = (
@@ -872,21 +947,52 @@ def _render_process_controls(
             chosen_fluid = lib.get_preset("fluid", selected_fluid)
             assert isinstance(chosen_fluid, FluidProperties)
             proc.fluid = chosen_fluid
-    with r1_c3:
-        proc.flow_rate_ml_min = float(
-            st.number_input(
-                "Flow Rate (mL/min)",
-                min_value=0.0,
-                max_value=5000.0,
-                value=float(proc.flow_rate_ml_min if proc.arm_id != 0 else 0.0),
-                disabled=(proc.arm_id == 0),
-                key=f"flow_{rev}_{idx}",
-            )
-        )
 
-    # Row 2: Spin Mode | RPM (or Start RPM / End RPM), aligned with Row 1 columns
-    r2_c1, r2_c2, r2_c3 = st.columns([0.95, 1.35, 1.0], gap="small")
-    with r2_c1:
+    # Row 2: Flow Rate (single/Dry Spin) or Main | Side Flow Rate (dual-nozzle arm)
+    active_arm = tool.arms.get(proc.arm_id) if proc.arm_id != 0 else None
+    is_dual = active_arm is not None and active_arm.has_side_nozzle
+    r2_c1, r2_c2 = st.columns([1.0, 1.0], gap="small")
+    if is_dual:
+        with r2_c1:
+            proc.flow_rate_ml_min = float(
+                st.number_input(
+                    "Main Flow Rate (mL/min)",
+                    min_value=0.0,
+                    max_value=5000.0,
+                    value=float(proc.flow_rate_ml_min),
+                    key=f"flow_{rev}_{idx}",
+                )
+            )
+        with r2_c2:
+            proc.side_flow_rate_ml_min = float(
+                st.number_input(
+                    "Side Flow Rate (mL/min)",
+                    min_value=0.0,
+                    max_value=5000.0,
+                    value=float(proc.side_flow_rate_ml_min),
+                    key=f"side_flow_{rev}_{idx}",
+                )
+            )
+    else:
+        with r2_c1:
+            proc.flow_rate_ml_min = float(
+                st.number_input(
+                    "Flow Rate (mL/min)",
+                    min_value=0.0,
+                    max_value=5000.0,
+                    value=float(proc.flow_rate_ml_min if proc.arm_id != 0 else 0.0),
+                    disabled=(proc.arm_id == 0),
+                    key=f"flow_{rev}_{idx}",
+                )
+            )
+
+    # Row 3: Spin Mode | RPM (or Start RPM | End RPM in Speed Ramp mode)
+    if proc.spin_params.mode == "Simple":
+        r3_c1, r3_c2 = st.columns([1.0, 1.0], gap="small")
+        r3_c3 = None
+    else:
+        r3_c1, r3_c2, r3_c3 = st.columns([1.0, 0.5, 0.5], gap="small")
+    with r3_c1:
         spin_mode = st.selectbox(
             "Spin Mode",
             options=["Simple", "Speed Ramp"],
@@ -894,7 +1000,7 @@ def _render_process_controls(
             key=f"spin_mode_{rev}_{idx}",
         )
     if spin_mode == "Simple":
-        with r2_c2:
+        with r3_c2:
             rpm_val = float(
                 st.number_input(
                     "RPM",
@@ -906,7 +1012,7 @@ def _render_process_controls(
             )
         proc.spin_params = SpinParams(mode="Simple", rpm=rpm_val)
     else:
-        with r2_c2:
+        with r3_c2:
             sr_val = float(
                 st.number_input(
                     "Start RPM",
@@ -916,7 +1022,8 @@ def _render_process_controls(
                     key=f"srpm_{rev}_{idx}",
                 )
             )
-        with r2_c3:
+        end_col = r3_c3 if r3_c3 is not None else r3_c2
+        with end_col:
             er_val = float(
                 st.number_input(
                     "End RPM",
@@ -928,9 +1035,9 @@ def _render_process_controls(
             )
         proc.spin_params = SpinParams(mode="Speed Ramp", start_rpm=sr_val, end_rpm=er_val)
 
-    # Row 3: Process Time, aligned with Dispense Arm / Spin Mode
-    r3_c1, _, _ = st.columns([0.95, 1.35, 1.0], gap="small")
-    with r3_c1:
+    # Row 4: Process Time (s)
+    r4_c1, _ = st.columns([1.0, 1.0], gap="small")
+    with r4_c1:
         proc.total_duration_s = float(
             st.number_input(
                 "Process Time (s)",
@@ -1173,7 +1280,7 @@ def _render_recipe_editor_page() -> None:
                 left_col, right_col = st.columns([1.0, 1.55], gap="medium")
                 with left_col:
                     _render_process_controls(
-                        selected_idx, proc, rev=rev, library=library
+                        selected_idx, proc, rev=rev, library=library, machine=machine
                     )
                 if proc.arm_id == 0:
                     st.rerun()
@@ -1203,7 +1310,7 @@ def _render_recipe_editor_page() -> None:
                             st.rerun()
             else:
                 _render_process_controls(
-                    selected_idx, proc, rev=rev, library=library
+                    selected_idx, proc, rev=rev, library=library, machine=machine
                 )
                 if prev_arm_id == 0 and proc.arm_id != 0:
                     if not proc.steps:
@@ -1211,7 +1318,11 @@ def _render_recipe_editor_page() -> None:
                     st.rerun()
 
     with process_strip_slot:
-        strip_action = render_process_strip(recipe.processes, selected_idx)
+        strip_action = render_process_strip(
+            recipe.processes,
+            selected_idx,
+            available_arm_ids=machine.arms.keys(),
+        )
         if isinstance(strip_action, dict) and _consume_component_nonce(
             "last_process_strip_nonce", strip_action
         ):
@@ -1300,8 +1411,16 @@ def _render_por_comparison_page() -> None:
                 key="cmp_include_charging",
             )
         c_cur, c_up = st.columns([1.2, 2.0])
+        cur_incompat = find_incompatible_process_arms(recipe, machine)
         with c_cur:
-            if st.button("Run Current Editor Recipe & Add", type="primary"):
+            if cur_incompat:
+                details = _format_incompatible_arms(cur_incompat)
+                st.warning(f"Active Tool '{machine.name}' is missing {details}.")
+            if st.button(
+                "Run Current Editor Recipe & Add",
+                type="primary",
+                disabled=bool(cur_incompat),
+            ):
                 st.session_state.comparison_job_errors = []
                 jid = mgr.submit_simulation(
                     recipe,
@@ -1328,6 +1447,13 @@ def _render_por_comparison_page() -> None:
                 for uf in uploaded_list:
                     try:
                         bundle = parse_recipe_bytes(uf.name, uf.getvalue())
+                        up_incompat = find_incompatible_process_arms(bundle.recipe, machine)
+                        if up_incompat:
+                            details = _format_incompatible_arms(up_incompat)
+                            st.session_state.comparison_job_errors.append(
+                                f"Cannot run {uf.name}: active Tool '{machine.name}' is missing {details}."
+                            )
+                            continue
                         jid = mgr.submit_simulation(
                             bundle.recipe,
                             machine,

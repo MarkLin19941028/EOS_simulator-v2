@@ -152,6 +152,7 @@ DEFAULT_TOOL_PRESETS: MappingProxyType[str, MachineConfig] = MappingProxyType(
     {
         "EOS": MachineConfig.eos(),
         "DNS": MachineConfig.dns(),
+        "TREOS": MachineConfig.treos(),
     }
 )
 
@@ -274,16 +275,20 @@ class PresetLibrary:
                 raise ValueError("Preset library root must be a JSON object")
 
             loaded: dict[PresetCategory, dict[str, PresetItem]] = {}
-            missing_category = False
+            needs_persist = False
             for cat in PRESET_CATEGORIES:
                 if cat in raw_data:
                     loaded[cat] = _deserialize_category(cat, raw_data[cat])
                 else:
                     loaded[cat] = _seed_category_dict(cat)
-                    missing_category = True
+                    needs_persist = True
+
+            if "TREOS" not in loaded["tool"] and "TREOS" in DEFAULT_TOOL_PRESETS:
+                loaded["tool"]["TREOS"] = _clone_item("tool", DEFAULT_TOOL_PRESETS["TREOS"])
+                needs_persist = True
 
             self._store = loaded
-            if missing_category:
+            if needs_persist:
                 self._persist()
         except Exception:
             self.last_corrupt_backup = _backup_corrupt_file(self.path)

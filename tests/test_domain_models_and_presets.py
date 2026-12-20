@@ -19,6 +19,7 @@ from eos_sim.core.models import (
     FluidPropertiesSI,
     MachineConfig,
     MachineConfigSI,
+    Process,
     WaferGeometry,
     WaferGeometrySI,
     WaferProperties,
@@ -297,7 +298,7 @@ class TestFactoryPresetCatalogs:
     def test_catalog_counts_immutability_and_roundtrips(self) -> None:
         assert len(DEFAULT_WAFER_PRESETS) == 4
         assert len(DEFAULT_FLUID_PRESETS) == 6
-        assert len(DEFAULT_TOOL_PRESETS) == 2
+        assert len(DEFAULT_TOOL_PRESETS) == 3
         assert len(DEFAULT_ENVIRONMENT_PRESETS) == 3
 
         assert set(DEFAULT_FLUID_PRESETS.keys()) == {
@@ -308,7 +309,7 @@ class TestFactoryPresetCatalogs:
             "SC1",
             "SC2",
         }
-        assert set(DEFAULT_TOOL_PRESETS.keys()) == {"EOS", "DNS"}
+        assert set(DEFAULT_TOOL_PRESETS.keys()) == {"EOS", "DNS", "TREOS"}
         assert set(DEFAULT_ENVIRONMENT_PRESETS.keys()) == {
             "Cleanroom Air",
             "Dry N2 Purge",
@@ -508,3 +509,61 @@ class TestSurfaceTensionAndDlvo:
             name="Warm45", ambient_temp_c=30.0, relative_humidity_pct=45.0
         )
         assert fixed.effective_evaporation_rate_um_s(warm_ref_rh) == pytest.approx(0.4)
+
+
+class TestProcessDualNozzle:
+    def test_arm_id_allows_non_negative_integers_and_rejects_negative(self) -> None:
+        p = Process(arm_id=4, flow_rate_ml_min=100.0, total_duration_s=2.0)
+        assert p.arm_id == 4
+        with pytest.raises(ValueError, match="arm_id"):
+            Process(arm_id=-1, flow_rate_ml_min=100.0, total_duration_s=2.0)
+
+    def test_side_flow_rate_default_roundtrip_and_extreme_valid_values(self) -> None:
+        p_default = Process(arm_id=2, flow_rate_ml_min=1000.0, total_duration_s=5.0)
+        assert p_default.side_flow_rate_ml_min == pytest.approx(0.0)
+
+        p_dual = Process(
+            arm_id=2,
+            flow_rate_ml_min=5000.0,
+            side_flow_rate_ml_min=1e-9,
+            total_duration_s=5.0,
+        )
+        restored = Process.from_dict(p_dual.to_dict())
+        assert restored.flow_rate_ml_min == pytest.approx(5000.0)
+        assert restored.side_flow_rate_ml_min == pytest.approx(1e-9)
+
+    def test_invalid_flow_rates_raise_value_error(self) -> None:
+        for bad in (-0.1, float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError, match="side_flow_rate_ml_min"):
+                Process(
+                    arm_id=2,
+                    flow_rate_ml_min=100.0,
+                    side_flow_rate_ml_min=bad,
+                    total_duration_s=2.0,
+                )
+            with pytest.raises(ValueError, match="flow_rate_ml_min"):
+                Process(
+                    arm_id=2,
+                    flow_rate_ml_min=bad,
+                    side_flow_rate_ml_min=0.0,
+                    total_duration_s=2.0,
+                )
+
+    def test_legacy_and_corrupt_json_side_flow_rate(self) -> None:
+        legacy = {
+            "arm_id": 2,
+            "flow_rate_ml_min": 800.0,
+            "total_duration_s": 5.0,
+        }
+        p_legacy = Process.from_dict(legacy)
+        assert p_legacy.side_flow_rate_ml_min == pytest.approx(0.0)
+
+        for corrupt_val in ("abc", None, -10.0, float("nan"), float("inf")):
+            corrupt = {
+                "arm_id": 2,
+                "flow_rate_ml_min": 800.0,
+                "side_flow_rate_ml_min": corrupt_val,
+                "total_duration_s": 5.0,
+            }
+            with pytest.raises(ValueError, match="side_flow_rate_ml_min"):
+                Process.from_dict(corrupt)

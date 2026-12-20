@@ -570,6 +570,32 @@ class FluidProperties:
         )
 
 
+DEFAULT_SIDE_NOZZLE_LENGTH_MM: float = 77.8
+DEFAULT_SIDE_NOZZLE_ANGLE_OFFSET_DEG: float = 60.0
+DEFAULT_SIDE_NOZZLE_BRANCH_DIST_MM: float = 215.5
+
+
+@dataclass(frozen=True)
+class SideNozzleSpec:
+    """Bundled geometry for an optional secondary side nozzle on a dispense arm."""
+
+    length_mm: float
+    angle_offset_deg: float
+    branch_dist_mm: float
+
+
+def make_default_dispense_arm(arm_id: int) -> DispenseArm:
+    """Create a default left-side dispense arm (TREOS Arm 1 geometry) for ``arm_id``."""
+    return DispenseArm(
+        arm_id=arm_id,
+        pivot_mm=(-264.1, -189.41),
+        home_mm=(-264.1, 135.59),
+        arm_length_mm=325.0,
+        p_start_mm=(-113.18938170697878, 98.4284708242073),
+        p_end_mm=(56.931475989428506, -138.7761040008873),
+    )
+
+
 @dataclass(frozen=True)
 class DispenseArm:
     """Circular-arc dispense arm geometry in the stationary chamber frame (mm)."""
@@ -580,12 +606,62 @@ class DispenseArm:
     arm_length_mm: float
     p_start_mm: Point2D
     p_end_mm: Point2D
+    side_arm_length_mm: float | None = None
+    side_arm_angle_offset_deg: float | None = None
+    side_arm_branch_dist_mm: float | None = None
 
     def __post_init__(self) -> None:
-        if self.arm_id not in (1, 2, 3):
-            raise ValueError(f"arm_id must be 1, 2, or 3, got {self.arm_id}")
+        if isinstance(self.arm_id, bool) or self.arm_id < 1:
+            raise ValueError(f"arm_id must be >= 1, got {self.arm_id}")
         if self.arm_length_mm <= 0.0:
             raise ValueError(f"arm_length_mm must be > 0, got {self.arm_length_mm}")
+        side_fields = (
+            self.side_arm_length_mm,
+            self.side_arm_angle_offset_deg,
+            self.side_arm_branch_dist_mm,
+        )
+        if any(v is not None for v in side_fields):
+            spec = self.side_nozzle
+            if spec is None:
+                raise ValueError(
+                    "All three side-nozzle parameters (side_arm_length_mm, "
+                    "side_arm_angle_offset_deg, side_arm_branch_dist_mm) must be set together"
+                )
+            if not (math.isfinite(spec.length_mm) and spec.length_mm > 0.0):
+                raise ValueError(
+                    f"side_arm_length_mm must be finite and > 0, got {spec.length_mm}"
+                )
+            if not math.isfinite(spec.angle_offset_deg):
+                raise ValueError(
+                    f"side_arm_angle_offset_deg must be finite, got {spec.angle_offset_deg}"
+                )
+            if not (
+                math.isfinite(spec.branch_dist_mm)
+                and 0.0 <= spec.branch_dist_mm <= self.arm_length_mm
+            ):
+                raise ValueError(
+                    f"side_arm_branch_dist_mm must be in [0, {self.arm_length_mm}], "
+                    f"got {spec.branch_dist_mm}"
+                )
+
+    @property
+    def side_nozzle(self) -> SideNozzleSpec | None:
+        """Return bundled side-nozzle geometry when all three parameters are set."""
+        if (
+            self.side_arm_length_mm is None
+            or self.side_arm_angle_offset_deg is None
+            or self.side_arm_branch_dist_mm is None
+        ):
+            return None
+        return SideNozzleSpec(
+            length_mm=self.side_arm_length_mm,
+            angle_offset_deg=self.side_arm_angle_offset_deg,
+            branch_dist_mm=self.side_arm_branch_dist_mm,
+        )
+
+    @property
+    def has_side_nozzle(self) -> bool:
+        return self.side_nozzle is not None
 
     @property
     def pivot_np(self) -> NDArray[np.float64]:
@@ -654,6 +730,23 @@ class DispenseArm:
         y = self.pivot_mm[1] + self.arm_length_mm * math.sin(angle_rad)
         return np.array([x, y], dtype=np.float64)
 
+    def side_nozzle_coords_mm(
+        self, angle_rad: float
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
+        """Return (branch_mm, side_tip_mm) in chamber coordinates (mm) for arm angle theta."""
+        spec = self.side_nozzle
+        if spec is None:
+            return None
+        bx = self.pivot_mm[0] + spec.branch_dist_mm * math.cos(angle_rad)
+        by = self.pivot_mm[1] + spec.branch_dist_mm * math.sin(angle_rad)
+        side_angle = angle_rad + deg_to_rad(spec.angle_offset_deg)
+        tx = bx + spec.length_mm * math.cos(side_angle)
+        ty = by + spec.length_mm * math.sin(side_angle)
+        return (
+            np.array([bx, by], dtype=np.float64),
+            np.array([tx, ty], dtype=np.float64),
+        )
+
     def coords_to_angle_rad(self, coords_mm: NDArray[np.float64] | Point2D) -> float:
         """Compute the pivot angle (rad) for chamber coordinates (mm)."""
         return math.atan2(
@@ -679,7 +772,7 @@ class DispenseArm:
         return self.angle_to_coords_mm(start_angle_rad + ratio * angle_diff)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "arm_id": self.arm_id,
             "pivot_mm": list(self.pivot_mm),
             "home_mm": list(self.home_mm),
@@ -687,6 +780,11 @@ class DispenseArm:
             "p_start_mm": list(self.p_start_mm),
             "p_end_mm": list(self.p_end_mm),
         }
+        if self.has_side_nozzle:
+            payload["side_arm_length_mm"] = self.side_arm_length_mm
+            payload["side_arm_angle_offset_deg"] = self.side_arm_angle_offset_deg
+            payload["side_arm_branch_dist_mm"] = self.side_arm_branch_dist_mm
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DispenseArm:
@@ -694,6 +792,9 @@ class DispenseArm:
         home = data["home_mm"]
         p_start = data["p_start_mm"]
         p_end = data["p_end_mm"]
+        raw_len = data.get("side_arm_length_mm")
+        raw_off = data.get("side_arm_angle_offset_deg")
+        raw_br = data.get("side_arm_branch_dist_mm")
         return cls(
             arm_id=int(data["arm_id"]),
             pivot_mm=(float(pivot[0]), float(pivot[1])),
@@ -701,6 +802,9 @@ class DispenseArm:
             arm_length_mm=float(data["arm_length_mm"]),
             p_start_mm=(float(p_start[0]), float(p_start[1])),
             p_end_mm=(float(p_end[0]), float(p_end[1])),
+            side_arm_length_mm=float(raw_len) if raw_len is not None else None,
+            side_arm_angle_offset_deg=float(raw_off) if raw_off is not None else None,
+            side_arm_branch_dist_mm=float(raw_br) if raw_br is not None else None,
         )
 
 
@@ -805,6 +909,28 @@ class MachineConfig:
     def dns(cls) -> MachineConfig:
         """Default DNS tool preset (366 mm/s max nozzle speed)."""
         return cls(name="DNS", max_nozzle_speed_mms=366.0)
+
+    @classmethod
+    def treos(cls) -> MachineConfig:
+        """Default TREOS 2-arm tool preset with side nozzle on Arm 2."""
+        return cls(
+            name="TREOS",
+            max_nozzle_speed_mms=250.0,
+            arms={
+                1: make_default_dispense_arm(1),
+                2: DispenseArm(
+                    arm_id=2,
+                    pivot_mm=(264.1, -189.41),
+                    home_mm=(264.1, 135.59),
+                    arm_length_mm=325.0,
+                    p_start_mm=(113.18938170697878, 98.4284708242073),
+                    p_end_mm=(-56.931475989428506, -138.7761040008873),
+                    side_arm_length_mm=DEFAULT_SIDE_NOZZLE_LENGTH_MM,
+                    side_arm_angle_offset_deg=DEFAULT_SIDE_NOZZLE_ANGLE_OFFSET_DEG,
+                    side_arm_branch_dist_mm=DEFAULT_SIDE_NOZZLE_BRANCH_DIST_MM,
+                ),
+            },
+        )
 
     def with_max_nozzle_speed(
         self, max_nozzle_speed_mms: float, name: str | None = None
@@ -923,19 +1049,29 @@ class Process:
     start_from_center: bool = False
     steps: list[Step] = field(default_factory=list)
     fluid: FluidProperties = field(default_factory=FluidProperties.diw)
+    side_flow_rate_ml_min: float = 0.0
 
     def __post_init__(self) -> None:
-        if self.arm_id not in (0, 1, 2, 3):
-            raise ValueError(f"arm_id must be 0 (None/Dry) or 1, 2, 3, got {self.arm_id}")
-        if self.flow_rate_ml_min < 0.0:
-            raise ValueError(f"flow_rate_ml_min must be >= 0, got {self.flow_rate_ml_min}")
-        if self.total_duration_s <= 0.0:
-            raise ValueError(f"total_duration_s must be > 0, got {self.total_duration_s}")
+        if isinstance(self.arm_id, bool) or self.arm_id < 0:
+            raise ValueError(f"arm_id must be >= 0 (0 for Dry Spin), got {self.arm_id}")
+        if not (math.isfinite(self.flow_rate_ml_min) and self.flow_rate_ml_min >= 0.0):
+            raise ValueError(
+                f"flow_rate_ml_min must be finite and >= 0, got {self.flow_rate_ml_min}"
+            )
+        if not (math.isfinite(self.side_flow_rate_ml_min) and self.side_flow_rate_ml_min >= 0.0):
+            raise ValueError(
+                f"side_flow_rate_ml_min must be finite and >= 0, got {self.side_flow_rate_ml_min}"
+            )
+        if not (math.isfinite(self.total_duration_s) and self.total_duration_s > 0.0):
+            raise ValueError(
+                f"total_duration_s must be finite and > 0, got {self.total_duration_s}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "arm_id": self.arm_id,
             "flow_rate_ml_min": self.flow_rate_ml_min,
+            "side_flow_rate_ml_min": self.side_flow_rate_ml_min,
             "total_duration_s": self.total_duration_s,
             "spin_params": asdict(self.spin_params),
             "start_from_center": self.start_from_center,
@@ -946,9 +1082,24 @@ class Process:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Process:
         sp = data.get("spin_params", {})
+        if "side_flow_rate_ml_min" in data:
+            raw_side = data["side_flow_rate_ml_min"]
+            if raw_side is None or isinstance(raw_side, bool):
+                raise ValueError(
+                    f"side_flow_rate_ml_min must be a number >= 0, got {raw_side!r}"
+                )
+            try:
+                side_flow = float(raw_side)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"side_flow_rate_ml_min must be a number >= 0, got {raw_side!r}"
+                ) from exc
+        else:
+            side_flow = 0.0
         return cls(
             arm_id=int(data["arm_id"]),
             flow_rate_ml_min=float(data["flow_rate_ml_min"]),
+            side_flow_rate_ml_min=side_flow,
             total_duration_s=float(data["total_duration_s"]),
             spin_params=SpinParams.from_dict(sp),
             start_from_center=bool(data.get("start_from_center", False)),

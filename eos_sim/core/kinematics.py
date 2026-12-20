@@ -85,6 +85,7 @@ class TimelineInterval:
     phase_offset_s: float = 0.0
     static_pos_pct: float | None = None
     step_label: str = ""
+    side_flow_rate_ml_min: float = 0.0
 
     @property
     def duration_s(self) -> float:
@@ -110,6 +111,10 @@ class KinematicsState:
     nozzle_speed_mms: float
     step_label: str
     fluid: FluidProperties | None
+    side_flow_rate_ml_min: float = 0.0
+    side_flow_rate_m3_s: float = 0.0
+    side_nozzle_pos_chamber_mm: NDArray[np.float64] | None = None
+    side_nozzle_pos_wafer_mm: NDArray[np.float64] | None = None
 
     @property
     def nozzle_pos_chamber_m(self) -> NDArray[np.float64] | None:
@@ -124,6 +129,20 @@ class KinematicsState:
         if self.nozzle_pos_wafer_mm is None:
             return None
         return self.nozzle_pos_wafer_mm * mm_to_m(1.0)
+
+    @property
+    def side_nozzle_pos_chamber_m(self) -> NDArray[np.float64] | None:
+        """Side nozzle position in stationary chamber frame in SI meters."""
+        if self.side_nozzle_pos_chamber_mm is None:
+            return None
+        return self.side_nozzle_pos_chamber_mm * mm_to_m(1.0)
+
+    @property
+    def side_nozzle_pos_wafer_m(self) -> NDArray[np.float64] | None:
+        """Side nozzle position in rotating wafer frame in SI meters."""
+        if self.side_nozzle_pos_wafer_mm is None:
+            return None
+        return self.side_nozzle_pos_wafer_mm * mm_to_m(1.0)
 
     @property
     def nozzle_speed_ms(self) -> float:
@@ -327,12 +346,20 @@ class KinematicsTimeline:
         )
 
         arm = self._machine.arms.get(iv.active_arm_id) if iv.active_arm_id != 0 else None
-        is_spraying = iv.state == ArmState.RUNNING_PROCESS and iv.active_arm_id != 0
-        flow_ml_min = iv.flow_rate_ml_min if is_spraying else 0.0
+        is_running_wet = iv.state == ArmState.RUNNING_PROCESS and arm is not None
+        flow_ml_min = iv.flow_rate_ml_min if is_running_wet else 0.0
+        side_flow_ml_min = (
+            iv.side_flow_rate_ml_min
+            if (is_running_wet and arm is not None and arm.has_side_nozzle)
+            else 0.0
+        )
         flow_m3_s = ml_per_min_to_m3_per_s(flow_ml_min)
+        side_flow_m3_s = ml_per_min_to_m3_per_s(side_flow_ml_min)
 
         nozzle_chamber: NDArray[np.float64] | None = None
         nozzle_wafer: NDArray[np.float64] | None = None
+        side_chamber: NDArray[np.float64] | None = None
+        side_wafer: NDArray[np.float64] | None = None
         nozzle_speed_mms = 0.0
         step_label = iv.step_label
 
@@ -342,35 +369,44 @@ class KinematicsTimeline:
                     pos_pct, vel_pct_s, step_label = _evaluate_sweep_segments(
                         iv.segments, iv.cycle_time_s, iv.phase_offset_s + local_t
                     )
-                    nozzle_chamber = arm.percent_to_coords_mm(pos_pct)
+                    arm_angle_rad = arm.percent_to_angle_rad(pos_pct)
+                    nozzle_chamber = arm.angle_to_coords_mm(arm_angle_rad)
                     nozzle_speed_mms = abs(vel_pct_s) * arm.arc_length_mm / 200.0
                 else:
                     static_pct = iv.static_pos_pct if iv.static_pos_pct is not None else 0.0
-                    nozzle_chamber = arm.percent_to_coords_mm(static_pct)
+                    arm_angle_rad = arm.percent_to_angle_rad(static_pct)
+                    nozzle_chamber = arm.angle_to_coords_mm(arm_angle_rad)
                     nozzle_speed_mms = 0.0
             else:
-                nozzle_chamber = arm.interpolate_angle_coords_mm(
-                    iv.start_angle_rad, iv.end_angle_rad, frac
-                )
+                angle_diff = normalize_angle_diff_rad(iv.end_angle_rad, iv.start_angle_rad)
+                arm_angle_rad = iv.start_angle_rad + max(0.0, min(1.0, frac)) * angle_diff
+                nozzle_chamber = arm.angle_to_coords_mm(arm_angle_rad)
                 if iv.state not in (ArmState.ARM_CHANGE_PAUSE, ArmState.PAUSE_AT_CENTER) and dur > 0.0:
-                    angle_diff = normalize_angle_diff_rad(iv.end_angle_rad, iv.start_angle_rad)
                     nozzle_speed_mms = abs(angle_diff) * arm.arm_length_mm / dur
 
             nozzle_wafer = _chamber_to_wafer_frame(nozzle_chamber, wafer_angle_rad)
+            side_coords = arm.side_nozzle_coords_mm(arm_angle_rad)
+            if side_coords is not None:
+                _, side_chamber = side_coords
+                side_wafer = _chamber_to_wafer_frame(side_chamber, wafer_angle_rad)
 
         return KinematicsState(
             time_s=t_clamped,
             state=iv.state,
             process_index=iv.process_index,
             active_arm_id=iv.active_arm_id,
-            is_spraying=is_spraying and flow_ml_min > 0.0,
+            is_spraying=is_running_wet and (flow_ml_min > 0.0 or side_flow_ml_min > 0.0),
             flow_rate_ml_min=flow_ml_min,
             flow_rate_m3_s=flow_m3_s,
+            side_flow_rate_ml_min=side_flow_ml_min,
+            side_flow_rate_m3_s=side_flow_m3_s,
             rpm=rpm,
             omega_rad_s=omega_rad_s,
             wafer_angle_rad=wafer_angle_rad,
             nozzle_pos_chamber_mm=nozzle_chamber,
             nozzle_pos_wafer_mm=nozzle_wafer,
+            side_nozzle_pos_chamber_mm=side_chamber,
+            side_nozzle_pos_wafer_mm=side_wafer,
             nozzle_speed_mms=nozzle_speed_mms,
             step_label=step_label,
             fluid=iv.fluid,
@@ -426,6 +462,7 @@ class _TimelineBuilder:
         rpm_start: float | None = None,
         rpm_end: float | None = None,
         flow_rate_ml_min: float = 0.0,
+        side_flow_rate_ml_min: float = 0.0,
         segments: tuple[MotionSegment, ...] = (),
         cycle_time_s: float = 0.0,
         phase_offset_s: float = 0.0,
@@ -449,6 +486,7 @@ class _TimelineBuilder:
                 wafer_angle_start_rad=self.wafer_angle,
                 spin_dir=self.recipe.spin_dir,
                 flow_rate_ml_min=flow_rate_ml_min,
+                side_flow_rate_ml_min=side_flow_rate_ml_min,
                 fluid=fluid,
                 start_angle_rad=start_angle_rad,
                 end_angle_rad=end_angle_rad,
@@ -641,6 +679,7 @@ class _TimelineBuilder:
             rpm_start=rpm_start,
             rpm_end=rpm_end,
             flow_rate_ml_min=proc.flow_rate_ml_min,
+            side_flow_rate_ml_min=proc.side_flow_rate_ml_min if arm.has_side_nozzle else 0.0,
             segments=plan.segments,
             cycle_time_s=plan.cycle_time_s,
             phase_offset_s=phase_offset_s,
@@ -726,6 +765,18 @@ class _TimelineBuilder:
         )
 
 
+def find_incompatible_process_arms(
+    recipe: Recipe,
+    machine: MachineConfig,
+) -> list[tuple[int, int]]:
+    """Return (process_index, arm_id) pairs whose arm_id is missing from machine.arms."""
+    return [
+        (idx, proc.arm_id)
+        for idx, proc in enumerate(recipe.processes)
+        if proc.arm_id != 0 and proc.arm_id not in machine.arms
+    ]
+
+
 def build_kinematics_timeline(
     recipe: Recipe,
     machine: MachineConfig,
@@ -753,11 +804,16 @@ def recommended_kinematic_substeps(
     r_max = 0.0
     for frac in (0.0, 0.5, 1.0):
         st = timeline.sample(t_start_s + frac * dt_seg_s)
-        if st.is_spraying and st.nozzle_pos_wafer_m is not None:
-            omega = abs(float(st.omega_rad_s))
-            r_noz = math.hypot(
-                float(st.nozzle_pos_wafer_m[0]), float(st.nozzle_pos_wafer_m[1])
-            )
+        if not st.is_spraying:
+            continue
+        omega = abs(float(st.omega_rad_s))
+        active_positions: list[NDArray[np.float64]] = []
+        if st.flow_rate_ml_min > 0.0 and st.nozzle_pos_wafer_m is not None:
+            active_positions.append(st.nozzle_pos_wafer_m)
+        if st.side_flow_rate_ml_min > 0.0 and st.side_nozzle_pos_wafer_m is not None:
+            active_positions.append(st.side_nozzle_pos_wafer_m)
+        for pos in active_positions:
+            r_noz = math.hypot(float(pos[0]), float(pos[1]))
             if omega > omega_max:
                 omega_max = omega
             if r_noz > r_max:

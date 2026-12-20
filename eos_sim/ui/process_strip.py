@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Any
 
 from eos_sim.core.models import FluidProperties, Process, SpinParams, Step
@@ -234,6 +235,15 @@ _STRIP_CSS = """
     text-overflow: ellipsis;
 }
 
+.proc-card.arm-missing {
+    border-color: #f59e0b;
+    box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.45);
+}
+
+.proc-card.arm-missing .info-value.arm-wet {
+    color: #fbbf24;
+}
+
 .info-value.arm-wet {
     color: #67e8f9;
 }
@@ -352,7 +362,14 @@ export default function(component) {
 
     function buildCard(card) {
         const el = document.createElement("div");
-        el.className = card.selected ? "proc-card selected" : "proc-card";
+        const cardClasses = ["proc-card"];
+        if (card.selected) {
+            cardClasses.push("selected");
+        }
+        if (card.arm_missing) {
+            cardClasses.push("arm-missing");
+        }
+        el.className = cardClasses.join(" ");
         el.draggable = true;
         el.setAttribute("role", "button");
         el.setAttribute("tabindex", "0");
@@ -412,7 +429,11 @@ export default function(component) {
         const grid = document.createElement("div");
         grid.className = "card-grid";
         grid.appendChild(
-            buildInfoCell("Arm", card.arm_label, card.is_dry ? "arm-dry" : "arm-wet")
+            buildInfoCell(
+                card.arm_missing ? "Arm ⚠" : "Arm",
+                card.arm_label,
+                card.is_dry ? "arm-dry" : "arm-wet"
+            )
         );
         grid.appendChild(buildInfoCell("Fluid", card.fluid_label, ""));
         grid.appendChild(buildInfoCell("RPM", card.rpm_label, ""));
@@ -509,6 +530,7 @@ def clone_process(proc: Process) -> Process:
     return Process(
         arm_id=proc.arm_id,
         flow_rate_ml_min=float(proc.flow_rate_ml_min),
+        side_flow_rate_ml_min=float(proc.side_flow_rate_ml_min),
         total_duration_s=float(proc.total_duration_s),
         spin_params=SpinParams(
             mode=proc.spin_params.mode,
@@ -523,22 +545,30 @@ def clone_process(proc: Process) -> Process:
 
 
 def build_process_cards_payload(
-    processes: list[Process], selected_idx: int
+    processes: list[Process],
+    selected_idx: int,
+    *,
+    available_arm_ids: Collection[int] | None = None,
 ) -> dict[str, Any]:
     """Build JSON-serializable summary cards for the horizontal process strip."""
     n = len(processes)
     clamped = 0 if n == 0 else max(0, min(selected_idx, n - 1))
+    valid_arms = set(available_arm_ids) if available_arm_ids is not None else None
     cards: list[dict[str, Any]] = []
     for idx, proc in enumerate(processes):
         if proc.spin_params.mode == "Speed Ramp":
             rpm_label = f"{proc.spin_params.start_rpm:.0f}→{proc.spin_params.end_rpm:.0f} RPM"
         else:
             rpm_label = f"{proc.spin_params.rpm:.0f} RPM"
+        arm_missing = (
+            valid_arms is not None and proc.arm_id != 0 and proc.arm_id not in valid_arms
+        )
         cards.append(
             {
                 "index": idx,
                 "process_number": idx + 1,
                 "arm_label": "Dry Spin" if proc.arm_id == 0 else f"Arm {proc.arm_id}",
+                "arm_missing": arm_missing,
                 "is_dry": proc.arm_id == 0,
                 "fluid_label": proc.fluid.name,
                 "rpm_label": rpm_label,
@@ -626,12 +656,15 @@ def render_process_strip(
     processes: list[Process],
     selected_idx: int,
     *,
+    available_arm_ids: Collection[int] | None = None,
     key: str = "recipe_process_strip",
 ) -> dict[str, Any] | None:
     """Mount the horizontal interactive process strip and return any triggered action."""
     comp = _get_process_strip_component()
     result = comp(
-        data=build_process_cards_payload(processes, selected_idx),
+        data=build_process_cards_payload(
+            processes, selected_idx, available_arm_ids=available_arm_ids
+        ),
         on_action_change=lambda: None,
         key=key,
     )

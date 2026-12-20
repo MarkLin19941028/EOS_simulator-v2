@@ -303,6 +303,100 @@ class TestPageRegistryAndRender:
         assert any("DLVO" in lbl for lbl in fluid_metrics)
 
 
+class TestToolEditorViewModel:
+    def test_add_remove_arm_and_enforce_minimum_one(self) -> None:
+        from eos_sim.core import MachineConfig
+        from eos_sim.ui.physics_setup import add_tool_arm, remove_tool_arm
+
+        treos = MachineConfig.treos()
+        assert set(treos.arms.keys()) == {1, 2}
+
+        with_arm3 = add_tool_arm(treos)
+        assert set(treos.arms.keys()) == {1, 2}
+        assert set(with_arm3.arms.keys()) == {1, 2, 3}
+        assert with_arm3.arms[3].arm_id == 3
+        assert with_arm3.arms[3].arm_length_mm > 0.0
+
+        eos = MachineConfig.eos()
+        with_arm4 = add_tool_arm(eos)
+        assert set(with_arm4.arms.keys()) == {1, 2, 3, 4}
+        assert with_arm4.arms[4].arm_id == 4
+
+        only_arm1 = remove_tool_arm(treos, 2)
+        assert set(only_arm1.arms.keys()) == {1}
+
+        with pytest.raises(KeyError):
+            remove_tool_arm(only_arm1, 99)
+
+        with pytest.raises(ValueError, match="at least 1"):
+            remove_tool_arm(only_arm1, 1)
+
+    def test_set_arm_side_nozzle_toggle(self) -> None:
+        from eos_sim.core import MachineConfig
+        from eos_sim.ui.physics_setup import set_arm_side_nozzle
+
+        arm1 = MachineConfig.treos().arms[1]
+        assert arm1.has_side_nozzle is False
+
+        enabled = set_arm_side_nozzle(
+            arm1,
+            enabled=True,
+            length_mm=77.8,
+            angle_offset_deg=60.0,
+            branch_dist_mm=215.5,
+        )
+        assert enabled.has_side_nozzle is True
+        assert enabled.side_arm_length_mm == pytest.approx(77.8)
+        assert enabled.side_arm_angle_offset_deg == pytest.approx(60.0)
+        assert enabled.side_arm_branch_dist_mm == pytest.approx(215.5)
+
+        disabled = set_arm_side_nozzle(enabled, enabled=False)
+        assert disabled.has_side_nozzle is False
+        assert disabled.side_arm_length_mm is None
+        assert disabled.side_arm_angle_offset_deg is None
+        assert disabled.side_arm_branch_dist_mm is None
+
+    def test_tool_tab_add_delete_arm_and_side_nozzle_toggle_render(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        at = AppTest.from_function(_physics_setup_script, default_timeout=30)
+        at.run()
+        assert not at.exception
+
+        tool_tab = at.tabs[2]
+        assert "TREOS" in tool_tab.selectbox[0].options
+        tool_tab.selectbox[0].select("TREOS").run()
+        assert not at.exception
+
+        tool_tab = at.tabs[2]
+        side_cbs = [cb for cb in tool_tab.checkbox if cb.label == "Has Side Nozzle"]
+        assert len(side_cbs) == 2
+        assert side_cbs[0].value is False
+        assert side_cbs[1].value is True
+
+        # Add Arm -> 3 arms
+        add_btn = next(b for b in tool_tab.button if b.label == "+ Add Arm")
+        add_btn.click().run()
+        assert not at.exception
+        tool_tab = at.tabs[2]
+        side_cbs = [cb for cb in tool_tab.checkbox if cb.label == "Has Side Nozzle"]
+        assert len(side_cbs) == 3
+
+        # Delete arms until 1 remains, then verify Delete Arm is disabled
+        for expected_remaining in (2, 1):
+            del_btn = next(b for b in at.tabs[2].button if b.label == "Delete Arm")
+            del_btn.click().run()
+            assert not at.exception
+            side_cbs = [cb for cb in at.tabs[2].checkbox if cb.label == "Has Side Nozzle"]
+            assert len(side_cbs) == expected_remaining
+
+        last_del_btn = next(b for b in at.tabs[2].button if b.label == "Delete Arm")
+        assert last_del_btn.disabled is True
+
+
 def _physics_setup_script() -> None:
     from eos_sim.ui.app import _init_session_state, _render_physics_setup_page
 

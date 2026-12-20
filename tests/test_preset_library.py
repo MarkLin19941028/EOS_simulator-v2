@@ -43,7 +43,7 @@ class TestFirstRunInitializationAndCorruptRecovery:
 
         assert len(lib.list_presets("wafer")) == 4
         assert len(lib.list_presets("fluid")) == 6
-        assert len(lib.list_presets("tool")) == 2
+        assert len(lib.list_presets("tool")) == 3
         assert len(lib.list_presets("environment")) == 3
 
         raw = json.loads(presets_path.read_text(encoding="utf-8"))
@@ -81,7 +81,7 @@ class TestFirstRunInitializationAndCorruptRecovery:
         assert lib.last_corrupt_backup.read_text(encoding="utf-8") == corrupt_content
         assert len(lib.list_presets("wafer")) == 4
         assert len(lib.list_presets("fluid")) == 6
-        assert len(lib.list_presets("tool")) == 2
+        assert len(lib.list_presets("tool")) == 3
         assert len(lib.list_presets("environment")) == 3
 
     def test_missing_category_in_valid_json_is_seeded_without_dropping_existing(
@@ -110,7 +110,42 @@ class TestFirstRunInitializationAndCorruptRecovery:
         assert lib.list_preset_names("environment") == ["Custom Chamber"]
         assert len(lib.list_presets("wafer")) == 4
         assert len(lib.list_presets("fluid")) == 6
-        assert len(lib.list_presets("tool")) == 2
+        assert len(lib.list_presets("tool")) == 3
+
+    def test_existing_presets_json_auto_seeds_missing_treos_without_overwriting_custom(
+        self, tmp_path: Path
+    ) -> None:
+        presets_path = tmp_path / "presets.json"
+        custom_eos = MachineConfig.eos().with_max_nozzle_speed(299.0, name="EOS")
+        custom_tool = MachineConfig.eos().with_max_nozzle_speed(410.0, name="MyTool")
+        payload = {
+            "schema_version": PRESET_SCHEMA_VERSION,
+            "wafer": {k: v.to_dict() for k, v in DEFAULT_WAFER_PRESETS.items()},
+            "fluid": {k: v.to_dict() for k, v in DEFAULT_FLUID_PRESETS.items()},
+            "tool": {
+                "EOS": custom_eos.to_dict(),
+                "MyTool": custom_tool.to_dict(),
+            },
+            "environment": {k: v.to_dict() for k, v in DEFAULT_ENVIRONMENT_PRESETS.items()},
+        }
+        presets_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        lib = PresetLibrary(presets_path)
+        assert lib.last_corrupt_backup is None
+        assert set(lib.list_preset_names("tool")) == {"EOS", "MyTool", "TREOS"}
+        assert lib.get_preset("tool", "EOS").max_nozzle_speed_mms == pytest.approx(299.0)
+        assert lib.get_preset("tool", "MyTool").max_nozzle_speed_mms == pytest.approx(410.0)
+        assert lib.get_preset("tool", "TREOS") == MachineConfig.treos()
+
+        # Persisted on disk
+        raw_after = json.loads(presets_path.read_text(encoding="utf-8"))
+        assert "TREOS" in raw_after["tool"]
+
+        # Existing customized TREOS is NOT overwritten on reload
+        custom_treos = MachineConfig.treos().with_max_nozzle_speed(333.0, name="TREOS")
+        lib.upsert_preset("tool", custom_treos)
+        reloaded = PresetLibrary(presets_path)
+        assert reloaded.get_preset("tool", "TREOS").max_nozzle_speed_mms == pytest.approx(333.0)
 
 
 class TestPresetCRUDAndGuards:

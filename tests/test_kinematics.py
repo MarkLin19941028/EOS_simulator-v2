@@ -338,3 +338,232 @@ class TestStartFromCenterAndMultiProcess:
             )
             == 5
         )
+
+
+class TestDualNozzleKinematics:
+    def test_treos_arm2_main_side_both_and_same_arm_transitions(self) -> None:
+        machine = MachineConfig.treos()
+        arm2 = machine.arms[2]
+        cfg = SimConfig()
+        recipe = Recipe(
+            name="treos_seq",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=2,
+                    flow_rate_ml_min=1000.0,
+                    side_flow_rate_ml_min=0.0,
+                    total_duration_s=1.0,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=0.0, speed=0.0)],
+                    fluid=FluidProperties.diw(),
+                ),
+                Process(
+                    arm_id=2,
+                    flow_rate_ml_min=0.0,
+                    side_flow_rate_ml_min=500.0,
+                    total_duration_s=1.0,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=0.0, speed=0.0)],
+                    fluid=FluidProperties.diw(),
+                ),
+                Process(
+                    arm_id=2,
+                    flow_rate_ml_min=1200.0,
+                    side_flow_rate_ml_min=400.0,
+                    total_duration_s=1.0,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=0.0, speed=0.0)],
+                    fluid=FluidProperties.diw(),
+                ),
+            ],
+        )
+        tl = build_kinematics_timeline(recipe, machine, cfg)
+        runs = [iv for iv in tl.intervals if iv.state == ArmState.RUNNING_PROCESS]
+        assert len(runs) == 3
+
+        # Only one return-to-home at the very end; none between the 3 same-arm processes.
+        home_moves = [iv for iv in tl.intervals if iv.state == ArmState.ARM_MOVE_TO_HOME]
+        assert len(home_moves) == 1
+        assert home_moves[0].t_start_s >= runs[-1].t_end_s - 1e-9
+
+        expected_theta = arm2.percent_to_angle_rad(0.0)
+        expected_main = arm2.angle_to_coords_mm(expected_theta)
+        side_coords = arm2.side_nozzle_coords_mm(expected_theta)
+        assert side_coords is not None
+        _, expected_side = side_coords
+
+        # Main only
+        s_main = tl.sample(runs[0].t_start_s + 0.5)
+        assert s_main.is_spraying is True
+        assert s_main.flow_rate_ml_min == pytest.approx(1000.0)
+        assert s_main.side_flow_rate_ml_min == pytest.approx(0.0)
+        assert s_main.side_flow_rate_m3_s == pytest.approx(0.0)
+        assert s_main.nozzle_pos_chamber_mm is not None
+        assert s_main.side_nozzle_pos_chamber_mm is not None
+        assert s_main.side_nozzle_pos_wafer_mm is not None
+        assert s_main.side_nozzle_pos_chamber_m is not None
+        assert s_main.side_nozzle_pos_wafer_m is not None
+        np.testing.assert_allclose(s_main.nozzle_pos_chamber_mm, expected_main, atol=1e-6)
+        np.testing.assert_allclose(s_main.side_nozzle_pos_chamber_mm, expected_side, atol=1e-6)
+
+        # Side only
+        s_side = tl.sample(runs[1].t_start_s + 0.5)
+        assert s_side.is_spraying is True
+        assert s_side.flow_rate_ml_min == pytest.approx(0.0)
+        assert s_side.flow_rate_m3_s == pytest.approx(0.0)
+        assert s_side.side_flow_rate_ml_min == pytest.approx(500.0)
+        assert s_side.side_flow_rate_m3_s == pytest.approx(500.0 * 1e-6 / 60.0)
+
+        # Both active
+        s_both = tl.sample(runs[2].t_start_s + 0.5)
+        assert s_both.is_spraying is True
+        assert s_both.flow_rate_ml_min == pytest.approx(1200.0)
+        assert s_both.side_flow_rate_ml_min == pytest.approx(400.0)
+
+    def test_zero_both_flows_sweeps_without_spraying(self) -> None:
+        machine = MachineConfig.treos()
+        cfg = SimConfig()
+        recipe = Recipe(
+            name="zero_sweep",
+            processes=[
+                Process(
+                    arm_id=2,
+                    flow_rate_ml_min=0.0,
+                    side_flow_rate_ml_min=0.0,
+                    total_duration_s=2.0,
+                    steps=[Step(pos=-50.0, speed=50.0), Step(pos=50.0, speed=50.0)],
+                )
+            ],
+        )
+        tl = build_kinematics_timeline(recipe, machine, cfg)
+        run = next(iv for iv in tl.intervals if iv.state == ArmState.RUNNING_PROCESS)
+        st = tl.sample(run.t_start_s + 0.5)
+        assert st.is_spraying is False
+        assert st.flow_rate_ml_min == pytest.approx(0.0)
+        assert st.side_flow_rate_ml_min == pytest.approx(0.0)
+        assert st.nozzle_speed_mms > 0.0
+
+    def test_non_dual_arm_and_dry_spin_ignore_side_flow(self) -> None:
+        machine = MachineConfig.treos()
+        cfg = SimConfig()
+        recipe = Recipe(
+            name="ignore_side",
+            processes=[
+                Process(
+                    arm_id=1,  # single-nozzle arm on TREOS
+                    flow_rate_ml_min=800.0,
+                    side_flow_rate_ml_min=500.0,
+                    total_duration_s=1.0,
+                    steps=[Step(pos=0.0, speed=0.0)],
+                ),
+                Process(
+                    arm_id=0,  # dry spin
+                    flow_rate_ml_min=800.0,
+                    side_flow_rate_ml_min=500.0,
+                    total_duration_s=1.0,
+                ),
+            ],
+        )
+        tl = build_kinematics_timeline(recipe, machine, cfg)
+        runs = [iv for iv in tl.intervals if iv.state == ArmState.RUNNING_PROCESS]
+        s_arm1 = tl.sample(runs[0].t_start_s + 0.5)
+        assert s_arm1.is_spraying is True
+        assert s_arm1.flow_rate_ml_min == pytest.approx(800.0)
+        assert s_arm1.side_flow_rate_ml_min == pytest.approx(0.0)
+        assert s_arm1.side_flow_rate_m3_s == pytest.approx(0.0)
+        assert s_arm1.side_nozzle_pos_chamber_mm is None
+        assert s_arm1.side_nozzle_pos_wafer_mm is None
+
+        s_dry = tl.sample(runs[1].t_start_s + 0.5)
+        assert s_dry.is_spraying is False
+        assert s_dry.flow_rate_ml_min == pytest.approx(0.0)
+        assert s_dry.side_flow_rate_ml_min == pytest.approx(0.0)
+        assert s_dry.nozzle_pos_chamber_mm is None
+        assert s_dry.side_nozzle_pos_chamber_mm is None
+
+    def test_degenerate_steps_and_extreme_bounds_no_crash(self) -> None:
+        machine = MachineConfig.treos()
+        cfg = SimConfig()
+        recipe = Recipe(
+            name="degenerate",
+            processes=[
+                Process(arm_id=2, flow_rate_ml_min=1e-9, total_duration_s=0.5, steps=[]),
+                Process(
+                    arm_id=2,
+                    flow_rate_ml_min=500.0,
+                    side_flow_rate_ml_min=200.0,
+                    total_duration_s=0.5,
+                    start_from_center=True,
+                    steps=[Step(pos=-100.0, speed=0.0), Step(pos=-100.0, speed=0.0)],
+                ),
+                Process(
+                    arm_id=2,
+                    flow_rate_ml_min=500.0,
+                    side_flow_rate_ml_min=200.0,
+                    total_duration_s=0.5,
+                    start_from_center=False,
+                    steps=[Step(pos=-100.0, speed=0.0), Step(pos=100.0, speed=0.0)],
+                ),
+            ],
+        )
+        tl = build_kinematics_timeline(recipe, machine, cfg)
+        runs = [iv for iv in tl.intervals if iv.state == ArmState.RUNNING_PROCESS]
+        assert len(runs) == 3
+        s0 = tl.sample(runs[0].t_start_s + 0.25)
+        assert s0.is_spraying is True  # tiny positive flow 1e-9 counts as active
+        assert s0.nozzle_pos_chamber_mm is not None
+        assert np.all(np.isfinite(s0.nozzle_pos_chamber_mm))
+
+    def test_recommended_kinematic_substeps_considers_side_nozzle_and_extremes(self) -> None:
+        machine = MachineConfig.treos()
+        cfg = SimConfig()
+        side_only = Recipe(
+            name="side_only",
+            processes=[
+                Process(
+                    arm_id=2,
+                    flow_rate_ml_min=0.0,
+                    side_flow_rate_ml_min=500.0,
+                    total_duration_s=1.0,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=machine.arms[2].center_pos_percent, speed=0.0)],
+                )
+            ],
+        )
+        tl = build_kinematics_timeline(side_only, machine, cfg)
+        run = next(iv for iv in tl.intervals if iv.state == ArmState.RUNNING_PROCESS)
+
+        # dt_seg_s = 0.0 -> 1
+        assert (
+            recommended_kinematic_substeps(
+                tl, run.t_start_s + 0.1, 0.0, max_dt_s=0.02, sigma_m=0.005
+            )
+            == 1
+        )
+        # Main is at wafer center, but side nozzle is off-center -> scales beyond time-only (5)
+        n_side = recommended_kinematic_substeps(
+            tl, run.t_start_s + 0.1, 0.0833, max_dt_s=0.02, sigma_m=0.005
+        )
+        assert n_side > 5
+
+        # Extreme RPM = 4000 clamps to max_substeps
+        fast = Recipe(
+            name="fast_rpm",
+            processes=[
+                Process(
+                    arm_id=2,
+                    flow_rate_ml_min=0.0,
+                    side_flow_rate_ml_min=500.0,
+                    total_duration_s=1.0,
+                    spin_params=SpinParams(mode="Simple", rpm=4000.0),
+                    steps=[Step(pos=machine.arms[2].center_pos_percent, speed=0.0)],
+                )
+            ],
+        )
+        tl_fast = build_kinematics_timeline(fast, machine, cfg)
+        run_fast = next(iv for iv in tl_fast.intervals if iv.state == ArmState.RUNNING_PROCESS)
+        n_fast = recommended_kinematic_substeps(
+            tl_fast, run_fast.t_start_s + 0.1, 0.1, max_dt_s=0.02, sigma_m=0.005, max_substeps=64
+        )
+        assert n_fast == 64

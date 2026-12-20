@@ -137,6 +137,198 @@ class TestDispenseArmAndMachineConfig:
         assert dns_si.nozzle_z_height_m == pytest.approx(0.015)
         assert dns_si.wafer.radius_m == pytest.approx(0.15)
 
+    def test_dispense_arm_flexible_id_and_side_nozzle_roundtrip(self) -> None:
+        arm4 = DispenseArm(
+            arm_id=4,
+            pivot_mm=(264.1, -189.41),
+            home_mm=(264.1, 135.59),
+            arm_length_mm=325.0,
+            p_start_mm=(113.189, 98.428),
+            p_end_mm=(-56.931, -138.776),
+            side_arm_length_mm=77.8,
+            side_arm_angle_offset_deg=60.0,
+            side_arm_branch_dist_mm=215.5,
+        )
+        assert arm4.has_side_nozzle is True
+        restored = DispenseArm.from_dict(arm4.to_dict())
+        assert restored == arm4
+
+        # Backward compatibility: legacy dict omitting side-nozzle fields defaults to None
+        legacy_dict = {
+            "arm_id": 1,
+            "pivot_mm": [-278.0, -220.5],
+            "home_mm": [-248.309, 133.086],
+            "arm_length_mm": 354.83,
+            "p_start_mm": [-115.948, 95.163],
+            "p_end_mm": [66.267, -134.568],
+        }
+        legacy_arm = DispenseArm.from_dict(legacy_dict)
+        assert legacy_arm.has_side_nozzle is False
+        assert legacy_arm.side_arm_length_mm is None
+        assert legacy_arm.side_arm_angle_offset_deg is None
+        assert legacy_arm.side_arm_branch_dist_mm is None
+        serialized_legacy = legacy_arm.to_dict()
+        assert "side_arm_length_mm" not in serialized_legacy
+        assert "side_arm_angle_offset_deg" not in serialized_legacy
+        assert "side_arm_branch_dist_mm" not in serialized_legacy
+
+        # arm_id < 1 rejected
+        for bad_id in (0, -1):
+            with pytest.raises(ValueError, match="arm_id"):
+                DispenseArm(
+                    arm_id=bad_id,
+                    pivot_mm=(0.0, 0.0),
+                    home_mm=(0.0, 100.0),
+                    arm_length_mm=100.0,
+                    p_start_mm=(0.0, 100.0),
+                    p_end_mm=(100.0, 0.0),
+                )
+
+        # Partial side-nozzle specification rejected
+        with pytest.raises(ValueError, match="side"):
+            DispenseArm(
+                arm_id=2,
+                pivot_mm=(264.1, -189.41),
+                home_mm=(264.1, 135.59),
+                arm_length_mm=325.0,
+                p_start_mm=(113.189, 98.428),
+                p_end_mm=(-56.931, -138.776),
+                side_arm_length_mm=77.8,
+            )
+
+        # Invalid side-nozzle parameter values rejected
+        with pytest.raises(ValueError, match="side_arm_length_mm"):
+            DispenseArm(
+                arm_id=2,
+                pivot_mm=(264.1, -189.41),
+                home_mm=(264.1, 135.59),
+                arm_length_mm=325.0,
+                p_start_mm=(113.189, 98.428),
+                p_end_mm=(-56.931, -138.776),
+                side_arm_length_mm=0.0,
+                side_arm_angle_offset_deg=60.0,
+                side_arm_branch_dist_mm=215.5,
+            )
+        with pytest.raises(ValueError, match="side_arm_branch_dist_mm"):
+            DispenseArm(
+                arm_id=2,
+                pivot_mm=(264.1, -189.41),
+                home_mm=(264.1, 135.59),
+                arm_length_mm=325.0,
+                p_start_mm=(113.189, 98.428),
+                p_end_mm=(-56.931, -138.776),
+                side_arm_length_mm=77.8,
+                side_arm_angle_offset_deg=60.0,
+                side_arm_branch_dist_mm=-1.0,
+            )
+        with pytest.raises(ValueError, match="side_arm_branch_dist_mm"):
+            DispenseArm(
+                arm_id=2,
+                pivot_mm=(264.1, -189.41),
+                home_mm=(264.1, 135.59),
+                arm_length_mm=325.0,
+                p_start_mm=(113.189, 98.428),
+                p_end_mm=(-56.931, -138.776),
+                side_arm_length_mm=77.8,
+                side_arm_angle_offset_deg=60.0,
+                side_arm_branch_dist_mm=400.0,
+            )
+        with pytest.raises(ValueError, match="side_arm_angle_offset_deg"):
+            DispenseArm(
+                arm_id=2,
+                pivot_mm=(264.1, -189.41),
+                home_mm=(264.1, 135.59),
+                arm_length_mm=325.0,
+                p_start_mm=(113.189, 98.428),
+                p_end_mm=(-56.931, -138.776),
+                side_arm_length_mm=77.8,
+                side_arm_angle_offset_deg=float("nan"),
+                side_arm_branch_dist_mm=215.5,
+            )
+
+    def test_side_nozzle_geometry_helper_matches_treos_home(self) -> None:
+        arm_plain = MachineConfig.eos().arms[1]
+        assert arm_plain.side_nozzle_coords_mm(arm_plain.home_angle_rad) is None
+
+        arm2 = DispenseArm(
+            arm_id=2,
+            pivot_mm=(264.1, -189.41),
+            home_mm=(264.1, 135.59),
+            arm_length_mm=325.0,
+            p_start_mm=(113.189, 98.428),
+            p_end_mm=(-56.931, -138.776),
+            side_arm_length_mm=77.8,
+            side_arm_angle_offset_deg=60.0,
+            side_arm_branch_dist_mm=215.5,
+        )
+        result_home = arm2.side_nozzle_coords_mm(arm2.home_angle_rad)
+        assert result_home is not None
+        branch_home, tip_home = result_home
+        assert branch_home == pytest.approx([264.1, 26.09], abs=1e-2)
+        assert tip_home == pytest.approx([196.72, 64.99], abs=1e-2)
+
+        result_zero = arm2.side_nozzle_coords_mm(0.0)
+        assert result_zero is not None
+        branch_zero, tip_zero = result_zero
+        assert np.linalg.norm(branch_zero - arm2.pivot_np) == pytest.approx(215.5, abs=1e-9)
+        assert np.linalg.norm(tip_zero - branch_zero) == pytest.approx(77.8, abs=1e-9)
+        assert tip_zero == pytest.approx(
+            [264.1 + 215.5 + 77.8 * math.cos(math.radians(60.0)),
+             -189.41 + 77.8 * math.sin(math.radians(60.0))],
+            abs=1e-9,
+        )
+
+    def test_treos_preset_geometry_symmetry_and_roundtrip(self) -> None:
+        eos = MachineConfig.eos()
+        treos = MachineConfig.treos()
+        assert treos.name == "TREOS"
+        assert treos.max_nozzle_speed_mms == pytest.approx(eos.max_nozzle_speed_mms)
+        assert treos.nozzle_radius_mm == pytest.approx(eos.nozzle_radius_mm)
+        assert treos.nozzle_z_height_mm == pytest.approx(eos.nozzle_z_height_mm)
+        assert treos.transition_arm_speed_ratio == pytest.approx(eos.transition_arm_speed_ratio)
+        assert treos.arm_change_pause_s == pytest.approx(eos.arm_change_pause_s)
+        assert treos.center_pause_s == pytest.approx(eos.center_pause_s)
+        assert set(treos.arms.keys()) == {1, 2}
+
+        a1 = treos.arms[1]
+        a2 = treos.arms[2]
+        assert a1.pivot_mm == pytest.approx((-264.1, -189.41))
+        assert a1.home_mm == pytest.approx((-264.1, 135.59))
+        assert a1.arm_length_mm == pytest.approx(325.0)
+        assert a1.has_side_nozzle is False
+
+        assert a2.pivot_mm == pytest.approx((264.1, -189.41))
+        assert a2.home_mm == pytest.approx((264.1, 135.59))
+        assert a2.arm_length_mm == pytest.approx(325.0)
+        assert a2.has_side_nozzle is True
+        assert a2.side_arm_length_mm == pytest.approx(77.8)
+        assert a2.side_arm_angle_offset_deg == pytest.approx(60.0)
+        assert a2.side_arm_branch_dist_mm == pytest.approx(215.5)
+
+        # Symmetric wafer-edge endpoints matching EOS convention
+        assert a2.p_start_mm[0] == pytest.approx(-a1.p_start_mm[0], abs=1e-9)
+        assert a2.p_start_mm[1] == pytest.approx(a1.p_start_mm[1], abs=1e-9)
+        assert a2.p_end_mm[0] == pytest.approx(-a1.p_end_mm[0], abs=1e-9)
+        assert a2.p_end_mm[1] == pytest.approx(a1.p_end_mm[1], abs=1e-9)
+
+        for arm in (a1, a2):
+            p_start = arm.percent_to_coords_mm(-100.0)
+            p_end = arm.percent_to_coords_mm(100.0)
+            assert np.linalg.norm(p_start) == pytest.approx(150.0, abs=1e-3)
+            assert np.linalg.norm(p_end) == pytest.approx(150.0, abs=1e-3)
+            assert np.linalg.norm(p_start - arm.pivot_np) == pytest.approx(325.0, abs=1e-3)
+            assert np.linalg.norm(p_end - arm.pivot_np) == pytest.approx(325.0, abs=1e-3)
+            assert np.linalg.norm(arm.percent_to_coords_mm(arm.center_pos_percent)) < 0.1
+
+        side_home = a2.side_nozzle_coords_mm(a2.home_angle_rad)
+        assert side_home is not None
+        branch_home, tip_home = side_home
+        assert branch_home == pytest.approx([264.1, 26.09], abs=1e-2)
+        assert tip_home == pytest.approx([196.72, 64.99], abs=1e-2)
+
+        restored = MachineConfig.from_dict(treos.to_dict())
+        assert restored == treos
+
 
 class TestSpinParamsProcessAndRecipe:
     def test_spin_params_rpm_evaluation(self) -> None:
@@ -160,7 +352,17 @@ class TestSpinParamsProcessAndRecipe:
             Process(arm_id=1, flow_rate_ml_min=500.0, total_duration_s=0.0)
 
         with pytest.raises(ValueError, match="arm_id"):
-            Process(arm_id=4, flow_rate_ml_min=500.0, total_duration_s=5.0)
+            Process(arm_id=-1, flow_rate_ml_min=500.0, total_duration_s=5.0)
+
+        with pytest.raises(ValueError, match="arm_id"):
+            DispenseArm(
+                arm_id=True,
+                pivot_mm=(0.0, 0.0),
+                home_mm=(10.0, 0.0),
+                arm_length_mm=10.0,
+                p_start_mm=(10.0, 0.0),
+                p_end_mm=(0.0, 10.0),
+            )
 
         with pytest.raises(ValueError, match="pos"):
             Step(pos=-120.0, speed=50.0)

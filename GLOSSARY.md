@@ -30,15 +30,15 @@ Canonical vocabulary, definitions, and unit conventions for `eos_sim` (v2). All 
 
 ### Machine & Dispense Kinematics
 
-- **MachineConfig**: Hardware geometry and limits for a wet-processing tool (e.g., EOS with $250\text{ mm/s}$ max nozzle speed, DNS with $366\text{ mm/s}$), including per-arm pivot, arm length, home position, and sweep endpoints.
-- **DispenseArm**: A single rotating dispense arm (`arm_id` $\in \{1, 2, 3\}$, or `0` for `None` / dry spin) swinging along a circular arc of radius `arm_length` around `pivot`.
+- **MachineConfig**: Hardware geometry and limits for a wet-processing tool (e.g., EOS with $250\text{ mm/s}$ max nozzle speed, DNS with $366\text{ mm/s}$, TREOS with 2 arms and a side nozzle on Arm 2), including per-arm pivot, arm length, home position, sweep endpoints, and optional side-nozzle geometry.
+- **DispenseArm**: A single rotating dispense arm (`arm_id` $\ge 1$, or `0` for `None` / dry spin) swinging along a circular arc of radius `arm_length` around `pivot`, optionally carrying a secondary **Side Nozzle** (`SideNozzleSpec`: `side_arm_length_mm`, `side_arm_angle_offset_deg`, `side_arm_branch_dist_mm`) that shares the main arm angle $\theta$ and process `FluidProperties`.
 - **Arc Percent (`[-100, 100]`)**: Normalized angular position along a `DispenseArm`'s active sweep path between `p_start` (`-100%`) and `p_end` (`+100%`). Note: sweep interpolation is linear in angle along the arc; `center_pos_percent` maps the wafer center $(0, 0)$ onto this arc.
 - **Nozzle**: Fluid outlet mounted on a `DispenseArm` with radius $r_{\text{nozzle}}$ and vertical standoff height $z_{\text{nozzle}}$.
 
 ### Recipe & Process Structure
 
 - **Recipe**: Ordered sequence of `Process` segments sharing a global `spin_dir` (`ccw` or `cw`), plus optional tool/fluid overrides.
-- **Process**: A single step block within a `Recipe` with `arm_id`, `flow_rate` ($\text{mL/min}$), `total_duration` ($\text{s}$), `spin_params` (`Simple` constant RPM or `Speed Ramp` linear RPM), `start_from_center` flag, `steps`, and `FluidProperties` (allowing per-process chemical switching, e.g., etch chemical → DIW rinse → IPA dry).
+- **Process**: A single step block within a `Recipe` with `arm_id`, `flow_rate` ($\text{mL/min}$), optional `side_flow_rate_ml_min` ($\text{mL/min}$, active only on dual-nozzle arms), `total_duration` ($\text{s}$), `spin_params` (`Simple` constant RPM or `Speed Ramp` linear RPM), `start_from_center` flag, `steps`, and `FluidProperties` (allowing per-process chemical switching, e.g., etch chemical → DIW rinse → IPA dry).
 - **Step**: Waypoint inside a `Process` specifying target arc percent (`pos`) and target speed percentage (`speed` $\in [0, 100]$ of `MAX_NOZZLE_SPEED_MMS`).
 - **FluidProperties**: Physical properties of a dispensed liquid: density $\rho$, dynamic viscosity $\mu$, surface tension $\sigma$ (with optional Eötvös thermal scaling), base evaporation rate, electrical conductivity $\kappa$, relative permittivity $\varepsilon_r$, chemical activity `etch_activity`, and acidity/basicity `pH` ($0.0\text{–}14.0$; governing DLVO electrostatic particle repulsion in PRE).
 - **Effective Contact Angle ($\theta_{\text{eff}}$)**: Wetting angle of a specific liquid on the wafer surface, derived from the Wafer's Water Contact Angle $\theta_w$ (measured with $23\,^\circ\text{C}$ DIW, $\sigma_w = 72.3\text{ mN/m}$) and the fluid's temperature-adjusted surface tension $\sigma$ via the Girifalco–Good relation, governing the critical dewetting thickness $h_{\text{crit}}$.
