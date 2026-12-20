@@ -5,7 +5,7 @@ from __future__ import annotations
 from bisect import bisect_right
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -83,6 +83,7 @@ _CYAN_BGR = (255, 232, 76)  # #4ce8ff
 _ARM_ACT_BGR = (163, 153, 148)  # #9499a3
 _ARM_IDLE_BGR = (122, 113, 108)  # #6c717a
 _TIP_SPRAY_BGR = (0, 230, 255)  # #ffe600
+_TIP_SIDE_SPRAY_BGR = (94, 63, 244)  # #f43f5e
 _TIP_ACT_BGR = (0, 170, 255)  # #ffaa00
 _TIP_IDLE_BGR = (140, 132, 128)  # #80848c
 _GRID_BGR = (30, 26, 23)  # rgba(120,135,155,0.16) over #050608
@@ -190,10 +191,19 @@ def _sample_payload_at_time(payload: dict[str, Any], t: float) -> dict[str, Any]
             "ang": 0.0,
             "arm": 0,
             "spray": 0,
+            "main_spray": 0,
+            "side_spray": 0,
+            "side_flow": 0.0,
             "cx": None,
             "cy": None,
             "wx": None,
             "wy": None,
+            "bx": None,
+            "by": None,
+            "scx": None,
+            "scy": None,
+            "swx": None,
+            "swy": None,
             "cov": 0.0,
         }
 
@@ -218,8 +228,15 @@ def _sample_payload_at_time(payload: dict[str, Any], t: float) -> dict[str, Any]
     f_ang = frames.get("ang") or [0.0] * n
     f_arm = frames.get("arm") or [0] * n
     f_spray = frames.get("spray") or [0] * n
+    f_main_spray = frames.get("main_spray") or f_spray
+    f_side_spray = frames.get("side_spray") or [0] * n
+    f_side_flow = frames.get("side_flow") or [0.0] * n
     f_cx = frames.get("cx") or [None] * n
     f_cy = frames.get("cy") or [None] * n
+    f_bx = frames.get("bx") or [None] * n
+    f_by = frames.get("by") or [None] * n
+    f_scx = frames.get("scx") or [None] * n
+    f_scy = frames.get("scy") or [None] * n
     f_cov = frames.get("cov") or [0.0] * n
 
     same_proc = int(f_proc[i0]) == int(f_proc[i1])
@@ -239,18 +256,29 @@ def _sample_payload_at_time(payload: dict[str, Any], t: float) -> dict[str, Any]
     cov1 = float(f_cov[i1] or 0.0)
     cov = cov0 + (cov1 - cov0) * u
 
-    cx = float(f_cx[i0]) if f_cx[i0] is not None else None
-    cy = float(f_cy[i0]) if f_cy[i0] is not None else None
-    if (
-        same_proc
-        and int(f_arm[i0]) == int(f_arm[i1])
-        and f_cx[i0] is not None
-        and f_cy[i0] is not None
-        and f_cx[i1] is not None
-        and f_cy[i1] is not None
-    ):
-        cx = float(f_cx[i0]) + (float(f_cx[i1]) - float(f_cx[i0])) * u
-        cy = float(f_cy[i0]) + (float(f_cy[i1]) - float(f_cy[i0])) * u
+    side_flow0 = float(f_side_flow[i0] or 0.0) if i0 < len(f_side_flow) else 0.0
+    side_flow1 = float(f_side_flow[i1] or 0.0) if i1 < len(f_side_flow) else side_flow0
+    side_flow = side_flow0 + (side_flow1 - side_flow0) * u if same_proc else side_flow0
+
+    def _interp_pair(arr_x: list[Any], arr_y: list[Any]) -> tuple[float | None, float | None]:
+        x0 = float(arr_x[i0]) if (i0 < len(arr_x) and arr_x[i0] is not None) else None
+        y0 = float(arr_y[i0]) if (i0 < len(arr_y) and arr_y[i0] is not None) else None
+        x1 = float(arr_x[i1]) if (i1 < len(arr_x) and arr_x[i1] is not None) else None
+        y1 = float(arr_y[i1]) if (i1 < len(arr_y) and arr_y[i1] is not None) else None
+        if (
+            same_proc
+            and int(f_arm[i0]) == int(f_arm[i1])
+            and x0 is not None
+            and y0 is not None
+            and x1 is not None
+            and y1 is not None
+        ):
+            return x0 + (x1 - x0) * u, y0 + (y1 - y0) * u
+        return x0, y0
+
+    cx, cy = _interp_pair(f_cx, f_cy)
+    bx, by = _interp_pair(f_bx, f_by)
+    scx, scy = _interp_pair(f_scx, f_scy)
 
     wx: float | None = None
     wy: float | None = None
@@ -259,6 +287,17 @@ def _sample_payload_at_time(payload: dict[str, Any], t: float) -> dict[str, Any]
         sin_a = math.sin(ang)
         wx = cx * cos_a + cy * sin_a
         wy = -cx * sin_a + cy * cos_a
+
+    swx: float | None = None
+    swy: float | None = None
+    if scx is not None and scy is not None:
+        cos_a = math.cos(ang)
+        sin_a = math.sin(ang)
+        swx = scx * cos_a + scy * sin_a
+        swy = -scx * sin_a + scy * cos_a
+
+    main_spray = int(f_main_spray[i0] or 0) if i0 < len(f_main_spray) else int(f_spray[i0] or 0)
+    side_spray = int(f_side_spray[i0] or 0) if i0 < len(f_side_spray) else 0
 
     return {
         "t": t_clamped,
@@ -271,24 +310,56 @@ def _sample_payload_at_time(payload: dict[str, Any], t: float) -> dict[str, Any]
         "ang": ang,
         "arm": int(f_arm[i0] or 0),
         "spray": int(f_spray[i0] or 0),
+        "main_spray": main_spray,
+        "side_spray": side_spray,
+        "side_flow": side_flow,
         "cx": cx,
         "cy": cy,
         "wx": wx,
         "wy": wy,
+        "bx": bx,
+        "by": by,
+        "scx": scx,
+        "scy": scy,
+        "swx": swx,
+        "swy": swy,
         "cov": cov,
     }
 
 
-def _substep_wafer_trajectory(payload: dict[str, Any]) -> tuple[list[float], list[float], list[int]]:
+def _substep_wafer_trajectory(
+    payload: dict[str, Any], *, channel: Literal["main", "side"] = "main"
+) -> tuple[list[float], list[float], list[int]]:
     """Build angularly sub-stepped wafer-frame trajectory matching live_preview.js."""
     frames = payload.get("frames") or {}
+    wafer = payload.get("wafer") or {}
+    r_mm = float(wafer.get("radius_mm", 150.0))
+    if channel == "side":
+        f_spr = frames.get("side_spray") or ()
+        f_x = frames.get("scx") or ()
+        f_y = frames.get("scy") or ()
+    else:
+        f_spr = frames.get("main_spray") or frames.get("spray") or ()
+        f_x = frames.get("cx") or ()
+        f_y = frames.get("cy") or ()
     return substep_wafer_trajectory(
         frames.get("proc") or (),
-        frames.get("spray") or (),
+        f_spr,
         frames.get("ang") or (),
-        frames.get("cx") or (),
-        frames.get("cy") or (),
+        f_x,
+        f_y,
+        wafer_radius_mm=r_mm,
     )
+
+
+def _draw_side_tip_bgr(
+    canvas: NDArray[np.uint8],
+    pt: tuple[int, int],
+    radius_px: int,
+    outline_thick: int,
+) -> None:
+    cv2.circle(canvas, pt, radius_px, _TIP_SIDE_SPRAY_BGR, thickness=-1, lineType=cv2.LINE_AA)
+    cv2.circle(canvas, pt, radius_px, (255, 255, 255), thickness=outline_thick, lineType=cv2.LINE_AA)
 
 
 def _draw_notch_bgr(
@@ -666,9 +737,10 @@ def render_live_preview_video_mp4(
             cv2.circle(frame, (ox, oy), center_dot_r, _CYAN_BGR, thickness=-1, lineType=cv2.LINE_AA)
             _draw_notch_bgr(frame, vp, r_mm, notch_depth, notch_half_w, ang)
 
-            # Dispense arms
+            # Dispense arms (single and Y-branch dual-nozzle)
             active_arm = int(s["arm"])
-            is_spraying = int(s["spray"]) == 1
+            is_main_spraying = int(s["main_spray"]) == 1
+            is_side_spraying = int(s["side_spray"]) == 1
             cx_val = s["cx"]
             cy_val = s["cy"]
             for arm in arms:
@@ -681,16 +753,51 @@ def render_live_preview_video_mp4(
 
                 p_pt = vp.to_pt(float(pivot[0]), float(pivot[1]))
                 t_pt = vp.to_pt(tip_x, tip_y)
+                arm_col = _ARM_ACT_BGR if is_act else _ARM_IDLE_BGR
                 cv2.line(
                     frame,
                     p_pt,
                     t_pt,
-                    _ARM_ACT_BGR if is_act else _ARM_IDLE_BGR,
+                    arm_col,
                     thickness=arm_thick,
                     lineType=cv2.LINE_AA,
                 )
+
+                side_geo = arm.get("side_nozzle")
+                if isinstance(side_geo, dict):
+                    h_br = side_geo.get("home_branch_mm")
+                    h_sd = side_geo.get("home_side_mm")
+                    if h_br is not None and h_sd is not None:
+                        bx_val = float(s["bx"]) if (is_act and s["bx"] is not None) else float(h_br[0])
+                        by_val = float(s["by"]) if (is_act and s["by"] is not None) else float(h_br[1])
+                        sx_val = float(s["scx"]) if (is_act and s["scx"] is not None) else float(h_sd[0])
+                        sy_val = float(s["scy"]) if (is_act and s["scy"] is not None) else float(h_sd[1])
+                        cv2.line(
+                            frame,
+                            vp.to_pt(bx_val, by_val),
+                            vp.to_pt(sx_val, sy_val),
+                            arm_col,
+                            thickness=max(2, round(3.8 * scale_ui)),
+                            lineType=cv2.LINE_AA,
+                        )
+                        side_r = max(2, round((6.5 if is_act else 5.2) * scale_ui))
+                        if is_act and is_side_spraying:
+                            side_col = _TIP_SIDE_SPRAY_BGR
+                        elif is_act:
+                            side_col = _TIP_ACT_BGR
+                        else:
+                            side_col = _TIP_IDLE_BGR
+                        cv2.circle(
+                            frame,
+                            vp.to_pt(sx_val, sy_val),
+                            side_r,
+                            side_col,
+                            thickness=-1,
+                            lineType=cv2.LINE_AA,
+                        )
+
                 tip_r = max(3, round((7.5 if is_act else 6.0) * scale_ui))
-                if is_act and is_spraying:
+                if is_act and is_main_spraying:
                     tip_col = _TIP_SPRAY_BGR
                 elif is_act:
                     tip_col = _TIP_ACT_BGR
@@ -945,8 +1052,8 @@ def render_live_liquid_film_video_mp4(
             # Wafer edge rim
             cv2.circle(frame, (ox, oy), r_px, (188, 180, 174), thickness=rim_thick, lineType=cv2.LINE_AA)
 
-            # Active Nozzle marker in wafer frame (no trajectory)
-            if s["wx"] is not None and s["wy"] is not None and int(s["spray"]) == 1:
+            # Active Nozzle markers in wafer frame (no trajectory)
+            if s["wx"] is not None and s["wy"] is not None and int(s["main_spray"]) == 1:
                 n_pt = vp.to_pt(float(s["wx"]), float(s["wy"]))
                 noz_r = max(3, round(5.8 * scale_ui))
                 cv2.circle(frame, n_pt, noz_r, (0, 149, 255), thickness=-1, lineType=cv2.LINE_AA)
@@ -957,6 +1064,13 @@ def render_live_liquid_film_video_mp4(
                     (255, 255, 255),
                     thickness=max(1, round(1.6 * scale_ui)),
                     lineType=cv2.LINE_AA,
+                )
+            if s["swx"] is not None and s["swy"] is not None and int(s["side_spray"]) == 1:
+                _draw_side_tip_bgr(
+                    frame,
+                    vp.to_pt(float(s["swx"]), float(s["swy"])),
+                    max(2, round(5.0 * scale_ui)),
+                    max(1, round(1.4 * scale_ui)),
                 )
 
             wet_pct = float(film_wet_arr[f_idx]) if (has_film and f_idx < len(film_wet_arr)) else 0.0
@@ -1029,25 +1143,38 @@ def render_live_moving_pattern_png(
     cv2.circle(img, (ox, oy), center_dot_r, _CYAN_BGR, thickness=-1, lineType=cv2.LINE_AA)
     _draw_notch_bgr(img, vp, r_mm, notch_depth, notch_half_w, 0.0)
 
-    # Complete wafer-frame trajectory
-    pat_x, pat_y, pat_break = _substep_wafer_trajectory(payload_dict)
-    traj_thick = max(1, round(1.9 * scale_ui))
-    if pat_x:
+    # Complete wafer-frame trajectories (main and side)
+    def _draw_channel_polyline(
+        px_list: list[float],
+        py_list: list[float],
+        brk_list: list[int],
+        color_bgr: tuple[int, int, int],
+        thick: int,
+    ) -> None:
+        if not px_list:
+            return
         seg_pts: list[list[int]] = []
-        for idx, (wx_p, wy_p, brk) in enumerate(zip(pat_x, pat_y, pat_break)):
+        for idx, (wx_p, wy_p, brk) in enumerate(zip(px_list, py_list, brk_list)):
             pt = [round(vp.to_x(wx_p)), round(vp.to_y(wy_p))]
             if (brk == 1 or idx == 0) and seg_pts:
                 if len(seg_pts) >= 2:
                     arr = np.array(seg_pts, dtype=np.int32).reshape((-1, 1, 2))
-                    cv2.polylines(img, [arr], isClosed=False, color=_CYAN_BGR, thickness=traj_thick, lineType=cv2.LINE_AA)
+                    cv2.polylines(img, [arr], isClosed=False, color=color_bgr, thickness=thick, lineType=cv2.LINE_AA)
                 seg_pts = [pt]
             else:
                 seg_pts.append(pt)
         if len(seg_pts) >= 2:
             arr = np.array(seg_pts, dtype=np.int32).reshape((-1, 1, 2))
-            cv2.polylines(img, [arr], isClosed=False, color=_CYAN_BGR, thickness=traj_thick, lineType=cv2.LINE_AA)
+            cv2.polylines(img, [arr], isClosed=False, color=color_bgr, thickness=thick, lineType=cv2.LINE_AA)
 
-    # Final state readout & nozzle marker
+    traj_thick = max(1, round(1.9 * scale_ui))
+    pat_x, pat_y, pat_break = _substep_wafer_trajectory(payload_dict, channel="main")
+    _draw_channel_polyline(pat_x, pat_y, pat_break, _CYAN_BGR, traj_thick)
+
+    pat_sx, pat_sy, pat_sbreak = _substep_wafer_trajectory(payload_dict, channel="side")
+    _draw_channel_polyline(pat_sx, pat_sy, pat_sbreak, _TIP_SIDE_SPRAY_BGR, max(1, round(1.8 * scale_ui)))
+
+    # Final state readout & nozzle markers
     total_dur = max(0.0, float(payload_dict.get("total_duration_s", 0.0)))
     s_end = _sample_payload_at_time(payload_dict, total_dur)
     r_noz_text = "N/A"
@@ -1057,7 +1184,7 @@ def render_live_moving_pattern_png(
         r_noz_text = f"{math.hypot(wx_e, wy_e):.1f} mm"
         n_pt = vp.to_pt(wx_e, wy_e)
         noz_r = max(3, round(5.8 * scale_ui))
-        noz_col = _TIP_SPRAY_BGR if int(s_end["spray"]) == 1 else _TIP_ACT_BGR
+        noz_col = _TIP_SPRAY_BGR if int(s_end["main_spray"]) == 1 else _TIP_ACT_BGR
         cv2.circle(img, n_pt, noz_r, noz_col, thickness=-1, lineType=cv2.LINE_AA)
         cv2.circle(
             img,
@@ -1066,6 +1193,13 @@ def render_live_moving_pattern_png(
             (255, 255, 255),
             thickness=max(1, round(1.3 * scale_ui)),
             lineType=cv2.LINE_AA,
+        )
+    if s_end["swx"] is not None and s_end["swy"] is not None and int(s_end["side_spray"]) == 1:
+        _draw_side_tip_bgr(
+            img,
+            vp.to_pt(float(s_end["swx"]), float(s_end["swy"])),
+            max(2, round(5.0 * scale_ui)),
+            max(1, round(1.2 * scale_ui)),
         )
 
     f_cov = (payload_dict.get("frames") or {}).get("cov") or []

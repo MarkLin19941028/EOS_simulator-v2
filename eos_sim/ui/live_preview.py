@@ -456,56 +456,93 @@ function initLivePreview(rootEl, DATA, opts) {
     VIRIDIS_LUT[k * 3 + 2] = Math.round(c0[2] + (c1[2] - c0[2]) * f);
   }
 
-  // Precompute angularly sub-stepped wafer-frame trajectory so high-RPM arcs stay smooth
-  const patX = [];
-  const patY = [];
-  const patBreak = [];
-  const framePatEnd = new Array(N).fill(0);
-  for (let i = 0; i < N; i++) {
-    const spr = Number(F.spray[i] || 0) === 1;
-    const cx = F.cx[i];
-    const cy = F.cy[i];
-    if (spr && cx !== null && cy !== null) {
-      const cont = (
-        i > 0 &&
-        Number(F.spray[i - 1] || 0) === 1 &&
-        Number(F.proc[i] || 0) === Number(F.proc[i - 1] || 0) &&
-        F.cx[i - 1] !== null &&
-        F.cy[i - 1] !== null
-      );
-      if (cont) {
-        const a0 = Number(F.ang[i - 1] || 0);
-        const a1 = Number(F.ang[i] || 0);
-        const cx0 = Number(F.cx[i - 1]);
-        const cy0 = Number(F.cy[i - 1]);
-        const cx1 = Number(cx);
-        const cy1 = Number(cy);
-        const dAng = Math.abs(a1 - a0);
-        const subSteps = Math.max(1, Math.min(256, Math.ceil(dAng / 0.08)));
-        for (let k = 1; k <= subSteps; k++) {
-          const u = k / subSteps;
-          const cxi = cx0 + (cx1 - cx0) * u;
-          const cyi = cy0 + (cy1 - cy0) * u;
-          const ai = a0 + (a1 - a0) * u;
-          const cosA = Math.cos(ai);
-          const sinA = Math.sin(ai);
-          patX.push(cxi * cosA + cyi * sinA);
-          patY.push(-cxi * sinA + cyi * cosA);
-          patBreak.push(0);
+  // Precompute angularly sub-stepped wafer-frame trajectories (main & side) so high-RPM arcs stay smooth
+  const rWaferMm = Number(wafer.radius_mm || 150);
+  const fMainSpray = Array.isArray(F.main_spray) ? F.main_spray : (F.spray || []);
+  const fSideSpray = Array.isArray(F.side_spray) ? F.side_spray : [];
+  const fSideFlow = Array.isArray(F.side_flow) ? F.side_flow : [];
+  const fBx = Array.isArray(F.bx) ? F.bx : [];
+  const fBy = Array.isArray(F.by) ? F.by : [];
+  const fScx = Array.isArray(F.scx) ? F.scx : [];
+  const fScy = Array.isArray(F.scy) ? F.scy : [];
+  const fSwx = Array.isArray(F.swx) ? F.swx : [];
+  const fSwy = Array.isArray(F.swy) ? F.swy : [];
+
+  const WAFER_RADIUS_TOL_MM = 1e-9;
+
+  function isOnWafer(x, y) {
+    return x !== null && x !== undefined && y !== null && y !== undefined && Math.hypot(Number(x), Number(y)) <= rWaferMm + WAFER_RADIUS_TOL_MM;
+  }
+
+  function buildChannelTrajectory(sprayArr, cxArr, cyArr) {
+    const pxOut = [];
+    const pyOut = [];
+    const brkOut = [];
+    const endOut = new Array(N).fill(0);
+    let prevValid = false;
+    for (let i = 0; i < N; i++) {
+      const spr = Number(sprayArr[i] || 0) === 1;
+      const cx = (i < cxArr.length) ? cxArr[i] : null;
+      const cy = (i < cyArr.length) ? cyArr[i] : null;
+      if (spr && isOnWafer(cx, cy)) {
+        const cont = prevValid && i > 0 && Number(F.proc[i] || 0) === Number(F.proc[i - 1] || 0);
+        if (cont) {
+          const a0 = Number(F.ang[i - 1] || 0);
+          const a1 = Number(F.ang[i] || 0);
+          const cx0 = Number(cxArr[i - 1]);
+          const cy0 = Number(cyArr[i - 1]);
+          const cx1 = Number(cx);
+          const cy1 = Number(cy);
+          const dAng = Math.abs(a1 - a0);
+          const subSteps = Math.max(1, Math.min(256, Math.ceil(dAng / 0.08)));
+          for (let k = 1; k <= subSteps; k++) {
+            const u = k / subSteps;
+            const cxi = cx0 + (cx1 - cx0) * u;
+            const cyi = cy0 + (cy1 - cy0) * u;
+            const ai = a0 + (a1 - a0) * u;
+            const cosA = Math.cos(ai);
+            const sinA = Math.sin(ai);
+            const wx = cxi * cosA + cyi * sinA;
+            const wy = -cxi * sinA + cyi * cosA;
+            if (Math.hypot(wx, wy) > rWaferMm + WAFER_RADIUS_TOL_MM) {
+              prevValid = false;
+              continue;
+            }
+            pxOut.push(wx);
+            pyOut.push(wy);
+            brkOut.push(prevValid ? 0 : 1);
+            prevValid = true;
+          }
+        } else {
+          const a0 = Number(F.ang[i] || 0);
+          const cx0 = Number(cx);
+          const cy0 = Number(cy);
+          const cosA = Math.cos(a0);
+          const sinA = Math.sin(a0);
+          pxOut.push(cx0 * cosA + cy0 * sinA);
+          pyOut.push(-cx0 * sinA + cy0 * cosA);
+          brkOut.push(1);
+          prevValid = true;
         }
       } else {
-        const a0 = Number(F.ang[i] || 0);
-        const cx0 = Number(cx);
-        const cy0 = Number(cy);
-        const cosA = Math.cos(a0);
-        const sinA = Math.sin(a0);
-        patX.push(cx0 * cosA + cy0 * sinA);
-        patY.push(-cx0 * sinA + cy0 * cosA);
-        patBreak.push(1);
+        prevValid = false;
       }
+      endOut[i] = pxOut.length;
     }
-    framePatEnd[i] = patX.length;
+    return { patX: pxOut, patY: pyOut, patBreak: brkOut, framePatEnd: endOut };
   }
+
+  const mainTraj = buildChannelTrajectory(fMainSpray, F.cx || [], F.cy || []);
+  const patX = mainTraj.patX;
+  const patY = mainTraj.patY;
+  const patBreak = mainTraj.patBreak;
+  const framePatEnd = mainTraj.framePatEnd;
+
+  const sideTraj = buildChannelTrajectory(fSideSpray, fScx, fScy);
+  const patSX = sideTraj.patX;
+  const patSY = sideTraj.patY;
+  const patSBreak = sideTraj.patBreak;
+  const framePatSEnd = sideTraj.framePatEnd;
 
   function syncCanvasSize(canvas) {
     const dpr = Math.max(1, window.devicePixelRatio || 1);
@@ -551,8 +588,11 @@ function initLivePreview(rootEl, DATA, opts) {
     if (N <= 0) {
       return {
         t: 0, proc: 1, state: "", step: "", pt: 0, pd: 0,
-        rpm: 0, ang: 0, arm: 0, spray: 0, flow: 0, evap: 0, visc: 1.0, dens: 998.0,
-        cx: null, cy: null, wx: null, wy: null, cov: 0.0
+        rpm: 0, ang: 0, arm: 0, spray: 0, main_spray: 0, side_spray: 0,
+        flow: 0, side_flow: 0, evap: 0, visc: 1.0, dens: 998.0,
+        cx: null, cy: null, wx: null, wy: null,
+        bx: null, by: null, scx: null, scy: null, swx: null, swy: null,
+        cov: 0.0
       };
     }
     const tClamped = Math.max(times[0], Math.min(times[N - 1], t));
@@ -573,6 +613,10 @@ function initLivePreview(rootEl, DATA, opts) {
     const flow0 = Number((F.flow && F.flow[i0]) || 0);
     const flow1 = Number((F.flow && F.flow[i1]) || 0);
     const flow = sameProc ? (flow0 + (flow1 - flow0) * u) : flow0;
+
+    const sideFlow0 = Number((fSideFlow && fSideFlow[i0]) || 0);
+    const sideFlow1 = Number((fSideFlow && fSideFlow[i1]) || 0);
+    const side_flow = sameProc ? (sideFlow0 + (sideFlow1 - sideFlow0) * u) : sideFlow0;
 
     const evap0 = Number((F.evap && F.evap[i0]) || 0);
     const evap1 = Number((F.evap && F.evap[i1]) || 0);
@@ -615,6 +659,28 @@ function initLivePreview(rootEl, DATA, opts) {
       wy = -cx * sA + cy * cA;
     }
 
+    function interpPair(arrX, arrY) {
+      const x0 = (i0 < arrX.length && arrX[i0] !== null && arrX[i0] !== undefined) ? Number(arrX[i0]) : null;
+      const y0 = (i0 < arrY.length && arrY[i0] !== null && arrY[i0] !== undefined) ? Number(arrY[i0]) : null;
+      const x1 = (i1 < arrX.length && arrX[i1] !== null && arrX[i1] !== undefined) ? Number(arrX[i1]) : null;
+      const y1 = (i1 < arrY.length && arrY[i1] !== null && arrY[i1] !== undefined) ? Number(arrY[i1]) : null;
+      if (sameProc && F.arm[i0] === F.arm[i1] && x0 !== null && y0 !== null && x1 !== null && y1 !== null) {
+        return [x0 + (x1 - x0) * u, y0 + (y1 - y0) * u];
+      }
+      return [x0, y0];
+    }
+
+    const [bx, by] = interpPair(fBx, fBy);
+    const [scx, scy] = interpPair(fScx, fScy);
+    let swx = null;
+    let swy = null;
+    if (scx !== null && scy !== null) {
+      const cA = Math.cos(ang);
+      const sA = Math.sin(ang);
+      swx = scx * cA + scy * sA;
+      swy = -scx * sA + scy * cA;
+    }
+
     return {
       t: tClamped,
       proc: Number(F.proc[i0] || 1),
@@ -626,7 +692,10 @@ function initLivePreview(rootEl, DATA, opts) {
       ang,
       arm: Number(F.arm[i0] || 0),
       spray: Number(F.spray[i0] || 0),
+      main_spray: Number((i0 < fMainSpray.length ? fMainSpray[i0] : F.spray[i0]) || 0),
+      side_spray: Number((i0 < fSideSpray.length ? fSideSpray[i0] : 0) || 0),
       flow,
+      side_flow,
       evap,
       visc,
       dens,
@@ -634,6 +703,12 @@ function initLivePreview(rootEl, DATA, opts) {
       cy,
       wx,
       wy,
+      bx,
+      by,
+      scx,
+      scy,
+      swx,
+      swy,
       cov
     };
   }
@@ -786,9 +861,10 @@ function initLivePreview(rootEl, DATA, opts) {
       ang
     );
 
-    // All 3 Dispense Arms
+    // All Dispense Arms (single and Y-branch dual-nozzle)
     const activeArm = s.arm;
-    const isSpraying = (s.spray === 1);
+    const isMainSpraying = (s.main_spray === 1);
+    const isSideSpraying = (s.side_spray === 1);
     const cxVal = s.cx;
     const cyVal = s.cy;
 
@@ -806,9 +882,37 @@ function initLivePreview(rootEl, DATA, opts) {
       ctxC.lineCap = "round";
       ctxC.stroke();
 
+      if (a.side_nozzle) {
+        const branchPt = (isAct && s.bx !== null && s.by !== null)
+          ? [Number(s.bx), Number(s.by)]
+          : a.side_nozzle.home_branch_mm;
+        const sidePt = (isAct && s.scx !== null && s.scy !== null)
+          ? [Number(s.scx), Number(s.scy)]
+          : a.side_nozzle.home_side_mm;
+
+        ctxC.beginPath();
+        ctxC.moveTo(vp.toX(branchPt[0]), vp.toY(branchPt[1]));
+        ctxC.lineTo(vp.toX(sidePt[0]), vp.toY(sidePt[1]));
+        ctxC.strokeStyle = isAct ? "#9499a3" : "#6c717a";
+        ctxC.lineWidth = 3.8 * dpr;
+        ctxC.lineCap = "round";
+        ctxC.stroke();
+
+        ctxC.beginPath();
+        ctxC.arc(vp.toX(sidePt[0]), vp.toY(sidePt[1]), (isAct ? 6.5 : 5.2) * dpr, 0, 2 * Math.PI);
+        if (isAct && isSideSpraying) {
+          ctxC.fillStyle = "#f43f5e";
+        } else if (isAct) {
+          ctxC.fillStyle = "#ffaa00";
+        } else {
+          ctxC.fillStyle = "#80848c";
+        }
+        ctxC.fill();
+      }
+
       ctxC.beginPath();
       ctxC.arc(vp.toX(tipX), vp.toY(tipY), (isAct ? 7.5 : 6.0) * dpr, 0, 2 * Math.PI);
-      if (isAct && isSpraying) {
+      if (isAct && isMainSpraying) {
         ctxC.fillStyle = "#ffe600";
       } else if (isAct) {
         ctxC.fillStyle = "#ffaa00";
@@ -839,19 +943,19 @@ function initLivePreview(rootEl, DATA, opts) {
     }
   }
 
-  function drawTrajectory(ctx, vp, maxFrameIdx, strokeStyle, lineWidthPx) {
-    const endPt = framePatEnd[maxFrameIdx] || 0;
+  function drawTrajectory(ctx, vp, maxFrameIdx, ch) {
+    const endPt = ch.framePatEnd[maxFrameIdx] || 0;
     if (endPt <= 0) return;
-    ctx.strokeStyle = strokeStyle;
-    ctx.lineWidth = lineWidthPx;
+    ctx.strokeStyle = ch.color;
+    ctx.lineWidth = ch.lineWidth;
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
 
     ctx.beginPath();
     for (let p = 0; p < endPt; p++) {
-      const px = vp.toX(patX[p]);
-      const py = vp.toY(patY[p]);
-      if (patBreak[p] === 1 || p === 0) {
+      const px = vp.toX(ch.patX[p]);
+      const py = vp.toY(ch.patY[p]);
+      if (ch.patBreak[p] === 1 || p === 0) {
         ctx.moveTo(px, py);
       } else {
         ctx.lineTo(px, py);
@@ -909,50 +1013,74 @@ function initLivePreview(rootEl, DATA, opts) {
       0.0
     );
 
-    // Live trajectory accumulated up to idx (no full-trajectory background underlay)
+    // Live trajectories accumulated up to idx (main & side)
     if (N > 0) {
-      drawTrajectory(ctxP, vp, idx, "#4ce8ff", 1.9 * dpr);
-      if (
-        s.spray === 1 &&
-        s.cx !== null &&
-        s.cy !== null &&
-        Number(F.spray[idx] || 0) === 1 &&
-        F.cx[idx] !== null &&
-        F.cy[idx] !== null &&
-        s.t > Number(times[idx] || 0) + 1e-6
-      ) {
-        const a0 = Number(F.ang[idx] || 0);
-        const a1 = s.ang;
-        const cx0 = Number(F.cx[idx]);
-        const cy0 = Number(F.cy[idx]);
-        const cx1 = Number(s.cx);
-        const cy1 = Number(s.cy);
-        const dAng = Math.abs(a1 - a0);
-        const tailSubs = Math.max(1, Math.min(64, Math.ceil(dAng / 0.08)));
-        ctxP.strokeStyle = "#4ce8ff";
-        ctxP.lineWidth = 1.9 * dpr;
-        ctxP.lineJoin = "round";
-        ctxP.lineCap = "round";
-        ctxP.beginPath();
-        const cos0 = Math.cos(a0);
-        const sin0 = Math.sin(a0);
-        ctxP.moveTo(vp.toX(cx0 * cos0 + cy0 * sin0), vp.toY(-cx0 * sin0 + cy0 * cos0));
-        for (let k = 1; k <= tailSubs; k++) {
-          const u = k / tailSubs;
-          const cxi = cx0 + (cx1 - cx0) * u;
-          const cyi = cy0 + (cy1 - cy0) * u;
-          const ai = a0 + (a1 - a0) * u;
-          const cA = Math.cos(ai);
-          const sA = Math.sin(ai);
-          ctxP.lineTo(vp.toX(cxi * cA + cyi * sA), vp.toY(-cxi * sA + cyi * cA));
+      drawTrajectory(ctxP, vp, idx, { ...mainTraj, color: "#4ce8ff", lineWidth: 1.9 * dpr });
+      drawTrajectory(ctxP, vp, idx, { ...sideTraj, color: "#f43f5e", lineWidth: 1.8 * dpr });
+      function drawLiveTail(tail) {
+        if (
+          tail.isSpr &&
+          isOnWafer(tail.sCx, tail.sCy) &&
+          Number(tail.sprayArr[idx] || 0) === 1 &&
+          idx < tail.cxArr.length &&
+          idx < tail.cyArr.length &&
+          isOnWafer(tail.cxArr[idx], tail.cyArr[idx]) &&
+          s.t > Number(times[idx] || 0) + 1e-6
+        ) {
+          const a0 = Number(F.ang[idx] || 0);
+          const a1 = s.ang;
+          const cx0 = Number(tail.cxArr[idx]);
+          const cy0 = Number(tail.cyArr[idx]);
+          const cx1 = Number(tail.sCx);
+          const cy1 = Number(tail.sCy);
+          const dAng = Math.abs(a1 - a0);
+          const tailSubs = Math.max(1, Math.min(64, Math.ceil(dAng / 0.08)));
+          ctxP.strokeStyle = tail.color;
+          ctxP.lineWidth = tail.lineWidth;
+          ctxP.lineJoin = "round";
+          ctxP.lineCap = "round";
+          ctxP.beginPath();
+          const cos0 = Math.cos(a0);
+          const sin0 = Math.sin(a0);
+          ctxP.moveTo(vp.toX(cx0 * cos0 + cy0 * sin0), vp.toY(-cx0 * sin0 + cy0 * cos0));
+          for (let k = 1; k <= tailSubs; k++) {
+            const u = k / tailSubs;
+            const cxi = cx0 + (cx1 - cx0) * u;
+            const cyi = cy0 + (cy1 - cy0) * u;
+            const ai = a0 + (a1 - a0) * u;
+            const cA = Math.cos(ai);
+            const sA = Math.sin(ai);
+            ctxP.lineTo(vp.toX(cxi * cA + cyi * sA), vp.toY(-cxi * sA + cyi * cA));
+          }
+          ctxP.stroke();
         }
-        ctxP.stroke();
       }
+      drawLiveTail({
+        isSpr: s.main_spray === 1,
+        sCx: s.cx,
+        sCy: s.cy,
+        sprayArr: fMainSpray,
+        cxArr: F.cx || [],
+        cyArr: F.cy || [],
+        color: "#4ce8ff",
+        lineWidth: 1.9 * dpr,
+      });
+      drawLiveTail({
+        isSpr: s.side_spray === 1,
+        sCx: s.scx,
+        sCy: s.scy,
+        sprayArr: fSideSpray,
+        cxArr: fScx,
+        cyArr: fScy,
+        color: "#f43f5e",
+        lineWidth: 1.8 * dpr,
+      });
     }
 
     const wxVal = s.wx;
     const wyVal = s.wy;
-    const isSpraying = (s.spray === 1);
+    const isMainSpraying = (s.main_spray === 1);
+    const isSideSpraying = (s.side_spray === 1);
     let rNozText = "N/A";
     if (wxVal !== null && wyVal !== null) {
       const wx = Number(wxVal);
@@ -961,10 +1089,19 @@ function initLivePreview(rootEl, DATA, opts) {
       rNozText = `${rNoz.toFixed(1)} mm`;
       ctxP.beginPath();
       ctxP.arc(vp.toX(wx), vp.toY(wy), 5.8 * dpr, 0, 2 * Math.PI);
-      ctxP.fillStyle = isSpraying ? "#ffe600" : "#ffaa00";
+      ctxP.fillStyle = isMainSpraying ? "#ffe600" : "#ffaa00";
       ctxP.fill();
       ctxP.strokeStyle = "#ffffff";
       ctxP.lineWidth = 1.3 * dpr;
+      ctxP.stroke();
+    }
+    if (s.swx !== null && s.swy !== null && isSideSpraying) {
+      ctxP.beginPath();
+      ctxP.arc(vp.toX(Number(s.swx)), vp.toY(Number(s.swy)), 5.0 * dpr, 0, 2 * Math.PI);
+      ctxP.fillStyle = "#f43f5e";
+      ctxP.fill();
+      ctxP.strokeStyle = "#ffffff";
+      ctxP.lineWidth = 1.2 * dpr;
       ctxP.stroke();
     }
 
@@ -1162,14 +1299,23 @@ function initLivePreview(rootEl, DATA, opts) {
     ctxF.lineWidth = 1.8 * dpr;
     ctxF.stroke();
 
-    // Active Nozzle marker in wafer frame (NO Nozzle Trajectory per spec)
-    if (s.wx !== null && s.wy !== null && s.spray === 1) {
+    // Active Nozzle markers in wafer frame (NO Nozzle Trajectory per spec)
+    if (s.wx !== null && s.wy !== null && s.main_spray === 1) {
       ctxF.beginPath();
       ctxF.arc(vp.toX(Number(s.wx)), vp.toY(Number(s.wy)), 5.8 * dpr, 0, 2 * Math.PI);
       ctxF.fillStyle = "#ff9500";
       ctxF.fill();
       ctxF.strokeStyle = "#ffffff";
       ctxF.lineWidth = 1.6 * dpr;
+      ctxF.stroke();
+    }
+    if (s.swx !== null && s.swy !== null && s.side_spray === 1) {
+      ctxF.beginPath();
+      ctxF.arc(vp.toX(Number(s.swx)), vp.toY(Number(s.swy)), 5.0 * dpr, 0, 2 * Math.PI);
+      ctxF.fillStyle = "#f43f5e";
+      ctxF.fill();
+      ctxF.strokeStyle = "#ffffff";
+      ctxF.lineWidth = 1.4 * dpr;
       ctxF.stroke();
     }
 

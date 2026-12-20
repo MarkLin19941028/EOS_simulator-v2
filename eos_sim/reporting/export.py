@@ -774,6 +774,9 @@ def export_moving_pattern_csv(
         recipe, machine_config, sim_config, sample_fps=sample_fps
     )
 
+    def _pair_or_nan(pos: tuple[float, float] | None) -> tuple[float, float]:
+        return (float(pos[0]), float(pos[1])) if pos is not None else (math.nan, math.nan)
+
     with path.open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(
@@ -788,20 +791,21 @@ def export_moving_pattern_csv(
                 "nozzle_wafer_x_mm",
                 "nozzle_wafer_y_mm",
                 "nozzle_radius_mm",
+                "side_flow_rate_ml_min",
+                "side_nozzle_chamber_x_mm",
+                "side_nozzle_chamber_y_mm",
+                "side_nozzle_wafer_x_mm",
+                "side_nozzle_wafer_y_mm",
+                "side_nozzle_radius_mm",
             ]
         )
         for st in states:
-            cx, cy = (
-                (float(st.nozzle_pos_chamber_mm[0]), float(st.nozzle_pos_chamber_mm[1]))
-                if st.nozzle_pos_chamber_mm is not None
-                else (math.nan, math.nan)
-            )
-            wx, wy = (
-                (float(st.nozzle_pos_wafer_mm[0]), float(st.nozzle_pos_wafer_mm[1]))
-                if st.nozzle_pos_wafer_mm is not None
-                else (math.nan, math.nan)
-            )
+            cx, cy = _pair_or_nan(st.nozzle_pos_chamber_mm)
+            wx, wy = _pair_or_nan(st.nozzle_pos_wafer_mm)
             wr = math.hypot(wx, wy) if not math.isnan(wx) else math.nan
+            scx, scy = _pair_or_nan(st.side_nozzle_pos_chamber_mm)
+            swx, swy = _pair_or_nan(st.side_nozzle_pos_wafer_mm)
+            swr = math.hypot(swx, swy) if not math.isnan(swx) else math.nan
             writer.writerow(
                 [
                     f"{st.time_s:.6f}",
@@ -814,6 +818,12 @@ def export_moving_pattern_csv(
                     f"{wx:.4f}" if not math.isnan(wx) else "",
                     f"{wy:.4f}" if not math.isnan(wy) else "",
                     f"{wr:.4f}" if not math.isnan(wr) else "",
+                    f"{st.side_flow_rate_ml_min:.3f}",
+                    f"{scx:.4f}" if not math.isnan(scx) else "",
+                    f"{scy:.4f}" if not math.isnan(scy) else "",
+                    f"{swx:.4f}" if not math.isnan(swx) else "",
+                    f"{swy:.4f}" if not math.isnan(swy) else "",
+                    f"{swr:.4f}" if not math.isnan(swr) else "",
                 ]
             )
     return path
@@ -858,14 +868,49 @@ def render_moving_pattern_png(
     wy_list: list[float] = []
     wr_list: list[float] = []
     t_noz_list: list[float] = []
+    swx_list: list[float] = []
+    swy_list: list[float] = []
+    swr_list: list[float] = []
+    t_side_list: list[float] = []
+    def _append_active_point(
+        is_active: bool,
+        pos: tuple[float, float] | None,
+        t_val: float,
+        xs: list[float],
+        ys: list[float],
+        rs: list[float],
+        ts: list[float],
+    ) -> None:
+        if not (is_active and pos is not None):
+            return
+        px = float(pos[0])
+        py = float(pos[1])
+        pr = math.hypot(px, py)
+        if pr <= r_wafer_mm + 1e-9:
+            xs.append(px)
+            ys.append(py)
+            rs.append(pr)
+            ts.append(t_val)
+
     for st in states:
-        if st.nozzle_pos_wafer_mm is not None:
-            wx = float(st.nozzle_pos_wafer_mm[0])
-            wy = float(st.nozzle_pos_wafer_mm[1])
-            wx_list.append(wx)
-            wy_list.append(wy)
-            wr_list.append(math.hypot(wx, wy))
-            t_noz_list.append(st.time_s)
+        _append_active_point(
+            st.is_spraying and st.flow_rate_ml_min > 0.0,
+            st.nozzle_pos_wafer_mm,
+            st.time_s,
+            wx_list,
+            wy_list,
+            wr_list,
+            t_noz_list,
+        )
+        _append_active_point(
+            st.is_spraying and st.side_flow_rate_ml_min > 0.0,
+            st.side_nozzle_pos_wafer_mm,
+            st.time_s,
+            swx_list,
+            swy_list,
+            swr_list,
+            t_side_list,
+        )
 
     if wx_list:
         sc = ax1.scatter(
@@ -874,9 +919,20 @@ def render_moving_pattern_png(
             c=t_noz_list,
             cmap="plasma",
             s=10,
-            label="Nozzle (Wafer Frame)",
+            label="Main Nozzle",
         )
         fig.colorbar(sc, ax=ax1, label="Time (s)")
+    if swx_list:
+        ax1.scatter(
+            swx_list,
+            swy_list,
+            c="#f43f5e",
+            s=8,
+            marker="x",
+            label="Side Nozzle",
+        )
+    if wx_list or swx_list:
+        ax1.legend(loc="upper right", fontsize=8)
 
     ax1.set_xlim(-r_wafer_mm * 1.08, r_wafer_mm * 1.08)
     ax1.set_ylim(-r_wafer_mm * 1.08, r_wafer_mm * 1.08)
@@ -888,7 +944,16 @@ def render_moving_pattern_png(
 
     ax2 = fig.add_subplot(1, 2, 2)
     if t_noz_list:
-        ax2.plot(t_noz_list, wr_list, color="#1d4ed8", linewidth=2.0, label="Nozzle Radius (mm)")
+        ax2.plot(t_noz_list, wr_list, color="#1d4ed8", linewidth=2.0, label="Main Radius (mm)")
+    if t_side_list:
+        ax2.plot(
+            t_side_list,
+            swr_list,
+            color="#f43f5e",
+            linewidth=1.8,
+            linestyle="-.",
+            label="Side Radius (mm)",
+        )
     ax2.set_xlabel("Time (s)")
     ax2.set_ylabel("Nozzle Radius (mm)", color="#1d4ed8")
     ax2.set_ylim(0.0, r_wafer_mm * 1.1)

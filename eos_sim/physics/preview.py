@@ -882,6 +882,30 @@ def _substep_segment_wafer_points(
     return pts
 
 
+_WAFER_RADIUS_TOL_MM = 1e-9
+
+
+def _is_on_wafer(cx: float | None, cy: float | None, wafer_radius_mm: float | None) -> bool:
+    if cx is None or cy is None:
+        return False
+    if wafer_radius_mm is None:
+        return True
+    return math.hypot(float(cx), float(cy)) <= float(wafer_radius_mm) + _WAFER_RADIUS_TOL_MM
+
+
+def _append_optional_pair(
+    xs: list[float | None],
+    ys: list[float | None],
+    pair: tuple[float, float] | None,
+) -> None:
+    if pair is not None:
+        xs.append(round(float(pair[0]), 2))
+        ys.append(round(float(pair[1]), 2))
+    else:
+        xs.append(None)
+        ys.append(None)
+
+
 def substep_wafer_trajectory(
     f_proc: Sequence[int],
     f_spray: Sequence[int],
@@ -891,29 +915,35 @@ def substep_wafer_trajectory(
     *,
     max_dtheta_rad: float = 0.08,
     max_substeps: int = 256,
+    wafer_radius_mm: float | None = None,
 ) -> tuple[list[float], list[float], list[int]]:
     """Build angularly sub-stepped wafer-frame trajectory points with break markers."""
     pat_x: list[float] = []
     pat_y: list[float] = []
     pat_break: list[int] = []
 
-    for i in range(len(f_proc)):
+    n = min(len(f_proc), len(f_spray), len(f_ang), len(f_cx), len(f_cy))
+    prev_valid = False
+    for i in range(n):
         spr = (f_spray[i] or 0) == 1
         cx = f_cx[i]
         cy = f_cy[i]
-        if not (spr and cx is not None and cy is not None):
+        if not (spr and cx is not None and cy is not None and _is_on_wafer(cx, cy, wafer_radius_mm)):
+            prev_valid = False
             continue
+        prev_cx = f_cx[i - 1] if i > 0 else None
+        prev_cy = f_cy[i - 1] if i > 0 else None
         cont = (
-            i > 0
-            and (f_spray[i - 1] or 0) == 1
+            prev_valid
+            and i > 0
+            and prev_cx is not None
+            and prev_cy is not None
             and (f_proc[i] or 0) == (f_proc[i - 1] or 0)
-            and f_cx[i - 1] is not None
-            and f_cy[i - 1] is not None
         )
-        if cont:
+        if cont and prev_cx is not None and prev_cy is not None:
             pts = _substep_segment_wafer_points(
-                float(f_cx[i - 1]),  # type: ignore[arg-type]
-                float(f_cy[i - 1]),  # type: ignore[arg-type]
+                float(prev_cx),
+                float(prev_cy),
                 float(f_ang[i - 1] or 0.0),
                 float(cx),
                 float(cy),
@@ -922,14 +952,19 @@ def substep_wafer_trajectory(
                 max_substeps=max_substeps,
             )
             for wx, wy in pts:
+                if wafer_radius_mm is not None and math.hypot(wx, wy) > wafer_radius_mm + _WAFER_RADIUS_TOL_MM:
+                    prev_valid = False
+                    continue
                 pat_x.append(wx)
                 pat_y.append(wy)
-                pat_break.append(0)
+                pat_break.append(0 if prev_valid else 1)
+                prev_valid = True
         else:
             wx, wy = _chamber_to_wafer(float(cx), float(cy), float(f_ang[i] or 0.0))
             pat_x.append(wx)
             pat_y.append(wy)
             pat_break.append(1)
+            prev_valid = True
 
     return pat_x, pat_y, pat_break
 
@@ -947,6 +982,77 @@ def _stamp_disk_numpy(
     covered[y0:y1, x0:x1][(xx - px) ** 2 + (yy - py) ** 2 <= r_px * r_px] = 1
 
 
+def _stamp_nozzle_channel_frame(
+    covered: np.ndarray,
+    *,
+    i: int,
+    f_proc: Sequence[int],
+    f_spray: Sequence[int],
+    f_ang: Sequence[float],
+    f_cx: Sequence[float | None],
+    f_cy: Sequence[float | None],
+    wafer_radius_mm: float,
+    r_px: int,
+    grid_size: int,
+    inv_diam: float,
+    span_px: float,
+    prev_pt: tuple[int, int] | None,
+) -> tuple[bool, tuple[int, int] | None]:
+    def to_px_wafer(wx: float, wy: float) -> tuple[int, int]:
+        px = round((wx + wafer_radius_mm) * inv_diam * span_px)
+        py = round((wafer_radius_mm - wy) * inv_diam * span_px)
+        return px, py
+
+    if i >= len(f_spray) or i >= len(f_cx) or i >= len(f_cy):
+        return False, None
+    spr = (f_spray[i] or 0) == 1
+    cx = f_cx[i]
+    cy = f_cy[i]
+    if not (spr and cx is not None and cy is not None and _is_on_wafer(cx, cy, wafer_radius_mm)):
+        return False, None
+
+    prev_cx = f_cx[i - 1] if i > 0 else None
+    prev_cy = f_cy[i - 1] if i > 0 else None
+    cont = (
+        prev_pt is not None
+        and i > 0
+        and prev_cx is not None
+        and prev_cy is not None
+        and (f_proc[i] or 0) == (f_proc[i - 1] or 0)
+        and (f_spray[i - 1] or 0) == 1
+        and _is_on_wafer(prev_cx, prev_cy, wafer_radius_mm)
+    )
+    if cont and prev_pt is not None and prev_cx is not None and prev_cy is not None:
+        a0 = float(f_ang[i - 1] or 0.0)
+        a1 = float(f_ang[i] or 0.0)
+        cx0 = float(prev_cx)
+        cy0 = float(prev_cy)
+        cx1 = float(cx)
+        cy1 = float(cy)
+        cur_prev = prev_pt
+        for wx, wy in _substep_segment_wafer_points(cx0, cy0, a0, cx1, cy1, a1):
+            cur_pt = to_px_wafer(wx, wy)
+            seg_steps = max(
+                1,
+                math.ceil(
+                    math.hypot(cur_pt[0] - cur_prev[0], cur_pt[1] - cur_prev[1])
+                    / max(1.0, r_px * 0.5)
+                ),
+            )
+            for s_idx in range(1, seg_steps + 1):
+                su = s_idx / seg_steps
+                ix = round(cur_prev[0] + (cur_pt[0] - cur_prev[0]) * su)
+                iy = round(cur_prev[1] + (cur_pt[1] - cur_prev[1]) * su)
+                _stamp_disk_numpy(covered, ix, iy, r_px, grid_size)
+            cur_prev = cur_pt
+        return True, cur_prev
+
+    wx0, wy0 = _chamber_to_wafer(float(cx), float(cy), float(f_ang[i] or 0.0))
+    cur_pt = to_px_wafer(wx0, wy0)
+    _stamp_disk_numpy(covered, cur_pt[0], cur_pt[1], r_px, grid_size)
+    return True, cur_pt
+
+
 def compute_nozzle_coverage_series(
     f_proc: Sequence[int],
     f_spray: Sequence[int],
@@ -957,6 +1063,9 @@ def compute_nozzle_coverage_series(
     wafer_radius_mm: float,
     nozzle_radius_mm: float,
     grid_size: int = 300,
+    f_side_spray: Sequence[int] | None = None,
+    f_scx: Sequence[float | None] | None = None,
+    f_scy: Sequence[float | None] | None = None,
 ) -> list[float]:
     """Compute cumulative non-overlapping nozzle swept area (%) over the wafer disc."""
     n = len(f_proc)
@@ -978,60 +1087,47 @@ def compute_nozzle_coverage_series(
     inv_diam = 1.0 / (2.0 * r_mm)
     r_px = max(1, round(max(0.0, float(nozzle_radius_mm)) * inv_diam * span_px))
 
-    def to_px_wafer(wx: float, wy: float) -> tuple[int, int]:
-        px = round((wx + r_mm) * inv_diam * span_px)
-        py = round((r_mm - wy) * inv_diam * span_px)
-        return px, py
-
     cov_series: list[float] = []
     last_cov = 0.0
-    prev_pt: tuple[int, int] | None = None
+    prev_main_pt: tuple[int, int] | None = None
+    prev_side_pt: tuple[int, int] | None = None
 
     for i in range(n):
-        spr = (f_spray[i] or 0) == 1
-        cx = f_cx[i]
-        cy = f_cy[i]
-        if spr and cx is not None and cy is not None:
-            cont = (
-                i > 0
-                and (f_spray[i - 1] or 0) == 1
-                and (f_proc[i] or 0) == (f_proc[i - 1] or 0)
-                and f_cx[i - 1] is not None
-                and f_cy[i - 1] is not None
+        main_active, prev_main_pt = _stamp_nozzle_channel_frame(
+            covered,
+            i=i,
+            f_proc=f_proc,
+            f_spray=f_spray,
+            f_ang=f_ang,
+            f_cx=f_cx,
+            f_cy=f_cy,
+            wafer_radius_mm=r_mm,
+            r_px=r_px,
+            grid_size=grid_size,
+            inv_diam=inv_diam,
+            span_px=span_px,
+            prev_pt=prev_main_pt,
+        )
+        side_active = False
+        if f_side_spray is not None and f_scx is not None and f_scy is not None:
+            side_active, prev_side_pt = _stamp_nozzle_channel_frame(
+                covered,
+                i=i,
+                f_proc=f_proc,
+                f_spray=f_side_spray,
+                f_ang=f_ang,
+                f_cx=f_scx,
+                f_cy=f_scy,
+                wafer_radius_mm=r_mm,
+                r_px=r_px,
+                grid_size=grid_size,
+                inv_diam=inv_diam,
+                span_px=span_px,
+                prev_pt=prev_side_pt,
             )
-            if cont:
-                a0 = float(f_ang[i - 1] or 0.0)
-                a1 = float(f_ang[i] or 0.0)
-                cx0 = float(f_cx[i - 1])  # type: ignore[arg-type]
-                cy0 = float(f_cy[i - 1])  # type: ignore[arg-type]
-                cx1 = float(cx)
-                cy1 = float(cy)
-                if prev_pt is None:
-                    wx0, wy0 = _chamber_to_wafer(cx0, cy0, a0)
-                    prev_pt = to_px_wafer(wx0, wy0)
-                    _stamp_disk_numpy(covered, prev_pt[0], prev_pt[1], r_px, grid_size)
-                for wx, wy in _substep_segment_wafer_points(cx0, cy0, a0, cx1, cy1, a1):
-                    cur_pt = to_px_wafer(wx, wy)
-                    seg_steps = max(
-                        1,
-                        math.ceil(math.hypot(cur_pt[0] - prev_pt[0], cur_pt[1] - prev_pt[1]) / max(1.0, r_px * 0.5)),
-                    )
-                    for s_idx in range(1, seg_steps + 1):
-                        su = s_idx / seg_steps
-                        ix = round(prev_pt[0] + (cur_pt[0] - prev_pt[0]) * su)
-                        iy = round(prev_pt[1] + (cur_pt[1] - prev_pt[1]) * su)
-                        _stamp_disk_numpy(covered, ix, iy, r_px, grid_size)
-                    prev_pt = cur_pt
-            else:
-                wx0, wy0 = _chamber_to_wafer(float(cx), float(cy), float(f_ang[i] or 0.0))
-                cur_pt = to_px_wafer(wx0, wy0)
-                _stamp_disk_numpy(covered, cur_pt[0], cur_pt[1], r_px, grid_size)
-                prev_pt = cur_pt
-
+        if main_active or side_active:
             covered_px = int(np.count_nonzero((covered > 0) & wafer_mask))
             last_cov = max(last_cov, min(100.0, max(0.0, 100.0 * covered_px / float(wafer_px))))
-        else:
-            prev_pt = None
         cov_series.append(round(last_cov, 2))
 
     return cov_series
@@ -1108,7 +1204,10 @@ def build_live_preview_bundle(
     f_ang: list[float] = []
     f_arm: list[int] = []
     f_spray: list[int] = []
+    f_main_spray: list[int] = []
+    f_side_spray: list[int] = []
     f_flow: list[float] = []
+    f_side_flow: list[float] = []
     f_evap: list[float] = []
     f_visc: list[float] = []
     f_dens: list[float] = []
@@ -1116,6 +1215,12 @@ def build_live_preview_bundle(
     f_cy: list[float | None] = []
     f_wx: list[float | None] = []
     f_wy: list[float | None] = []
+    f_bx: list[float | None] = []
+    f_by: list[float | None] = []
+    f_scx: list[float | None] = []
+    f_scy: list[float | None] = []
+    f_swx: list[float | None] = []
+    f_swy: list[float | None] = []
 
     eff_fluid_cache: dict[int, Any] = {}
     for t in times:
@@ -1141,7 +1246,24 @@ def build_live_preview_bundle(
         f_ang.append(round(float(st.wafer_angle_rad), 4))
         f_arm.append(st.active_arm_id)
         f_spray.append(1 if st.is_spraying else 0)
+        main_spr = (
+            1
+            if (st.is_spraying and st.flow_rate_ml_min > 0.0 and st.nozzle_pos_chamber_mm is not None)
+            else 0
+        )
+        side_spr = (
+            1
+            if (
+                st.is_spraying
+                and st.side_flow_rate_ml_min > 0.0
+                and st.side_nozzle_pos_chamber_mm is not None
+            )
+            else 0
+        )
+        f_main_spray.append(main_spr)
+        f_side_spray.append(side_spr)
         f_flow.append(round(float(st.flow_rate_ml_min), 1))
+        f_side_flow.append(round(float(st.side_flow_rate_ml_min), 1))
         if st.fluid is not None:
             fid = id(st.fluid)
             eff_fluid = eff_fluid_cache.get(fid)
@@ -1170,12 +1292,30 @@ def build_live_preview_bundle(
             f_wx.append(None)
             f_wy.append(None)
 
+        active_arm_obj = machine.arms.get(st.active_arm_id)
+        branch_pair: tuple[float, float] | None = None
+        if (
+            active_arm_obj is not None
+            and active_arm_obj.has_side_nozzle
+            and st.nozzle_pos_chamber_mm is not None
+        ):
+            arm_angle = active_arm_obj.coords_to_angle_rad(st.nozzle_pos_chamber_mm)
+            side_coords = active_arm_obj.side_nozzle_coords_mm(arm_angle)
+            if side_coords is not None:
+                branch_pair = side_coords[0]
+        _append_optional_pair(f_bx, f_by, branch_pair)
+        _append_optional_pair(f_scx, f_scy, st.side_nozzle_pos_chamber_mm)
+        _append_optional_pair(f_swx, f_swy, st.side_nozzle_pos_wafer_mm)
+
     f_cov = compute_nozzle_coverage_series(
         f_proc,
-        f_spray,
+        f_main_spray,
         f_ang,
         f_cx,
         f_cy,
+        f_side_spray=f_side_spray,
+        f_scx=f_scx,
+        f_scy=f_scy,
         wafer_radius_mm=float(machine.wafer.radius_mm),
         nozzle_radius_mm=float(sim_config.nozzle_impact_radius_mm),
     )
@@ -1202,6 +1342,28 @@ def build_live_preview_bundle(
         )
         * 1.0e6
     )
+    arms_payload: list[dict[str, Any]] = []
+    for _, arm in sorted(machine.arms.items()):
+        entry: dict[str, Any] = {
+            "arm_id": arm.arm_id,
+            "pivot_mm": [round(float(arm.pivot_mm[0]), 2), round(float(arm.pivot_mm[1]), 2)],
+            "home_mm": [round(float(arm.home_mm[0]), 2), round(float(arm.home_mm[1]), 2)],
+        }
+        if arm.side_nozzle is not None:
+            spec = arm.side_nozzle
+            theta_home = arm.coords_to_angle_rad(arm.home_mm)
+            home_coords = arm.side_nozzle_coords_mm(theta_home)
+            if home_coords is not None:
+                h_branch, h_side = home_coords
+                entry["side_nozzle"] = {
+                    "branch_dist_mm": round(float(spec.branch_dist_mm), 2),
+                    "length_mm": round(float(spec.length_mm), 2),
+                    "angle_offset_deg": round(float(spec.angle_offset_deg), 2),
+                    "home_branch_mm": [round(float(h_branch[0]), 2), round(float(h_branch[1]), 2)],
+                    "home_side_mm": [round(float(h_side[0]), 2), round(float(h_side[1]), 2)],
+                }
+        arms_payload.append(entry)
+
     return LivePreviewBundle(
         recipe_name=recipe.name,
         spin_dir=recipe.spin_dir,
@@ -1213,14 +1375,7 @@ def build_live_preview_bundle(
             "nozzle_impact_radius_mm": float(sim_config.nozzle_impact_radius_mm),
             "h_crit_um": round(float(resolved_h_crit_um), 4),
         },
-        arms=tuple(
-            {
-                "arm_id": arm.arm_id,
-                "pivot_mm": [round(float(arm.pivot_mm[0]), 2), round(float(arm.pivot_mm[1]), 2)],
-                "home_mm": [round(float(arm.home_mm[0]), 2), round(float(arm.home_mm[1]), 2)],
-            }
-            for _, arm in sorted(machine.arms.items())
-        ),
+        arms=tuple(arms_payload),
         frames={
             "t": f_t,
             "proc": f_proc,
@@ -1232,7 +1387,10 @@ def build_live_preview_bundle(
             "ang": f_ang,
             "arm": f_arm,
             "spray": f_spray,
+            "main_spray": f_main_spray,
+            "side_spray": f_side_spray,
             "flow": f_flow,
+            "side_flow": f_side_flow,
             "evap": f_evap,
             "visc": f_visc,
             "dens": f_dens,
@@ -1240,6 +1398,12 @@ def build_live_preview_bundle(
             "cy": f_cy,
             "wx": f_wx,
             "wy": f_wy,
+            "bx": f_bx,
+            "by": f_by,
+            "scx": f_scx,
+            "scy": f_scy,
+            "swx": f_swx,
+            "swy": f_swy,
             "cov": f_cov,
         },
         film=resolved_film,
