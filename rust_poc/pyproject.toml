@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "eos-film-poc"
+version = "0.1.0"
+description = "Phase 0 Rust (PyO3) PoC for EOS_simulator v2 thin-film CFL solver"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26"]
+
+[tool.maturin]
+module-name = "eos_film_poc"

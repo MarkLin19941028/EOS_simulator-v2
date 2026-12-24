@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "eos-sim-native"
+version = "0.2.0"
+description = "Native Rust (PyO3) physics engine extension for EOS_simulator v2"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26"]
+
+[tool.maturin]
+module-name = "eos_sim._native"
+python-source = "../.."
+python-packages = ["eos_sim"]
