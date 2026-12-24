@@ -1,3 +1,4 @@
+pub mod charging;
 pub mod etching;
 pub mod film;
 pub mod pre;
@@ -10,6 +11,12 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+use crate::charging::{
+    advect_liquid_charge as advect_liquid_charge_rs,
+    compute_potential as compute_potential_rs,
+    diffuse_surface_charge as diffuse_surface_charge_rs,
+    evolve_charging as evolve_charging_rs,
+};
 use crate::etching::{accumulate_etching as accumulate_etching_rs, EtchingParams};
 use crate::film::derived::compute_derived_fields as compute_derived_fields_rs;
 use crate::film::integrator::{advance_cfl_parallel_soa, advance_cfl_serial, ScratchBuffers};
@@ -240,102 +247,6 @@ fn require_bool_2d<'py>(
         return Err(PyValueError::new_err(format!("{name} must be C-contiguous")));
     }
     Ok(ro)
-}
-
-fn require_f64_1d<'py>(
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-    expected_len: Option<usize>,
-) -> PyResult<PyReadonlyArray1<'py, f64>> {
-    let arr: Bound<'py, PyArray1<f64>> = obj
-        .downcast::<PyArray1<f64>>()
-        .map_err(|_| {
-            if let Ok(u) = obj.downcast::<PyUntypedArray>() {
-                PyValueError::new_err(format!("{name} must be a 1D float64 array, got {:?}", u.dtype()))
-            } else {
-                PyValueError::new_err(format!("{name} must be a 1D float64 numpy array"))
-            }
-        })?
-        .clone();
-    let ro = arr
-        .try_readonly()
-        .map_err(|e| PyValueError::new_err(format!("{name} cannot be borrowed read-only: {e}")))?;
-    let len = ro.shape()[0];
-    if let Some(exp) = expected_len {
-        if len != exp {
-            return Err(PyValueError::new_err(format!(
-                "{name} length {len} does not match expected length {exp}"
-            )));
-        }
-    }
-    if !ro.is_c_contiguous() {
-        return Err(PyValueError::new_err(format!("{name} must be C-contiguous")));
-    }
-    Ok(ro)
-}
-
-fn require_f64_1d_mut<'py>(
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-    expected_len: Option<usize>,
-) -> PyResult<PyReadwriteArray1<'py, f64>> {
-    let arr: Bound<'py, PyArray1<f64>> = obj
-        .downcast::<PyArray1<f64>>()
-        .map_err(|_| {
-            if let Ok(u) = obj.downcast::<PyUntypedArray>() {
-                PyValueError::new_err(format!("{name} must be a 1D float64 array, got {:?}", u.dtype()))
-            } else {
-                PyValueError::new_err(format!("{name} must be a 1D float64 numpy array"))
-            }
-        })?
-        .clone();
-    let rw = arr.try_readwrite().map_err(|e| {
-        PyValueError::new_err(format!("{name} is not exclusively writeable: {e}"))
-    })?;
-    let len = rw.shape()[0];
-    if let Some(exp) = expected_len {
-        if len != exp {
-            return Err(PyValueError::new_err(format!(
-                "{name} length {len} does not match expected length {exp}"
-            )));
-        }
-    }
-    if !rw.is_c_contiguous() {
-        return Err(PyValueError::new_err(format!("{name} must be C-contiguous")));
-    }
-    Ok(rw)
-}
-
-fn require_i8_1d_mut<'py>(
-    obj: &Bound<'py, PyAny>,
-    name: &str,
-    expected_len: Option<usize>,
-) -> PyResult<PyReadwriteArray1<'py, i8>> {
-    let arr: Bound<'py, PyArray1<i8>> = obj
-        .downcast::<PyArray1<i8>>()
-        .map_err(|_| {
-            if let Ok(u) = obj.downcast::<PyUntypedArray>() {
-                PyValueError::new_err(format!("{name} must be a 1D int8 array, got {:?}", u.dtype()))
-            } else {
-                PyValueError::new_err(format!("{name} must be a 1D int8 numpy array"))
-            }
-        })?
-        .clone();
-    let rw = arr.try_readwrite().map_err(|e| {
-        PyValueError::new_err(format!("{name} is not exclusively writeable: {e}"))
-    })?;
-    let len = rw.shape()[0];
-    if let Some(exp) = expected_len {
-        if len != exp {
-            return Err(PyValueError::new_err(format!(
-                "{name} length {len} does not match expected length {exp}"
-            )));
-        }
-    }
-    if !rw.is_c_contiguous() {
-        return Err(PyValueError::new_err(format!("{name} must be C-contiguous")));
-    }
-    Ok(rw)
 }
 
 #[pyclass]
@@ -947,6 +858,177 @@ fn update_defects(
     Ok(removed)
 }
 
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn evolve_charging(
+    py: Python<'_>,
+    sigma_s: &Bound<'_, PyAny>,
+    sigma_l: &Bound<'_, PyAny>,
+    h_m: &Bound<'_, PyAny>,
+    tau_w_pa: &Bound<'_, PyAny>,
+    x_m: &Bound<'_, PyAny>,
+    y_m: &Bound<'_, PyAny>,
+    wafer_mask: &Bound<'_, PyAny>,
+    h_crit_m: f64,
+    dt_s: f64,
+    eff_base: f64,
+    interfacial_relax_coeff: f64,
+    spray_radius_m: f64,
+    conductivity_s_m: f64,
+    rel_permittivity: f64,
+    has_nozzle: bool,
+    nozzle_x_m: f64,
+    nozzle_y_m: f64,
+    has_side_nozzle: bool,
+    side_nozzle_x_m: f64,
+    side_nozzle_y_m: f64,
+) -> PyResult<()> {
+    let mask_ro = require_bool_2d(wafer_mask, "wafer_mask", None)?;
+    let n = mask_ro.shape()[0];
+    let expected = [n, n];
+    let mut ss_rw = require_f64_2d_mut(sigma_s, "sigma_s", expected)?;
+    let mut sl_rw = require_f64_2d_mut(sigma_l, "sigma_l", expected)?;
+    let h_ro = require_f64_2d(h_m, "h_m", Some(expected))?;
+    let tau_ro = require_f64_2d(tau_w_pa, "tau_w_pa", Some(expected))?;
+    let x_ro = require_f64_2d(x_m, "x_m", Some(expected))?;
+    let y_ro = require_f64_2d(y_m, "y_m", Some(expected))?;
+
+    let ss_s = ss_rw.as_slice_mut().map_err(|_| PyValueError::new_err("sigma_s must be C-contiguous"))?;
+    let sl_s = sl_rw.as_slice_mut().map_err(|_| PyValueError::new_err("sigma_l must be C-contiguous"))?;
+    let h_s = h_ro.as_slice().map_err(|_| PyValueError::new_err("h_m must be C-contiguous"))?;
+    let tau_s = tau_ro.as_slice().map_err(|_| PyValueError::new_err("tau_w_pa must be C-contiguous"))?;
+    let x_s = x_ro.as_slice().map_err(|_| PyValueError::new_err("x_m must be C-contiguous"))?;
+    let y_s = y_ro.as_slice().map_err(|_| PyValueError::new_err("y_m must be C-contiguous"))?;
+    let mask_s = mask_ro.as_slice().map_err(|_| PyValueError::new_err("wafer_mask must be C-contiguous"))?;
+
+    py.allow_threads(|| {
+        evolve_charging_rs(
+            ss_s,
+            sl_s,
+            h_s,
+            tau_s,
+            x_s,
+            y_s,
+            mask_s,
+            n,
+            h_crit_m,
+            dt_s,
+            eff_base,
+            interfacial_relax_coeff,
+            spray_radius_m,
+            conductivity_s_m,
+            rel_permittivity,
+            has_nozzle,
+            nozzle_x_m,
+            nozzle_y_m,
+            has_side_nozzle,
+            side_nozzle_x_m,
+            side_nozzle_y_m,
+        );
+    });
+    Ok(())
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn advect_liquid_charge(
+    py: Python<'_>,
+    sigma_l: &Bound<'_, PyAny>,
+    sigma_l_buf: &Bound<'_, PyAny>,
+    h_m: &Bound<'_, PyAny>,
+    ux_m_s: &Bound<'_, PyAny>,
+    uy_m_s: &Bound<'_, PyAny>,
+    wafer_mask: &Bound<'_, PyAny>,
+    dx_m: f64,
+    dt_s: f64,
+    cfl_max: f64,
+) -> PyResult<()> {
+    let mask_ro = require_bool_2d(wafer_mask, "wafer_mask", None)?;
+    let n = mask_ro.shape()[0];
+    let expected = [n, n];
+    let mut sl_rw = require_f64_2d_mut(sigma_l, "sigma_l", expected)?;
+    let mut buf_rw = require_f64_2d_mut(sigma_l_buf, "sigma_l_buf", expected)?;
+    let h_ro = require_f64_2d(h_m, "h_m", Some(expected))?;
+    let ux_ro = require_f64_2d(ux_m_s, "ux_m_s", Some(expected))?;
+    let uy_ro = require_f64_2d(uy_m_s, "uy_m_s", Some(expected))?;
+
+    let sl_s = sl_rw.as_slice_mut().map_err(|_| PyValueError::new_err("sigma_l must be C-contiguous"))?;
+    let buf_s = buf_rw.as_slice_mut().map_err(|_| PyValueError::new_err("sigma_l_buf must be C-contiguous"))?;
+    let h_s = h_ro.as_slice().map_err(|_| PyValueError::new_err("h_m must be C-contiguous"))?;
+    let ux_s = ux_ro.as_slice().map_err(|_| PyValueError::new_err("ux_m_s must be C-contiguous"))?;
+    let uy_s = uy_ro.as_slice().map_err(|_| PyValueError::new_err("uy_m_s must be C-contiguous"))?;
+    let mask_s = mask_ro.as_slice().map_err(|_| PyValueError::new_err("wafer_mask must be C-contiguous"))?;
+
+    py.allow_threads(|| {
+        advect_liquid_charge_rs(sl_s, buf_s, h_s, ux_s, uy_s, mask_s, n, dx_m, dt_s, cfl_max);
+    });
+    Ok(())
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn diffuse_surface_charge(
+    py: Python<'_>,
+    sigma_s: &Bound<'_, PyAny>,
+    sigma_s_buf: &Bound<'_, PyAny>,
+    wafer_mask: &Bound<'_, PyAny>,
+    dx_m: f64,
+    dt_s: f64,
+    diffusivity_m2_s: f64,
+    alpha_limit: f64,
+) -> PyResult<()> {
+    let mask_ro = require_bool_2d(wafer_mask, "wafer_mask", None)?;
+    let n = mask_ro.shape()[0];
+    let expected = [n, n];
+    let mut ss_rw = require_f64_2d_mut(sigma_s, "sigma_s", expected)?;
+    let mut buf_rw = require_f64_2d_mut(sigma_s_buf, "sigma_s_buf", expected)?;
+
+    let ss_s = ss_rw.as_slice_mut().map_err(|_| PyValueError::new_err("sigma_s must be C-contiguous"))?;
+    let buf_s = buf_rw.as_slice_mut().map_err(|_| PyValueError::new_err("sigma_s_buf must be C-contiguous"))?;
+    let mask_s = mask_ro.as_slice().map_err(|_| PyValueError::new_err("wafer_mask must be C-contiguous"))?;
+
+    py.allow_threads(|| {
+        diffuse_surface_charge_rs(
+            ss_s,
+            buf_s,
+            mask_s,
+            n,
+            dx_m,
+            dt_s,
+            diffusivity_m2_s,
+            alpha_limit,
+        );
+    });
+    Ok(())
+}
+
+#[pyfunction]
+fn compute_potential(
+    py: Python<'_>,
+    sigma_s: &Bound<'_, PyAny>,
+    sigma_l: &Bound<'_, PyAny>,
+    potential_v: &Bound<'_, PyAny>,
+    wafer_mask: &Bound<'_, PyAny>,
+    inv_cap: f64,
+) -> PyResult<(f64, f64, f64, f64)> {
+    let mask_ro = require_bool_2d(wafer_mask, "wafer_mask", None)?;
+    let n = mask_ro.shape()[0];
+    let expected = [n, n];
+    let ss_ro = require_f64_2d(sigma_s, "sigma_s", Some(expected))?;
+    let sl_ro = require_f64_2d(sigma_l, "sigma_l", Some(expected))?;
+    let mut pot_rw = require_f64_2d_mut(potential_v, "potential_v", expected)?;
+
+    let ss_s = ss_ro.as_slice().map_err(|_| PyValueError::new_err("sigma_s must be C-contiguous"))?;
+    let sl_s = sl_ro.as_slice().map_err(|_| PyValueError::new_err("sigma_l must be C-contiguous"))?;
+    let pot_s = pot_rw.as_slice_mut().map_err(|_| PyValueError::new_err("potential_v must be C-contiguous"))?;
+    let mask_s = mask_ro.as_slice().map_err(|_| PyValueError::new_err("wafer_mask must be C-contiguous"))?;
+
+    let res = py.allow_threads(|| {
+        compute_potential_rs(ss_s, sl_s, pot_s, mask_s, n, inv_cap)
+    });
+    Ok(res)
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -957,5 +1039,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(update_defects, m)?)?;
     m.add_function(wrap_pyfunction!(compute_derived_fields, m)?)?;
     m.add_function(wrap_pyfunction!(update_thermal_and_viscosity, m)?)?;
+    m.add_function(wrap_pyfunction!(evolve_charging, m)?)?;
+    m.add_function(wrap_pyfunction!(advect_liquid_charge, m)?)?;
+    m.add_function(wrap_pyfunction!(diffuse_surface_charge, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_potential, m)?)?;
     Ok(())
 }
