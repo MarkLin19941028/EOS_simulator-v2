@@ -6,10 +6,10 @@ from dataclasses import dataclass
 import math
 from typing import Callable
 
-from numba import njit, prange  # type: ignore[import-untyped]
 import numpy as np
 from numpy.typing import NDArray
 
+from eos_sim._native_loader import get_native_module
 from eos_sim.core.config import SimConfigSI
 from eos_sim.core.kinematics import KinematicsState
 from eos_sim.core.models import (
@@ -19,7 +19,6 @@ from eos_sim.core.models import (
     MachineConfigSI,
     WaferGeometrySI,
 )
-from eos_sim.core.runtime import numba_cache_enabled
 from eos_sim.core.units import m_to_mm
 from eos_sim.physics.cadence import StepCadenceRecorder
 from eos_sim.physics.film_solver import (
@@ -28,9 +27,6 @@ from eos_sim.physics.film_solver import (
     resolve_nozzle_footprint_m,
 )
 from eos_sim.physics.radial import RadialProfile, WaferGrid, compute_radial_profile
-
-_DRY_EPS_M = 1.0e-12
-_NUMBA_CACHE = numba_cache_enabled(__file__)
 
 
 @dataclass(frozen=True)
@@ -58,97 +54,6 @@ class EtchingResult:
     keyframes: tuple[EtchingKeyframe, ...]
 
 
-@njit(parallel=True, cache=_NUMBA_CACHE)  # type: ignore[untyped-decorator]
-def _accumulate_etching_kernel(
-    etch: NDArray[np.float64],
-    h_m: NDArray[np.float64],
-    tau_w_pa: NDArray[np.float64],
-    c: NDArray[np.float64],
-    t_film_k: NDArray[np.float64],
-    x_m: NDArray[np.float64],
-    y_m: NDArray[np.float64],
-    wafer_mask: NDArray[np.bool_],
-    dt_s: float,
-    global_scale: float,
-    sat_h_m: float,
-    shear_coeff: float,
-    imp_bonus: float,
-    sigma_m: float,
-    has_nozzle: bool,
-    nozzle_x_m: float,
-    nozzle_y_m: float,
-    has_side_nozzle: bool,
-    side_nozzle_x_m: float,
-    side_nozzle_y_m: float,
-    has_t_film: bool,
-    arrhenius_b_k: float,
-    ref_temp_k: float,
-) -> float:
-    """Accumulate continuum-coupled etching amount across all wafer cells in parallel."""
-    n = etch.shape[0]
-    inv_sat_h = (1.0 / sat_h_m) if sat_h_m > 0.0 else 0.0
-    imp_excess = imp_bonus - 1.0
-    if imp_excess < 0.0:
-        imp_excess = 0.0
-    use_imp = (has_nozzle or has_side_nozzle) and (imp_excess > 0.0) and (sigma_m > 0.0)
-    inv_two_sig2 = (1.0 / (2.0 * sigma_m * sigma_m)) if use_imp else 0.0
-    cutoff_r2 = (4.5 * sigma_m) ** 2 if use_imp else 0.0
-
-    row_sums = np.zeros(n, dtype=np.float64)
-    row_counts = np.zeros(n, dtype=np.int64)
-
-    for i in prange(n):
-        rsum = 0.0
-        rcnt = 0
-        for j in range(n):
-            if not wafer_mask[i, j]:
-                continue
-            rcnt += 1
-            hij = h_m[i, j]
-            if hij > _DRY_EPS_M:
-                cij = c[i, j]
-                if cij > 0.0:
-                    sat_factor = math.tanh(hij * inv_sat_h) if inv_sat_h > 0.0 else 1.0
-                    tau_ij = tau_w_pa[i, j]
-                    shear_factor = 1.0 + shear_coeff * (tau_ij ** (1.0 / 3.0)) if tau_ij > 0.0 else 1.0
-                    temp_factor = 1.0
-                    if has_t_film:
-                        t_ij = t_film_k[i, j]
-                        if t_ij > 0.0:
-                            temp_factor = math.exp(arrhenius_b_k * (1.0 / ref_temp_k - 1.0 / t_ij))
-                    imp_factor = 1.0
-                    if use_imp:
-                        # Binary active-nozzle footprint (flow > 0) preserves legacy single-nozzle
-                        # etching scale; only PREModule weights impingement by jet dynamic pressure.
-                        imp_sum = 0.0
-                        if has_nozzle:
-                            dx_n = x_m[i, j] - nozzle_x_m
-                            dy_n = y_m[i, j] - nozzle_y_m
-                            r2 = dx_n * dx_n + dy_n * dy_n
-                            if r2 <= cutoff_r2:
-                                imp_sum += math.exp(-r2 * inv_two_sig2)
-                        if has_side_nozzle:
-                            dx_s = x_m[i, j] - side_nozzle_x_m
-                            dy_s = y_m[i, j] - side_nozzle_y_m
-                            r2_s = dx_s * dx_s + dy_s * dy_s
-                            if r2_s <= cutoff_r2:
-                                imp_sum += math.exp(-r2_s * inv_two_sig2)
-                        imp_factor = 1.0 + imp_excess * imp_sum
-                    rate = global_scale * cij * temp_factor * sat_factor * shear_factor * imp_factor
-                    if rate > 0.0:
-                        etch[i, j] += rate * dt_s
-            rsum += etch[i, j]
-        row_sums[i] = rsum
-        row_counts[i] = rcnt
-
-    total_sum = 0.0
-    total_cnt = 0
-    for i in range(n):
-        total_sum += row_sums[i]
-        total_cnt += row_counts[i]
-    return (total_sum / float(total_cnt)) if total_cnt > 0 else 0.0
-
-
 class EtchingModule:
     """CoupledPhysicsModule predicting cumulative Etching Amount from (h, tau_w, c)."""
 
@@ -170,6 +75,7 @@ class EtchingModule:
         )
         self._wafer_si = wafer_si
         self._machine_si = machine_si
+        self._native = get_native_module()
         self._etch: NDArray[np.float64] | None = None
         self._mean_etch: float = 0.0
         self._mean_history: list[float] = []
@@ -271,7 +177,7 @@ class EtchingModule:
             )
 
             self._mean_etch = float(
-                _accumulate_etching_kernel(
+                self._native.accumulate_etching(
                     self._etch,
                     film_state.h_m,
                     film_state.tau_w_pa,

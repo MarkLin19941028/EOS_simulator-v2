@@ -1,17 +1,21 @@
+pub mod etching;
 pub mod film;
+pub mod pre;
 pub mod topology;
 
 use numpy::{
-    PyArray2, PyArrayMethods, PyReadonlyArray2, PyReadwriteArray2, PyUntypedArray,
-    PyUntypedArrayMethods,
+    PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray1,
+    PyReadwriteArray2, PyUntypedArray, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+use crate::etching::{accumulate_etching as accumulate_etching_rs, EtchingParams};
 use crate::film::derived::compute_derived_fields as compute_derived_fields_rs;
 use crate::film::integrator::{advance_cfl_parallel_soa, advance_cfl_serial, ScratchBuffers};
 use crate::film::precompute::{MacroFaceCoeffs, StepParams};
 use crate::film::thermal::update_thermal_and_viscosity as update_thermal_and_viscosity_rs;
+use crate::pre::{accumulate_cleaning_dose_rs, update_defects_rs};
 use crate::topology::GridTopology;
 
 pub const ABI_VERSION: u32 = 1;
@@ -81,6 +85,102 @@ fn require_f64_2d<'py>(
     Ok(ro)
 }
 
+fn require_f64_1d<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    expected_len: Option<usize>,
+) -> PyResult<PyReadonlyArray1<'py, f64>> {
+    let arr: Bound<'py, PyArray1<f64>> = obj
+        .downcast::<PyArray1<f64>>()
+        .map_err(|_| {
+            if let Ok(u) = obj.downcast::<PyUntypedArray>() {
+                PyValueError::new_err(format!("{name} must be a 1D float64 array, got {:?}", u.dtype()))
+            } else {
+                PyValueError::new_err(format!("{name} must be a 1D float64 numpy array"))
+            }
+        })?
+        .clone();
+    let ro = arr
+        .try_readonly()
+        .map_err(|e| PyValueError::new_err(format!("{name} cannot be borrowed read-only: {e}")))?;
+    let len = ro.shape()[0];
+    if let Some(exp) = expected_len {
+        if len != exp {
+            return Err(PyValueError::new_err(format!(
+                "{name} length {len} does not match expected length {exp}"
+            )));
+        }
+    }
+    if !ro.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!("{name} must be C-contiguous")));
+    }
+    Ok(ro)
+}
+
+fn require_f64_1d_mut<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    expected_len: Option<usize>,
+) -> PyResult<PyReadwriteArray1<'py, f64>> {
+    let arr: Bound<'py, PyArray1<f64>> = obj
+        .downcast::<PyArray1<f64>>()
+        .map_err(|_| {
+            if let Ok(u) = obj.downcast::<PyUntypedArray>() {
+                PyValueError::new_err(format!("{name} must be a 1D float64 array, got {:?}", u.dtype()))
+            } else {
+                PyValueError::new_err(format!("{name} must be a 1D float64 numpy array"))
+            }
+        })?
+        .clone();
+    let rw = arr.try_readwrite().map_err(|e| {
+        PyValueError::new_err(format!("{name} is not exclusively writeable: {e}"))
+    })?;
+    let len = rw.shape()[0];
+    if let Some(exp) = expected_len {
+        if len != exp {
+            return Err(PyValueError::new_err(format!(
+                "{name} length {len} does not match expected length {exp}"
+            )));
+        }
+    }
+    if !rw.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!("{name} must be C-contiguous")));
+    }
+    Ok(rw)
+}
+
+fn require_i8_1d_mut<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    expected_len: Option<usize>,
+) -> PyResult<PyReadwriteArray1<'py, i8>> {
+    let arr: Bound<'py, PyArray1<i8>> = obj
+        .downcast::<PyArray1<i8>>()
+        .map_err(|_| {
+            if let Ok(u) = obj.downcast::<PyUntypedArray>() {
+                PyValueError::new_err(format!("{name} must be a 1D int8 array, got {:?}", u.dtype()))
+            } else {
+                PyValueError::new_err(format!("{name} must be a 1D int8 numpy array"))
+            }
+        })?
+        .clone();
+    let rw = arr.try_readwrite().map_err(|e| {
+        PyValueError::new_err(format!("{name} is not exclusively writeable: {e}"))
+    })?;
+    let len = rw.shape()[0];
+    if let Some(exp) = expected_len {
+        if len != exp {
+            return Err(PyValueError::new_err(format!(
+                "{name} length {len} does not match expected length {exp}"
+            )));
+        }
+    }
+    if !rw.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!("{name} must be C-contiguous")));
+    }
+    Ok(rw)
+}
+
 fn require_f64_2d_mut<'py>(
     obj: &Bound<'py, PyAny>,
     name: &str,
@@ -140,6 +240,102 @@ fn require_bool_2d<'py>(
         return Err(PyValueError::new_err(format!("{name} must be C-contiguous")));
     }
     Ok(ro)
+}
+
+fn require_f64_1d<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    expected_len: Option<usize>,
+) -> PyResult<PyReadonlyArray1<'py, f64>> {
+    let arr: Bound<'py, PyArray1<f64>> = obj
+        .downcast::<PyArray1<f64>>()
+        .map_err(|_| {
+            if let Ok(u) = obj.downcast::<PyUntypedArray>() {
+                PyValueError::new_err(format!("{name} must be a 1D float64 array, got {:?}", u.dtype()))
+            } else {
+                PyValueError::new_err(format!("{name} must be a 1D float64 numpy array"))
+            }
+        })?
+        .clone();
+    let ro = arr
+        .try_readonly()
+        .map_err(|e| PyValueError::new_err(format!("{name} cannot be borrowed read-only: {e}")))?;
+    let len = ro.shape()[0];
+    if let Some(exp) = expected_len {
+        if len != exp {
+            return Err(PyValueError::new_err(format!(
+                "{name} length {len} does not match expected length {exp}"
+            )));
+        }
+    }
+    if !ro.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!("{name} must be C-contiguous")));
+    }
+    Ok(ro)
+}
+
+fn require_f64_1d_mut<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    expected_len: Option<usize>,
+) -> PyResult<PyReadwriteArray1<'py, f64>> {
+    let arr: Bound<'py, PyArray1<f64>> = obj
+        .downcast::<PyArray1<f64>>()
+        .map_err(|_| {
+            if let Ok(u) = obj.downcast::<PyUntypedArray>() {
+                PyValueError::new_err(format!("{name} must be a 1D float64 array, got {:?}", u.dtype()))
+            } else {
+                PyValueError::new_err(format!("{name} must be a 1D float64 numpy array"))
+            }
+        })?
+        .clone();
+    let rw = arr.try_readwrite().map_err(|e| {
+        PyValueError::new_err(format!("{name} is not exclusively writeable: {e}"))
+    })?;
+    let len = rw.shape()[0];
+    if let Some(exp) = expected_len {
+        if len != exp {
+            return Err(PyValueError::new_err(format!(
+                "{name} length {len} does not match expected length {exp}"
+            )));
+        }
+    }
+    if !rw.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!("{name} must be C-contiguous")));
+    }
+    Ok(rw)
+}
+
+fn require_i8_1d_mut<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    expected_len: Option<usize>,
+) -> PyResult<PyReadwriteArray1<'py, i8>> {
+    let arr: Bound<'py, PyArray1<i8>> = obj
+        .downcast::<PyArray1<i8>>()
+        .map_err(|_| {
+            if let Ok(u) = obj.downcast::<PyUntypedArray>() {
+                PyValueError::new_err(format!("{name} must be a 1D int8 array, got {:?}", u.dtype()))
+            } else {
+                PyValueError::new_err(format!("{name} must be a 1D int8 numpy array"))
+            }
+        })?
+        .clone();
+    let rw = arr.try_readwrite().map_err(|e| {
+        PyValueError::new_err(format!("{name} is not exclusively writeable: {e}"))
+    })?;
+    let len = rw.shape()[0];
+    if let Some(exp) = expected_len {
+        if len != exp {
+            return Err(PyValueError::new_err(format!(
+                "{name} length {len} does not match expected length {exp}"
+            )));
+        }
+    }
+    if !rw.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!("{name} must be C-contiguous")));
+    }
+    Ok(rw)
 }
 
 #[pyclass]
@@ -503,11 +699,262 @@ fn update_thermal_and_viscosity(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+fn accumulate_etching(
+    py: Python<'_>,
+    etch: &Bound<'_, PyAny>,
+    h_m: &Bound<'_, PyAny>,
+    tau_w_pa: &Bound<'_, PyAny>,
+    c: &Bound<'_, PyAny>,
+    t_film_k: &Bound<'_, PyAny>,
+    x_m: &Bound<'_, PyAny>,
+    y_m: &Bound<'_, PyAny>,
+    wafer_mask: &Bound<'_, PyAny>,
+    dt_s: f64,
+    global_scale: f64,
+    sat_h_m: f64,
+    shear_coeff: f64,
+    imp_bonus: f64,
+    sigma_m: f64,
+    has_nozzle: bool,
+    nozzle_x_m: f64,
+    nozzle_y_m: f64,
+    has_side_nozzle: bool,
+    side_nozzle_x_m: f64,
+    side_nozzle_y_m: f64,
+    has_t_film: bool,
+    arrhenius_b_k: f64,
+    ref_temp_k: f64,
+) -> PyResult<f64> {
+    let mask_ro = require_bool_2d(wafer_mask, "wafer_mask", None)?;
+    let n = mask_ro.shape()[0];
+    let expected = [n, n];
+
+    let mut etch_rw = require_f64_2d_mut(etch, "etch", expected)?;
+    let h_ro = require_f64_2d(h_m, "h_m", Some(expected))?;
+    let tau_ro = require_f64_2d(tau_w_pa, "tau_w_pa", Some(expected))?;
+    let c_ro = require_f64_2d(c, "c", Some(expected))?;
+    let t_ro = require_f64_2d(t_film_k, "t_film_k", Some(expected))?;
+    let x_ro = require_f64_2d(x_m, "x_m", Some(expected))?;
+    let y_ro = require_f64_2d(y_m, "y_m", Some(expected))?;
+
+    let etch_s = etch_rw
+        .as_slice_mut()
+        .map_err(|_| PyValueError::new_err("etch must be C-contiguous"))?;
+    let h_s = h_ro
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("h_m must be C-contiguous"))?;
+    let tau_s = tau_ro
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("tau_w_pa must be C-contiguous"))?;
+    let c_s = c_ro
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("c must be C-contiguous"))?;
+    let t_s = t_ro
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("t_film_k must be C-contiguous"))?;
+    let x_s = x_ro
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("x_m must be C-contiguous"))?;
+    let y_s = y_ro
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("y_m must be C-contiguous"))?;
+    let mask_s = mask_ro
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("wafer_mask must be C-contiguous"))?;
+
+    let params = EtchingParams {
+        dt_s,
+        global_scale,
+        sat_h_m,
+        shear_coeff,
+        imp_bonus,
+        sigma_m,
+        has_nozzle,
+        nozzle_x_m,
+        nozzle_y_m,
+        has_side_nozzle,
+        side_nozzle_x_m,
+        side_nozzle_y_m,
+        has_t_film,
+        arrhenius_b_k,
+        ref_temp_k,
+    };
+
+    let mean_etch = py.allow_threads(|| {
+        accumulate_etching_rs(
+            etch_s, h_s, tau_s, c_s, t_s, x_s, y_s, mask_s, n, &params,
+        )
+    });
+    Ok(mean_etch)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn accumulate_cleaning_dose(
+    py: Python<'_>,
+    dose: &Bound<'_, PyAny>,
+    instant_rate: &Bound<'_, PyAny>,
+    h_m: &Bound<'_, PyAny>,
+    tau_w_pa: &Bound<'_, PyAny>,
+    c: &Bound<'_, PyAny>,
+    x_m: &Bound<'_, PyAny>,
+    y_m: &Bound<'_, PyAny>,
+    wafer_mask: &Bound<'_, PyAny>,
+    dt_s: f64,
+    pre_alpha: f64,
+    pre_beta: f64,
+    pre_undercut_coeff: f64,
+    p_jet_pa: f64,
+    sigma_m: f64,
+    has_nozzle: bool,
+    nozzle_x_m: f64,
+    nozzle_y_m: f64,
+    p_jet_side_pa: f64,
+    has_side_nozzle: bool,
+    side_nozzle_x_m: f64,
+    side_nozzle_y_m: f64,
+) -> PyResult<()> {
+    let mask_ro = require_bool_2d(wafer_mask, "wafer_mask", None)?;
+    let n = mask_ro.shape()[0];
+    let expected = [n, n];
+    let mut dose_rw = require_f64_2d_mut(dose, "dose", expected)?;
+    let mut rate_rw = require_f64_2d_mut(instant_rate, "instant_rate", expected)?;
+    let h_ro = require_f64_2d(h_m, "h_m", Some(expected))?;
+    let tau_ro = require_f64_2d(tau_w_pa, "tau_w_pa", Some(expected))?;
+    let c_ro = require_f64_2d(c, "c", Some(expected))?;
+    let x_ro = require_f64_2d(x_m, "x_m", Some(expected))?;
+    let y_ro = require_f64_2d(y_m, "y_m", Some(expected))?;
+
+    let dose_s = dose_rw.as_slice_mut().map_err(|_| PyValueError::new_err("dose must be C-contiguous"))?;
+    let rate_s = rate_rw.as_slice_mut().map_err(|_| PyValueError::new_err("instant_rate must be C-contiguous"))?;
+    let h_s = h_ro.as_slice().map_err(|_| PyValueError::new_err("h_m must be C-contiguous"))?;
+    let tau_s = tau_ro.as_slice().map_err(|_| PyValueError::new_err("tau_w_pa must be C-contiguous"))?;
+    let c_s = c_ro.as_slice().map_err(|_| PyValueError::new_err("c must be C-contiguous"))?;
+    let x_s = x_ro.as_slice().map_err(|_| PyValueError::new_err("x_m must be C-contiguous"))?;
+    let y_s = y_ro.as_slice().map_err(|_| PyValueError::new_err("y_m must be C-contiguous"))?;
+    let mask_s = mask_ro.as_slice().map_err(|_| PyValueError::new_err("wafer_mask must be C-contiguous"))?;
+
+    py.allow_threads(|| {
+        accumulate_cleaning_dose_rs(
+            dose_s,
+            rate_s,
+            h_s,
+            tau_s,
+            c_s,
+            x_s,
+            y_s,
+            mask_s,
+            n,
+            dt_s,
+            pre_alpha,
+            pre_beta,
+            pre_undercut_coeff,
+            p_jet_pa,
+            sigma_m,
+            has_nozzle,
+            nozzle_x_m,
+            nozzle_y_m,
+            p_jet_side_pa,
+            has_side_nozzle,
+            side_nozzle_x_m,
+            side_nozzle_y_m,
+        );
+    });
+    Ok(())
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn update_defects(
+    py: Python<'_>,
+    px_m: &Bound<'_, PyAny>,
+    py_m: &Bound<'_, PyAny>,
+    adhesion_resistance: &Bound<'_, PyAny>,
+    state: &Bound<'_, PyAny>,
+    u_rand: &Bound<'_, PyAny>,
+    instant_rate: &Bound<'_, PyAny>,
+    h_m: &Bound<'_, PyAny>,
+    ux_m_s: &Bound<'_, PyAny>,
+    uy_m_s: &Bound<'_, PyAny>,
+    wafer_radius_m: f64,
+    dx_m: f64,
+    h_crit_m: f64,
+    dt_s: f64,
+    redep_coeff: f64,
+    redep_factor: f64,
+) -> PyResult<usize> {
+    let mut px_rw = require_f64_1d_mut(px_m, "px_m", None)?;
+    let n_particles = px_rw.shape()[0];
+    let mut py_rw = require_f64_1d_mut(py_m, "py_m", Some(n_particles))?;
+    let adh_ro = require_f64_1d(adhesion_resistance, "adhesion_resistance", Some(n_particles))?;
+    let mut state_rw = require_i8_1d_mut(state, "state", Some(n_particles))?;
+    let ur_ro = require_f64_1d(u_rand, "u_rand", Some(n_particles))?;
+
+    let rate_ro = require_f64_2d(instant_rate, "instant_rate", None)?;
+    let n_grid = rate_ro.shape()[0];
+    if n_grid == 0 {
+        return Err(PyValueError::new_err("instant_rate grid cannot be empty"));
+    }
+    let expected_grid = [n_grid, n_grid];
+    let h_ro = require_f64_2d(h_m, "h_m", Some(expected_grid))?;
+    let ux_ro = require_f64_2d(ux_m_s, "ux_m_s", Some(expected_grid))?;
+    let uy_ro = require_f64_2d(uy_m_s, "uy_m_s", Some(expected_grid))?;
+
+    if !wafer_radius_m.is_finite() || wafer_radius_m <= 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "wafer_radius_m must be finite and > 0, got {wafer_radius_m}"
+        )));
+    }
+    if !dx_m.is_finite() || dx_m <= 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "dx_m must be finite and > 0, got {dx_m}"
+        )));
+    }
+
+    let px_s = px_rw.as_slice_mut().map_err(|_| PyValueError::new_err("px_m must be C-contiguous"))?;
+    let py_s = py_rw.as_slice_mut().map_err(|_| PyValueError::new_err("py_m must be C-contiguous"))?;
+    let adh_s = adh_ro.as_slice().map_err(|_| PyValueError::new_err("adhesion_resistance must be C-contiguous"))?;
+    let state_s = state_rw.as_slice_mut().map_err(|_| PyValueError::new_err("state must be C-contiguous"))?;
+    let ur_s = ur_ro.as_slice().map_err(|_| PyValueError::new_err("u_rand must be C-contiguous"))?;
+
+    let rate_s = rate_ro.as_slice().map_err(|_| PyValueError::new_err("instant_rate must be C-contiguous"))?;
+    let h_s = h_ro.as_slice().map_err(|_| PyValueError::new_err("h_m must be C-contiguous"))?;
+    let ux_s = ux_ro.as_slice().map_err(|_| PyValueError::new_err("ux_m_s must be C-contiguous"))?;
+    let uy_s = uy_ro.as_slice().map_err(|_| PyValueError::new_err("uy_m_s must be C-contiguous"))?;
+
+    let removed = py.allow_threads(|| {
+        update_defects_rs(
+            px_s,
+            py_s,
+            adh_s,
+            state_s,
+            ur_s,
+            rate_s,
+            h_s,
+            ux_s,
+            uy_s,
+            n_grid,
+            wafer_radius_m,
+            dx_m,
+            h_crit_m,
+            dt_s,
+            redep_coeff,
+            redep_factor,
+        )
+    });
+    Ok(removed)
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("ABI_VERSION", ABI_VERSION)?;
     m.add_class::<FilmKernel>()?;
+    m.add_function(wrap_pyfunction!(accumulate_etching, m)?)?;
+    m.add_function(wrap_pyfunction!(accumulate_cleaning_dose, m)?)?;
+    m.add_function(wrap_pyfunction!(update_defects, m)?)?;
     m.add_function(wrap_pyfunction!(compute_derived_fields, m)?)?;
     m.add_function(wrap_pyfunction!(update_thermal_and_viscosity, m)?)?;
     Ok(())

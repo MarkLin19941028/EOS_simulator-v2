@@ -6,14 +6,13 @@ from dataclasses import dataclass, field
 import math
 from typing import Callable
 
-from numba import njit, prange  # type: ignore[import-untyped]
 import numpy as np
 from numpy.typing import NDArray
 
+from eos_sim._native_loader import get_native_module
 from eos_sim.core.config import SimConfigSI
 from eos_sim.core.kinematics import KinematicsState
 from eos_sim.core.models import EnvironmentPropertiesSI, MachineConfigSI, WaferGeometrySI
-from eos_sim.core.runtime import numba_cache_enabled
 from eos_sim.core.units import m_to_mm
 from eos_sim.physics.cadence import StepCadenceRecorder
 from eos_sim.physics.film_solver import (
@@ -24,13 +23,10 @@ from eos_sim.physics.film_solver import (
 )
 from eos_sim.physics.radial import RadialProfile, WaferGrid, compute_radial_profile
 
-_DRY_EPS_M = 1.0e-12
 _REF_SURFACE_TENSION_MN_M = 72.3
-_PARTICLE_SLIP_FACTOR = 0.6
 _REF_PARTICLE_SIZE_NM = 30.0
 _DEFAULT_NOZZLE_RADIUS_M = 0.002
 _DLVO_SUPPRESSION_WEIGHT = 0.85
-_NUMBA_CACHE = numba_cache_enabled(__file__)
 
 
 @dataclass(frozen=True)
@@ -69,158 +65,6 @@ class PREResult:
     initial_defect_r_mm: NDArray[np.float64] = field(
         default_factory=lambda: np.empty(0, dtype=np.float64)
     )
-
-
-@njit(inline="always")  # type: ignore[untyped-decorator]
-def _coord_to_grid_idx(
-    coord_m: float, wafer_radius_m: float, inv_dx: float, n_grid: int
-) -> int:
-    idx = math.floor((coord_m + wafer_radius_m) * inv_dx)
-    if idx < 0:
-        return 0
-    if idx >= n_grid:
-        return n_grid - 1
-    return idx
-
-
-@njit(parallel=True, cache=_NUMBA_CACHE)  # type: ignore[untyped-decorator]
-def _accumulate_cleaning_dose_kernel(
-    dose: NDArray[np.float64],
-    instant_rate: NDArray[np.float64],
-    h_m: NDArray[np.float64],
-    tau_w_pa: NDArray[np.float64],
-    c: NDArray[np.float64],
-    x_m: NDArray[np.float64],
-    y_m: NDArray[np.float64],
-    wafer_mask: NDArray[np.bool_],
-    dt_s: float,
-    pre_alpha: float,
-    pre_beta: float,
-    pre_undercut_coeff: float,
-    p_jet_pa: float,
-    sigma_m: float,
-    has_nozzle: bool,
-    nozzle_x_m: float,
-    nozzle_y_m: float,
-    p_jet_side_pa: float,
-    has_side_nozzle: bool,
-    side_nozzle_x_m: float,
-    side_nozzle_y_m: float,
-) -> None:
-    """Compute instantaneous hydrodynamic, jet-impingement, and undercut rate and accumulate dose."""
-    n = dose.shape[0]
-    use_main_imp = has_nozzle and (pre_beta > 0.0) and (p_jet_pa > 0.0) and (sigma_m > 0.0)
-    use_side_imp = (
-        has_side_nozzle and (pre_beta > 0.0) and (p_jet_side_pa > 0.0) and (sigma_m > 0.0)
-    )
-    use_imp = use_main_imp or use_side_imp
-    inv_two_sig2 = (1.0 / (2.0 * sigma_m * sigma_m)) if use_imp else 0.0
-    cutoff_r2 = (4.5 * sigma_m) ** 2 if use_imp else 0.0
-    use_undercut = pre_undercut_coeff > 0.0
-
-    for i in prange(n):
-        for j in range(n):
-            if (not wafer_mask[i, j]) or (h_m[i, j] <= _DRY_EPS_M):
-                instant_rate[i, j] = 0.0
-                continue
-
-            r_shear = pre_alpha * tau_w_pa[i, j]
-            r_imp = 0.0
-            if use_imp:
-                if use_main_imp:
-                    dx_n = x_m[i, j] - nozzle_x_m
-                    dy_n = y_m[i, j] - nozzle_y_m
-                    r2 = dx_n * dx_n + dy_n * dy_n
-                    if r2 <= cutoff_r2:
-                        r_imp += pre_beta * p_jet_pa * math.exp(-r2 * inv_two_sig2)
-                if use_side_imp:
-                    dx_s = x_m[i, j] - side_nozzle_x_m
-                    dy_s = y_m[i, j] - side_nozzle_y_m
-                    r2_s = dx_s * dx_s + dy_s * dy_s
-                    if r2_s <= cutoff_r2:
-                        r_imp += pre_beta * p_jet_side_pa * math.exp(-r2_s * inv_two_sig2)
-
-            r_undercut = 0.0
-            if use_undercut:
-                cij = c[i, j]
-                if cij > 0.0:
-                    r_undercut = pre_undercut_coeff * cij
-
-            r_total = r_shear + r_imp + r_undercut
-            if r_total < 0.0:
-                r_total = 0.0
-            instant_rate[i, j] = r_total
-            dose[i, j] += r_total * dt_s
-
-
-@njit(parallel=True, cache=_NUMBA_CACHE)  # type: ignore[untyped-decorator]
-def _update_defects_kernel(
-    px_m: NDArray[np.float64],
-    py_m: NDArray[np.float64],
-    adhesion_resistance: NDArray[np.float64],
-    state: NDArray[np.int8],
-    u_rand: NDArray[np.float64],
-    instant_rate: NDArray[np.float64],
-    h_m: NDArray[np.float64],
-    ux_m_s: NDArray[np.float64],
-    uy_m_s: NDArray[np.float64],
-    wafer_radius_m: float,
-    dx_m: float,
-    h_crit_m: float,
-    dt_s: float,
-    redep_coeff: float,
-    redep_factor: float,
-) -> int:
-    """Advance particle detachment, near-wall slip transport, and re-deposition."""
-    n_particles = state.shape[0]
-    n_grid = instant_rate.shape[0]
-    inv_dx = 1.0 / dx_m
-    r2_wafer = wafer_radius_m * wafer_radius_m
-    removed_count = 0
-
-    for p in prange(n_particles):
-        st = state[p]
-        if st >= 2:
-            removed_count += 1
-            continue
-
-        x = px_m[p]
-        y = py_m[p]
-        col_j = _coord_to_grid_idx(x, wafer_radius_m, inv_dx, n_grid)
-        row_i = _coord_to_grid_idx(y, wafer_radius_m, inv_dx, n_grid)
-        local_rate = instant_rate[row_i, col_j]
-
-        if st == 0:
-            if local_rate > 0.0:
-                k_desorp = local_rate / adhesion_resistance[p]
-                p_desorp = 1.0 - math.exp(-k_desorp * dt_s)
-                if u_rand[p] < p_desorp:
-                    state[p] = 1
-        elif st == 1:
-            x_new = x + _PARTICLE_SLIP_FACTOR * ux_m_s[row_i, col_j] * dt_s
-            y_new = y + _PARTICLE_SLIP_FACTOR * uy_m_s[row_i, col_j] * dt_s
-            if (x_new * x_new + y_new * y_new) > r2_wafer:
-                px_m[p] = x_new
-                py_m[p] = y_new
-                state[p] = 2
-                removed_count += 1
-                continue
-
-            px_m[p] = x_new
-            py_m[p] = y_new
-            col_new = _coord_to_grid_idx(x_new, wafer_radius_m, inv_dx, n_grid)
-            row_new = _coord_to_grid_idx(y_new, wafer_radius_m, inv_dx, n_grid)
-
-            if h_m[row_new, col_new] < h_crit_m:
-                state[p] = 0
-            elif redep_coeff > 0.0:
-                rate_new = instant_rate[row_new, col_new]
-                k_redep = redep_coeff * redep_factor * math.exp(-rate_new)
-                p_redep = 1.0 - math.exp(-k_redep * dt_s)
-                if u_rand[p] < p_redep:
-                    state[p] = 0
-
-    return removed_count
 
 
 class PREModule:
@@ -384,7 +228,8 @@ class PREModule:
         sny = float(side_nozzle_m[1]) if side_nozzle_m is not None else 0.0
 
         sigma_m = resolve_nozzle_footprint_m(sim_config_si.nozzle_impact_radius_m, self._machine_si)
-        _accumulate_cleaning_dose_kernel(
+        native = get_native_module()
+        native.accumulate_cleaning_dose(
             self._dose,
             self._instant_rate,
             film_state.h_m,
@@ -420,7 +265,8 @@ class PREModule:
         redep_factor = st_factor * (1.0 - _DLVO_SUPPRESSION_WEIGHT * dlvo)
 
         u_rand = self._rng.random((self._state.shape[0],))
-        removed = _update_defects_kernel(
+        removed = int(
+            native.update_defects(
                 self._px_m,
                 self._py_m,
                 self._adhesion_resistance,
@@ -436,6 +282,7 @@ class PREModule:
                 float(dt_s),
                 sim_config_si.pre_redep_coeff,
                 redep_factor,
+            )
         )
         self._removed_count = removed
         total_n = self._state.shape[0]
