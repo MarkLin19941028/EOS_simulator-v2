@@ -141,3 +141,32 @@
    * 變更位置：`eos_sim/core/config.py`（`PARAMETER_REGISTRY["grid_resolution"].default`）、`POR.json`。
 3. **高精度驗證建議檔位：`144×144`（或 `160×160`）**
    * `144×144`（`2.08 mm`，對齊預設 `report_interval_mm = 2.0 mm`）RMSE 降至 `0.36%`；`160×160` RMSE 降至 `0.26%`，適合最終報告或高精度校準驗證。
+
+---
+
+## 5. Rust 原生核心（`eos_sim._native`）最終實測效能與打包體積對比
+
+### 5.1 Rust 原生核心實測效能（2026-12-25）
+
+* **測試環境**：同第 1 節（macOS Apple Silicon ARM 8 cores、Python `3.11.4`），改用 Rust `PyO3` + `rayon` 原生擴充模組 `eos_sim._native`（`abi3-py311` release build，無 `-C target-cpu=native`），完全移除 Numba JIT 暖機與快取。
+* **測試條件**：同第 2.1 節高負載中心噴灑工況（`2000 mL/min`、`100 RPM`、DIW、`dt = 0.005 s`、總模擬時長 `1.5 s`）。
+
+| 解析度 (N×N) | Rust 1.5s 總耗時 (s) | 暫態 0.5s (s) | 穩態速率 (s/模擬秒) | 中心峰值 (μm) | 舊版 Numba 1.5s 耗時 (s) | 相較舊版加速比 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **56×56** | 0.88 | 0.28 | 0.61 | 666.69 | 1.07 (Serial) | **1.22×** |
+| **64×64** | 1.49 | 0.45 | 1.04 | 671.41 | 1.69 (Serial) | **1.13×** |
+| **96×96** | 3.22 | 1.02 | 2.21 | 685.38 | 6.55 (Serial) | **2.03×** |
+| **128×128** | 7.31 | 2.12 | 5.19 | 691.75 | 16.28 (Serial) | **2.23×** |
+| **144×144** | 16.35 | 4.50 | 11.86 | 693.60 | 19.59 (Parallel) | **1.20×** |
+| **160×160** | 23.52 | 8.49 | 15.03 | 694.93 | 22.79 (Parallel) | 0.97× |
+
+> **結論**：`eos_sim._native` 在預設模擬解析度 `96×96` 下僅需 `3.22 s`（較舊版 `6.55 s` 加速 **2.03×**），在 `128×128` 下加速 **2.23×**，且完全消除首次啟動時長達數秒的 Numba JIT 編譯冷啟動延遲；中心峰值與物理數值與基準完全一致。
+
+### 5.2 打包架構與體積對比
+
+| 項目 | 舊版（Numba + llvmlite） | 新版（Rust `eos_sim._native`） |
+| :--- | :--- | :--- |
+| **原生運算核心** | `numba` + `llvmlite` + 執行期 LLVM JIT | 預編譯 `eos_sim._native`（macOS `.abi3.so` 實測 **`755 KB`** / `773,216 B`） |
+| **冷啟動與快取** | 需建立 `NUMBA_CACHE_DIR` 並於首次執行編譯 | 零 JIT 冷啟動延遲，不需可寫入的 JIT 快取目錄 |
+| **PyInstaller 排除項** | 需 `collect_all("numba")`、`collect_all("llvmlite")` | 移除 `numba` / `llvmlite`，並於 `eos_simulator.spec` 排除 `pydeck`（保留 Streamlit `st.dataframe()` 所需的 `pyarrow`） |
+| **雙平台建置管線** | 僅本機手動 PyInstaller | `build_windows.ps1`（含 `cargo` / `maturin` 檢查與 release 編譯）+ `.github/workflows/build-native-and-bundle.yml`（`macos-latest` / `windows-latest` 矩陣） |

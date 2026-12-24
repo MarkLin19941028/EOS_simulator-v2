@@ -1,0 +1,77 @@
+name: Build Native Extension and Bundle
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build-and-bundle:
+    name: Build & Bundle (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/eos_sim_native
+
+      - name: Install Python dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[reporting,calibration,ui,dev]" pyinstaller
+
+      - name: Run Rust unit tests
+        shell: bash
+        run: cargo test --manifest-path rust/eos_sim_native/Cargo.toml
+
+      - name: Build native Rust extension (release, portable target)
+        shell: bash
+        run: |
+          maturin build --release --manifest-path rust/eos_sim_native/Cargo.toml --out dist/wheels
+          maturin develop --release --manifest-path rust/eos_sim_native/Cargo.toml
+
+      - name: Run Python test suite
+        shell: bash
+        run: pytest tests/
+
+      - name: Build PyInstaller bundle (onedir)
+        shell: bash
+        env:
+          EOS_BUILD_MODE: onedir
+        run: python -m PyInstaller --clean --noconfirm eos_simulator.spec
+
+      - name: Verify bundle executable
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            test -f dist/EOS_Simulator/EOS_Simulator.exe
+          else
+            test -f dist/EOS_Simulator/EOS_Simulator
+          fi
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EOS_Simulator-${{ matrix.os }}
+          path: dist/EOS_Simulator
+          if-no-files-found: error

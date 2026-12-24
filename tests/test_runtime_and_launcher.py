@@ -97,13 +97,33 @@ def test_frozen_native_module_loads_abi_version(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import shutil
+
+    import eos_sim
     from eos_sim._native_loader import EXPECTED_ABI_VERSION, load_native_module
 
+    pkg_dir = Path(eos_sim.__file__).resolve().parent
+    native_bins = [
+        p for p in pkg_dir.iterdir()
+        if p.is_file() and p.name.startswith("_native") and p.suffix in {".so", ".pyd"}
+    ]
+    assert native_bins, f"Expected compiled _native binary in {pkg_dir}"
+
+    bundle_root = tmp_path / "meipass"
+    bundle_pkg = bundle_root / "eos_sim"
+    bundle_pkg.mkdir(parents=True)
+    copied_bin = bundle_pkg / native_bins[0].name
+    shutil.copy2(native_bins[0], copied_bin)
+
     monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(bundle_root), raising=False)
+    monkeypatch.setattr(eos_sim, "__path__", [str(bundle_pkg)])
+    monkeypatch.delitem(sys.modules, "eos_sim._native", raising=False)
 
     assert runtime.is_frozen() is True
     native_mod = load_native_module()
+    assert native_mod.__file__ is not None
+    assert Path(native_mod.__file__).resolve() == copied_bin.resolve()
     assert getattr(native_mod, "ABI_VERSION", None) == EXPECTED_ABI_VERSION
 
 
@@ -166,3 +186,54 @@ def test_prompt_save_file_path_uses_internal_flag_when_frozen(
     assert captured_cmds[0][0] == sys.executable
     assert captured_cmds[0][1] == "--_eos-save-dialog"
     assert "-c" not in captured_cmds[0]
+
+
+def test_eos_simulator_spec_rejects_invalid_build_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    spec_path = Path(_REPO_ROOT) / "eos_simulator.spec"
+    spec_source = spec_path.read_text(encoding="utf-8")
+    # Evaluate up to the build-mode validation guard with a stubbed PyInstaller hooks module.
+    header_end = spec_source.index("def _collect_package_sources")
+    header_source = spec_source[:header_end]
+
+    stub_pyinstaller = types.ModuleType("PyInstaller")
+    stub_utils = types.ModuleType("PyInstaller.utils")
+    stub_hooks = types.ModuleType("PyInstaller.utils.hooks")
+    stub_hooks.collect_all = lambda *_args, **_kwargs: ([], [], [])  # type: ignore[attr-defined]
+    stub_hooks.collect_submodules = lambda *_args, **_kwargs: []  # type: ignore[attr-defined]
+    stub_hooks.copy_metadata = lambda *_args, **_kwargs: []  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "PyInstaller", stub_pyinstaller)
+    monkeypatch.setitem(sys.modules, "PyInstaller.utils", stub_utils)
+    monkeypatch.setitem(sys.modules, "PyInstaller.utils.hooks", stub_hooks)
+
+    monkeypatch.setenv("EOS_BUILD_MODE", "portable-zip")
+    namespace = {"SPECPATH": _REPO_ROOT}
+    with pytest.raises(ValueError, match="Unsupported EOS_BUILD_MODE"):
+        exec(compile(header_source, str(spec_path), "exec"), namespace)
+
+
+def test_build_windows_ps1_validates_rust_and_maturin_before_pyinstaller() -> None:
+    ps1_path = Path(_REPO_ROOT) / "build_windows.ps1"
+    content = ps1_path.read_text(encoding="utf-8")
+
+    cargo_idx = content.index("Get-Command cargo")
+    maturin_check_idx = content.index("maturin --version")
+    maturin_build_idx = content.index("maturin develop --release")
+    pyinstaller_idx = content.index("PyInstaller --clean --noconfirm eos_simulator.spec")
+
+    assert cargo_idx < maturin_check_idx < maturin_build_idx < pyinstaller_idx
+    assert "target-cpu=native" not in content
+
+
+def test_github_workflow_covers_macos_and_windows_without_target_cpu_native() -> None:
+    wf_path = Path(_REPO_ROOT) / ".github" / "workflows" / "build-native-and-bundle.yml"
+    content = wf_path.read_text(encoding="utf-8")
+
+    assert "macos-latest" in content
+    assert "windows-latest" in content
+    assert "cargo test --manifest-path rust/eos_sim_native/Cargo.toml" in content
+    assert "maturin build --release --manifest-path rust/eos_sim_native/Cargo.toml" in content
+    assert "pytest tests/" in content
+    assert "PyInstaller --clean --noconfirm eos_simulator.spec" in content
+    assert "target-cpu=native" not in content

@@ -10,11 +10,32 @@ if (-not $pythonExe) {
     throw "Python executable not found on PATH. Activate your .venv first (e.g. .\.venv\Scripts\Activate.ps1)."
 }
 
+$cargoExe = Get-Command cargo -ErrorAction SilentlyContinue
+if (-not $cargoExe) {
+    Write-Host "Rust toolchain (cargo) is not installed or not on PATH." -ForegroundColor Red
+    Write-Host "Install Rust via rustup: https://rustup.rs/ (or run: winget install Rustlang.Rustup)" -ForegroundColor Yellow
+    exit 1
+}
+
+& python -m maturin --version *> $null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "maturin is not installed in the current Python environment." -ForegroundColor Red
+    Write-Host "Run: pip install `"maturin>=1.7,<2.0`"" -ForegroundColor Yellow
+    exit 1
+}
+
 & python -m PyInstaller --version *> $null
 if ($LASTEXITCODE -ne 0) {
     Write-Host "PyInstaller is not installed in the current Python environment." -ForegroundColor Red
     Write-Host "Run: pip install pyinstaller" -ForegroundColor Yellow
     exit 1
+}
+
+Write-Host "Building native Rust extension (eos_sim._native) in release mode..." -ForegroundColor Cyan
+& python -m maturin develop --release --manifest-path rust/eos_sim_native/Cargo.toml
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "Failed to build eos_sim._native with maturin." -ForegroundColor Red
+    exit $LASTEXITCODE
 }
 
 if ($OneFile) {
