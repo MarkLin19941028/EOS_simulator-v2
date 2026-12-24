@@ -1,8 +1,10 @@
-"""Tests for mass-conserving 2D continuum thin-film solver and Numba kernels."""
+"""Tests for mass-conserving 2D continuum thin-film solver and native Rust kernels."""
 
 from __future__ import annotations
 
 import math
+import pathlib
+from typing import Any
 import numpy as np
 import pytest
 
@@ -22,15 +24,11 @@ from eos_sim.physics.film_solver import (
     ContinuumFilmSolver,
     FilmSolverState,
     _DEFAULT_NOZZLE_RADIUS_M,
-    _advance_film_cfl_kernel,
-    _advance_film_cfl_kernel_serial,
-    _advance_film_h_only_cfl_kernel,
-    _advance_film_h_only_cfl_kernel_serial,
     _effective_leveling_gravity,
     _nozzle_jet_accel_scale,
     effective_evaporation_rate_m_s,
 )
-from eos_sim.physics.radial import build_wafer_grid
+from eos_sim.physics.radial import WaferGrid, build_wafer_grid
 
 
 class TestMassConservationAndPhysicsInvariants:
@@ -225,18 +223,10 @@ class TestMassConservationAndPhysicsInvariants:
         )
 
         for _ in range(8):
-            inj_p, spun_p, evap_p, steps_p = _advance_film_cfl_kernel(
+            inj_p, spun_p, evap_p, steps_p = s_par._kernel.advance_cfl(
                 s_par.h,
                 s_par.c,
-                s_par._h_buf,
-                s_par._c_buf,
-                s_par._weights_buf,
-                s_par._side_weights_buf,
                 s_par._mobility,
-                g_par.x_m,
-                g_par.y_m,
-                g_par.wafer_mask,
-                g_par.dx_m,
                 0.05,
                 cfg_si.cfl_max,
                 omega,
@@ -249,28 +239,37 @@ class TestMassConservationAndPhysicsInvariants:
                 float(nozzle_pos_m[1]),
                 cfg_si.nozzle_impact_radius_m,
                 jet_scale,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                True,
+                "parallel_soa",
             )
-            inj_pho, spun_pho, evap_pho, steps_pho = _advance_film_h_only_cfl_kernel(
+            inj_pho, spun_pho, evap_pho, steps_pho = s_par_ho._kernel.advance_cfl(
                 s_par_ho.h,
-                s_par_ho._h_buf,
-                s_par_ho._weights_buf,
-                s_par_ho._side_weights_buf,
+                s_par_ho.c,
                 s_par_ho._mobility,
-                g_par_ho.x_m,
-                g_par_ho.y_m,
-                g_par_ho.wafer_mask,
-                g_par_ho.dx_m,
                 0.05,
                 cfg_si.cfl_max,
                 omega,
                 g_eff,
                 cfg_si.leveling_coeff,
                 eff_evap,
+                cfg_si.etching_tau_s,
                 q_m3_s,
                 float(nozzle_pos_m[0]),
                 float(nozzle_pos_m[1]),
                 cfg_si.nozzle_impact_radius_m,
                 jet_scale,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                False,
+                "parallel_soa",
             )
             assert steps_pho == steps_p
             assert inj_pho == pytest.approx(inj_p, rel=1e-12, abs=1e-15)
@@ -1007,21 +1006,18 @@ class TestDualNozzleFilmSolver:
         s_par, _ = self._make_solver(resolution=80, nozzle_impact_radius_mm=6.0)
         s_ser._update_thermal_and_viscosity(0.0, omega, fluid, q_main, nx, ny, q_side, snx, sny)
         s_par._update_thermal_and_viscosity(0.0, omega, fluid, q_main, nx, ny, q_side, snx, sny)
-        grid = s_ser.grid
         assert isinstance(cfg_si, type(s_ser.cfg_si))
-        inj_s, spun_s, evap_s, _ = _advance_film_cfl_kernel_serial(
-            s_ser.h, s_ser.c, s_ser._h_buf, s_ser._c_buf, s_ser._weights_buf,
-            s_ser._side_weights_buf, s_ser._mobility, grid.x_m, grid.y_m, grid.wafer_mask,
-            grid.dx_m, dt_s, cfg_si.cfl_max, omega, g_eff, cfg_si.leveling_coeff,
-            eff_evap, cfg_si.etching_tau_s, q_main, nx, ny, sigma_m, jet_main,
-            float(fluid.etch_activity), q_side, snx, sny, jet_side,
+        inj_s, spun_s, evap_s, _ = s_ser._kernel.advance_cfl(
+            s_ser.h, s_ser.c, s_ser._mobility, dt_s, cfg_si.cfl_max, omega, g_eff,
+            cfg_si.leveling_coeff, eff_evap, cfg_si.etching_tau_s, q_main, nx, ny,
+            sigma_m, jet_main, float(fluid.etch_activity), q_side, snx, sny, jet_side,
+            True, "serial",
         )
-        inj_p, spun_p, evap_p, _ = _advance_film_cfl_kernel(
-            s_par.h, s_par.c, s_par._h_buf, s_par._c_buf, s_par._weights_buf,
-            s_par._side_weights_buf, s_par._mobility, grid.x_m, grid.y_m, grid.wafer_mask,
-            grid.dx_m, dt_s, cfg_si.cfl_max, omega, g_eff, cfg_si.leveling_coeff,
-            eff_evap, cfg_si.etching_tau_s, q_main, nx, ny, sigma_m, jet_main,
-            float(fluid.etch_activity), q_side, snx, sny, jet_side,
+        inj_p, spun_p, evap_p, _ = s_par._kernel.advance_cfl(
+            s_par.h, s_par.c, s_par._mobility, dt_s, cfg_si.cfl_max, omega, g_eff,
+            cfg_si.leveling_coeff, eff_evap, cfg_si.etching_tau_s, q_main, nx, ny,
+            sigma_m, jet_main, float(fluid.etch_activity), q_side, snx, sny, jet_side,
+            True, "parallel_soa",
         )
         np.testing.assert_allclose(s_par.h, s_ser.h, rtol=1e-12, atol=1e-15)
         np.testing.assert_allclose(s_par.c, s_ser.c, rtol=1e-12, atol=1e-15)
@@ -1034,17 +1030,17 @@ class TestDualNozzleFilmSolver:
         h_par, _ = self._make_solver(resolution=80, nozzle_impact_radius_mm=6.0)
         h_ser._update_thermal_and_viscosity(0.0, omega, fluid, q_main, nx, ny, q_side, snx, sny)
         h_par._update_thermal_and_viscosity(0.0, omega, fluid, q_main, nx, ny, q_side, snx, sny)
-        hinj_s, hspun_s, hevap_s, _ = _advance_film_h_only_cfl_kernel_serial(
-            h_ser.h, h_ser._h_buf, h_ser._weights_buf, h_ser._side_weights_buf,
-            h_ser._mobility, grid.x_m, grid.y_m, grid.wafer_mask, grid.dx_m, dt_s,
-            cfg_si.cfl_max, omega, g_eff, cfg_si.leveling_coeff, eff_evap,
-            q_main, nx, ny, sigma_m, jet_main, q_side, snx, sny, jet_side,
+        hinj_s, hspun_s, hevap_s, _ = h_ser._kernel.advance_cfl(
+            h_ser.h, h_ser.c, h_ser._mobility, dt_s, cfg_si.cfl_max, omega, g_eff,
+            cfg_si.leveling_coeff, eff_evap, cfg_si.etching_tau_s, q_main, nx, ny,
+            sigma_m, jet_main, float(fluid.etch_activity), q_side, snx, sny, jet_side,
+            False, "serial",
         )
-        hinj_p, hspun_p, hevap_p, _ = _advance_film_h_only_cfl_kernel(
-            h_par.h, h_par._h_buf, h_par._weights_buf, h_par._side_weights_buf,
-            h_par._mobility, grid.x_m, grid.y_m, grid.wafer_mask, grid.dx_m, dt_s,
-            cfg_si.cfl_max, omega, g_eff, cfg_si.leveling_coeff, eff_evap,
-            q_main, nx, ny, sigma_m, jet_main, q_side, snx, sny, jet_side,
+        hinj_p, hspun_p, hevap_p, _ = h_par._kernel.advance_cfl(
+            h_par.h, h_par.c, h_par._mobility, dt_s, cfg_si.cfl_max, omega, g_eff,
+            cfg_si.leveling_coeff, eff_evap, cfg_si.etching_tau_s, q_main, nx, ny,
+            sigma_m, jet_main, float(fluid.etch_activity), q_side, snx, sny, jet_side,
+            False, "parallel_soa",
         )
         np.testing.assert_allclose(h_par.h, h_ser.h, rtol=1e-12, atol=1e-15)
         assert hinj_p == pytest.approx(hinj_s, rel=1e-12)
@@ -1102,6 +1098,257 @@ class TestDualNozzleFilmSolver:
         assert float(np.mean(s_ext.t_film_k[ring_main])) > float(
             np.mean(s_ext.t_film_k[ring_side])
         )
+
+
+class TestNativeFilmKernelEdgeCases:
+    def _make_kernel(self, resolution: int = 32) -> tuple[Any, WaferGrid]:
+        from eos_sim._native_loader import get_native_module
+
+        native = get_native_module()
+        grid = build_wafer_grid(resolution=resolution, wafer_radius_m=0.15)
+        kernel = native.FilmKernel(grid.x_m, grid.y_m, grid.wafer_mask, grid.dx_m)
+        return kernel, grid
+
+    def test_dt_le_1e_12_returns_zero_tuple_without_mutating_fields(self) -> None:
+        kernel, grid = self._make_kernel(32)
+        h = np.where(grid.wafer_mask, 50e-6, 0.0).astype(np.float64)
+        c = np.where(grid.wafer_mask, 0.42, 0.0).astype(np.float64)
+        mob = np.where(grid.wafer_mask, 3.0e5, 0.0).astype(np.float64)
+        h_ref = h.copy()
+        c_ref = c.copy()
+
+        for dt_val in (0.0, -1.0e-3, 1.0e-12, 5.0e-13):
+            res = kernel.advance_cfl(
+                h, c, mob,
+                dt_total=dt_val,
+                cfl_max=0.25,
+                omega=10.0,
+                g_eff=9.81,
+                leveling_coeff=1.0,
+                eff_evap_m_s=1.0e-6,
+                tau_chem_s=5.0,
+                active_flow=2.0e-5,
+                nozzle_x_m=0.0,
+                nozzle_y_m=0.0,
+                sigma_m=0.005,
+                jet_accel_scale=0.0,
+                inlet_activity=1.0,
+                track_chemistry=True,
+                mode="serial",
+            )
+            assert res == (0.0, 0.0, 0.0, 0)
+            np.testing.assert_array_equal(h, h_ref)
+            np.testing.assert_array_equal(c, c_ref)
+
+    def test_nozzle_outside_wafer_accounts_all_volume_as_spun_off(self) -> None:
+        kernel, grid = self._make_kernel(32)
+        h = np.zeros_like(grid.x_m, dtype=np.float64)
+        c = np.zeros_like(grid.x_m, dtype=np.float64)
+        mob = np.where(grid.wafer_mask, 3.0e5, 0.0).astype(np.float64)
+        dt_total = 0.05
+        q_main = 2.0e-5
+        inj, spun, evap, steps = kernel.advance_cfl(
+            h, c, mob,
+            dt_total=dt_total,
+            cfl_max=0.25,
+            omega=10.0,
+            g_eff=9.81,
+            leveling_coeff=1.0,
+            eff_evap_m_s=0.0,
+            tau_chem_s=5.0,
+            active_flow=q_main,
+            nozzle_x_m=0.5,
+            nozzle_y_m=0.5,
+            sigma_m=0.005,
+            jet_accel_scale=0.0,
+            inlet_activity=1.0,
+            track_chemistry=True,
+            mode="parallel_soa",
+        )
+        assert steps >= 1
+        assert inj == pytest.approx(q_main * dt_total, rel=1e-12)
+        assert spun == pytest.approx(inj, rel=1e-12)
+        assert evap == 0.0
+        assert float(np.sum(h)) == 0.0
+
+    def test_invalid_array_dtype_contiguity_and_shape_raise_value_error(self) -> None:
+        from eos_sim._native_loader import get_native_module
+
+        native = get_native_module()
+        grid = build_wafer_grid(resolution=16, wafer_radius_m=0.15)
+
+        # Shape mismatch on constructor
+        with pytest.raises(ValueError):
+            native.FilmKernel(grid.x_m[:-1, :], grid.y_m, grid.wafer_mask, grid.dx_m)
+
+        # Non-contiguous array on constructor
+        with pytest.raises(ValueError):
+            native.FilmKernel(np.asfortranarray(grid.x_m), grid.y_m, grid.wafer_mask, grid.dx_m)
+
+        # float32 dtype on constructor
+        with pytest.raises(ValueError):
+            native.FilmKernel(grid.x_m.astype(np.float32), grid.y_m, grid.wafer_mask, grid.dx_m)
+
+        # Invalid dx on constructor
+        with pytest.raises(ValueError):
+            native.FilmKernel(grid.x_m, grid.y_m, grid.wafer_mask, 0.0)
+        with pytest.raises(ValueError):
+            native.FilmKernel(grid.x_m, grid.y_m, grid.wafer_mask, -1.0e-3)
+        with pytest.raises(ValueError):
+            native.FilmKernel(grid.x_m, grid.y_m, grid.wafer_mask, float("nan"))
+
+        kernel = native.FilmKernel(grid.x_m, grid.y_m, grid.wafer_mask, grid.dx_m)
+        h = np.zeros_like(grid.x_m, dtype=np.float64)
+        c = np.zeros_like(grid.x_m, dtype=np.float64)
+        mob = np.where(grid.wafer_mask, 3.0e5, 0.0).astype(np.float64)
+
+        kwargs = dict(
+            dt_total=0.01,
+            cfl_max=0.25,
+            omega=10.0,
+            g_eff=9.81,
+            leveling_coeff=1.0,
+            eff_evap_m_s=0.0,
+            tau_chem_s=5.0,
+            active_flow=0.0,
+            nozzle_x_m=0.0,
+            nozzle_y_m=0.0,
+            sigma_m=0.005,
+            jet_accel_scale=0.0,
+            inlet_activity=1.0,
+            track_chemistry=True,
+            mode="serial",
+        )
+
+        # Shape mismatch on step
+        with pytest.raises(ValueError):
+            kernel.advance_cfl(h[:-1, :], c, mob, **kwargs)
+
+        # Non-contiguous h on step
+        with pytest.raises(ValueError):
+            kernel.advance_cfl(np.asfortranarray(h), c, mob, **kwargs)
+
+        # float32 h on step
+        with pytest.raises(ValueError):
+            kernel.advance_cfl(h.astype(np.float32), c, mob, **kwargs)
+
+        # Read-only h on step (must raise ValueError, not PanicException)
+        h_ro = h.copy()
+        h_ro.flags.writeable = False
+        with pytest.raises(ValueError):
+            kernel.advance_cfl(h_ro, c, mob, **kwargs)
+
+        # Aliased h and c on step (must raise ValueError, not PanicException)
+        with pytest.raises(ValueError):
+            kernel.advance_cfl(h, h, mob, **kwargs)
+
+        # Read-only output buffer in compute_derived_fields / update_thermal_and_viscosity
+        ux_ro = np.zeros_like(h)
+        ux_ro.flags.writeable = False
+        uy = np.zeros_like(h)
+        tau = np.zeros_like(h)
+        with pytest.raises(ValueError):
+            native.compute_derived_fields(
+                h, ux_ro, uy, tau, mob, grid.x_m, grid.y_m, grid.wafer_mask,
+                grid.dx_m, 998.0, 10.0, 9.81, 1.0,
+            )
+        t_ro = np.full_like(h, 296.15)
+        t_ro.flags.writeable = False
+        with pytest.raises(ValueError):
+            native.update_thermal_and_viscosity(
+                h, t_ro, mob, grid.x_m, grid.y_m, grid.wafer_mask,
+                grid.wafer_radius_m, 0.01, 998.0, 1.0e-3, 1800.0, False,
+                296.15, 296.15, 4184.0, 0.5, 10.0, 0.0, 0.0, 0.0, False,
+            )
+
+    def test_film_solver_removes_legacy_numba_cfl_kernels(self) -> None:
+        import eos_sim.physics.film_solver as fs_mod
+
+        for removed in (
+            "_advance_film_cfl_kernel",
+            "_advance_film_cfl_kernel_serial",
+            "_advance_film_h_only_cfl_kernel",
+            "_advance_film_h_only_cfl_kernel_serial",
+            "_SERIAL_KERNEL_MAX_RESOLUTION",
+            "_SERIAL_H_ONLY_MAX_RESOLUTION",
+        ):
+            assert not hasattr(fs_mod, removed), f"{removed} should be removed"
+
+    def test_film_solver_matches_pre_migration_numba_baseline(self) -> None:
+        baseline_path = pathlib.Path(__file__).resolve().parent / "fixtures" / "numba_film_baseline.npz"
+        base = np.load(baseline_path)
+        cfg = SimConfig().to_si()
+        from eos_sim.core.models import WaferGeometry
+
+        wafer = WaferGeometry().to_si()
+        env = EnvironmentProperties().to_si()
+        machine = MachineConfig.eos().to_si()
+        fluid = FluidProperties().to_si()
+        fluid_warm = FluidProperties(temperature_c=45.0, auto_temp_scaling=True).to_si()
+        grid = build_wafer_grid(80, wafer.radius_m)
+        rim_mask = grid.wafer_mask & (grid.r_m > 0.14)
+        assert np.any(rim_mask)
+
+        def rel_rmse(a: np.ndarray, b: np.ndarray, mask: np.ndarray) -> float:
+            diff = a[mask] - b[mask]
+            denom = float(np.sqrt(np.mean(b[mask] ** 2)))
+            if denom == 0.0:
+                return float(np.sqrt(np.mean(diff ** 2)))
+            return float(np.sqrt(np.mean(diff ** 2))) / denom
+
+        def assert_mass_conserved(solver: ContinuumFilmSolver) -> None:
+            total_in = solver.initial_volume_m3 + solver.injected_volume_m3
+            expected_rem = total_in - solver.spun_off_volume_m3 - solver.evaporated_volume_m3
+            assert abs(expected_rem - solver.remaining_volume_m3) / total_in < 1e-6
+
+        # 1. Dual nozzle + chemistry
+        s = ContinuumFilmSolver(
+            grid, cfg, initial_thickness_m=20e-6, initial_freshness=0.2,
+            wafer_si=wafer, environment_si=env, machine_si=machine,
+        )
+        nozzle_main = np.array([0.0, 0.0], dtype=np.float64)
+        nozzle_side = np.array([0.08, 0.02], dtype=np.float64)
+        for _ in range(5):
+            s.step(
+                0.05, 10.0, fluid, flow_rate_m3_s=2.0e-5, nozzle_pos_wafer_m=nozzle_main,
+                side_flow_rate_m3_s=1.0e-5, side_nozzle_pos_wafer_m=nozzle_side,
+                track_chemistry=True, update_derived=True,
+            )
+        assert rel_rmse(s.h, base["dual_h"], grid.wafer_mask) < 1e-5
+        assert rel_rmse(s.c, base["dual_c"], grid.wafer_mask) < 1e-5
+        assert rel_rmse(s.ux, base["dual_ux"], grid.wafer_mask) < 1e-5
+        assert rel_rmse(s.uy, base["dual_uy"], grid.wafer_mask) < 1e-5
+        assert rel_rmse(s.tau_w, base["dual_tau"], grid.wafer_mask) < 1e-5
+        assert rel_rmse(s.h, base["dual_h"], rim_mask) < 1e-5
+        assert rel_rmse(s.c, base["dual_c"], rim_mask) < 1e-5
+        assert_mass_conserved(s)
+
+        # 2. Spin-dry H-only with thermal scaling
+        s2 = ContinuumFilmSolver(
+            grid, cfg, initial_thickness_m=50e-6, initial_freshness=1.0,
+            wafer_si=wafer, environment_si=env, machine_si=machine,
+        )
+        for _ in range(5):
+            s2.step(0.05, 100.0, fluid_warm, flow_rate_m3_s=0.0, track_chemistry=False, update_derived=True)
+        assert rel_rmse(s2.h, base["dry_h"], grid.wafer_mask) < 1e-5
+        assert rel_rmse(s2.t_film_k, base["dry_t"], grid.wafer_mask) < 1e-5
+        assert rel_rmse(s2.h, base["dry_h"], rim_mask) < 1e-5
+        assert_mass_conserved(s2)
+
+        # 3. Dry start with dispense
+        s3 = ContinuumFilmSolver(
+            grid, cfg, initial_thickness_m=0.0, initial_freshness=0.0,
+            wafer_si=wafer, environment_si=env, machine_si=machine,
+        )
+        for _ in range(5):
+            s3.step(0.05, 20.0, fluid, flow_rate_m3_s=3.0e-5, nozzle_pos_wafer_m=nozzle_main, track_chemistry=True, update_derived=True)
+        assert rel_rmse(s3.h, base["start_h"], grid.wafer_mask) < 1e-5
+        assert rel_rmse(s3.c, base["start_c"], grid.wafer_mask) < 1e-5
+        start_rim_wet = rim_mask & (base["start_h"] > 1e-12)
+        if np.any(start_rim_wet):
+            assert rel_rmse(s3.h, base["start_h"], start_rim_wet) < 1e-5
+        assert_mass_conserved(s3)
+
 
 
 

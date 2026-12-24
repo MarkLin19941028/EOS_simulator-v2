@@ -1,6 +1,18 @@
+pub mod film;
 pub mod topology;
 
+use numpy::{
+    PyArray2, PyArrayMethods, PyReadonlyArray2, PyReadwriteArray2, PyUntypedArray,
+    PyUntypedArrayMethods,
+};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+
+use crate::film::derived::compute_derived_fields as compute_derived_fields_rs;
+use crate::film::integrator::{advance_cfl_parallel_soa, advance_cfl_serial, ScratchBuffers};
+use crate::film::precompute::{MacroFaceCoeffs, StepParams};
+use crate::film::thermal::update_thermal_and_viscosity as update_thermal_and_viscosity_rs;
+use crate::topology::GridTopology;
 
 pub const ABI_VERSION: u32 = 1;
 pub const DEFAULT_MAX_THREADS: usize = 6;
@@ -35,9 +47,468 @@ pub fn build_thread_pool(num_threads: Option<usize>) -> Result<rayon::ThreadPool
         .map_err(|err| format!("failed to initialize rayon thread pool ({threads}): {err}"))
 }
 
+fn require_f64_2d<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    expected_shape: Option<[usize; 2]>,
+) -> PyResult<PyReadonlyArray2<'py, f64>> {
+    let arr: Bound<'py, PyArray2<f64>> = obj.downcast::<PyArray2<f64>>().map_err(|_| {
+        if let Ok(u) = obj.downcast::<PyUntypedArray>() {
+            PyValueError::new_err(format!("{name} must be a 2D float64 array, got {:?}", u.dtype()))
+        } else {
+            PyValueError::new_err(format!("{name} must be a 2D float64 numpy array"))
+        }
+    })?.clone();
+    let ro = arr
+        .try_readonly()
+        .map_err(|e| PyValueError::new_err(format!("{name} cannot be borrowed read-only: {e}")))?;
+    let shape = ro.shape();
+    if shape.len() != 2 || shape[0] != shape[1] {
+        return Err(PyValueError::new_err(format!(
+            "{name} must be a square 2D array, got shape {shape:?}"
+        )));
+    }
+    if let Some(exp) = expected_shape {
+        if shape != exp {
+            return Err(PyValueError::new_err(format!(
+                "{name} shape {shape:?} does not match expected shape {exp:?}"
+            )));
+        }
+    }
+    if !ro.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!("{name} must be C-contiguous")));
+    }
+    Ok(ro)
+}
+
+fn require_f64_2d_mut<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    expected_shape: [usize; 2],
+) -> PyResult<PyReadwriteArray2<'py, f64>> {
+    let arr: Bound<'py, PyArray2<f64>> = obj.downcast::<PyArray2<f64>>().map_err(|_| {
+        if let Ok(u) = obj.downcast::<PyUntypedArray>() {
+            PyValueError::new_err(format!("{name} must be a 2D float64 array, got {:?}", u.dtype()))
+        } else {
+            PyValueError::new_err(format!("{name} must be a 2D float64 numpy array"))
+        }
+    })?.clone();
+    let rw = arr.try_readwrite().map_err(|e| {
+        PyValueError::new_err(format!("{name} is not exclusively writeable: {e}"))
+    })?;
+    let shape = rw.shape();
+    if shape != expected_shape {
+        return Err(PyValueError::new_err(format!(
+            "{name} shape {shape:?} does not match expected shape {expected_shape:?}"
+        )));
+    }
+    if !rw.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!("{name} must be C-contiguous")));
+    }
+    Ok(rw)
+}
+
+fn require_bool_2d<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    expected_shape: Option<[usize; 2]>,
+) -> PyResult<PyReadonlyArray2<'py, bool>> {
+    let arr: Bound<'py, PyArray2<bool>> = obj.downcast::<PyArray2<bool>>().map_err(|_| {
+        if let Ok(u) = obj.downcast::<PyUntypedArray>() {
+            PyValueError::new_err(format!("{name} must be a 2D bool array, got {:?}", u.dtype()))
+        } else {
+            PyValueError::new_err(format!("{name} must be a 2D bool numpy array"))
+        }
+    })?.clone();
+    let ro = arr
+        .try_readonly()
+        .map_err(|e| PyValueError::new_err(format!("{name} cannot be borrowed read-only: {e}")))?;
+    let shape = ro.shape();
+    if shape.len() != 2 || shape[0] != shape[1] {
+        return Err(PyValueError::new_err(format!(
+            "{name} must be a square 2D array, got shape {shape:?}"
+        )));
+    }
+    if let Some(exp) = expected_shape {
+        if shape != exp {
+            return Err(PyValueError::new_err(format!(
+                "{name} shape {shape:?} does not match expected shape {exp:?}"
+            )));
+        }
+    }
+    if !ro.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!("{name} must be C-contiguous")));
+    }
+    Ok(ro)
+}
+
+#[pyclass]
+pub struct FilmKernel {
+    topo: GridTopology,
+    x_m: Vec<f64>,
+    y_m: Vec<f64>,
+    dx: f64,
+    coeffs: MacroFaceCoeffs,
+    bufs: ScratchBuffers,
+    pool: rayon::ThreadPool,
+}
+
+#[pymethods]
+impl FilmKernel {
+    #[new]
+    #[pyo3(signature = (x_m, y_m, wafer_mask, dx, num_threads = None))]
+    fn new(
+        x_m: &Bound<'_, PyAny>,
+        y_m: &Bound<'_, PyAny>,
+        wafer_mask: &Bound<'_, PyAny>,
+        dx: f64,
+        num_threads: Option<usize>,
+    ) -> PyResult<Self> {
+        let mask_ro = require_bool_2d(wafer_mask, "wafer_mask", None)?;
+        let n = mask_ro.shape()[0];
+        let expected = [n, n];
+        let x_ro = require_f64_2d(x_m, "x_m", Some(expected))?;
+        let y_ro = require_f64_2d(y_m, "y_m", Some(expected))?;
+        if !dx.is_finite() || dx <= 0.0 {
+            return Err(PyValueError::new_err(format!(
+                "dx must be finite and > 0, got {dx}"
+            )));
+        }
+
+        let mask_slice = mask_ro
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("wafer_mask must be C-contiguous"))?;
+        let x_vec = x_ro
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("x_m must be C-contiguous"))?
+            .to_vec();
+        let y_vec = y_ro
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("y_m must be C-contiguous"))?
+            .to_vec();
+
+        let topo = GridTopology::try_from_mask(n, mask_slice).map_err(PyValueError::new_err)?;
+        let coeffs = MacroFaceCoeffs::new(n);
+        let bufs = ScratchBuffers::new(n);
+        let pool = build_thread_pool(num_threads).map_err(PyValueError::new_err)?;
+
+        Ok(Self {
+            topo,
+            x_m: x_vec,
+            y_m: y_vec,
+            dx,
+            coeffs,
+            bufs,
+            pool,
+        })
+    }
+
+    #[getter]
+    fn n(&self) -> usize {
+        self.topo.n
+    }
+
+    #[getter]
+    fn rim_cell_count(&self) -> usize {
+        self.topo.rim_cells.len()
+    }
+
+    #[getter]
+    fn core_cell_count(&self) -> usize {
+        self.topo
+            .core_spans
+            .iter()
+            .map(|&(j0, j1)| j1.saturating_sub(j0))
+            .sum()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        h, c, mobility, dt_total, cfl_max, omega, g_eff, leveling_coeff,
+        eff_evap_m_s, tau_chem_s, active_flow, nozzle_x_m, nozzle_y_m,
+        sigma_m, jet_accel_scale, inlet_activity = 1.0, active_side_flow = 0.0,
+        side_nozzle_x_m = 0.0, side_nozzle_y_m = 0.0, side_jet_accel_scale = 0.0,
+        track_chemistry = true, mode = "auto"
+    ))]
+    fn advance_cfl(
+        &mut self,
+        py: Python<'_>,
+        h: &Bound<'_, PyAny>,
+        c: &Bound<'_, PyAny>,
+        mobility: &Bound<'_, PyAny>,
+        dt_total: f64,
+        cfl_max: f64,
+        omega: f64,
+        g_eff: f64,
+        leveling_coeff: f64,
+        eff_evap_m_s: f64,
+        tau_chem_s: f64,
+        active_flow: f64,
+        nozzle_x_m: f64,
+        nozzle_y_m: f64,
+        sigma_m: f64,
+        jet_accel_scale: f64,
+        inlet_activity: f64,
+        active_side_flow: f64,
+        side_nozzle_x_m: f64,
+        side_nozzle_y_m: f64,
+        side_jet_accel_scale: f64,
+        track_chemistry: bool,
+        mode: &str,
+    ) -> PyResult<(f64, f64, f64, i64)> {
+        let n = self.topo.n;
+        let expected = [n, n];
+        let mut h_rw = require_f64_2d_mut(h, "h", expected)?;
+        let mut c_rw = require_f64_2d_mut(c, "c", expected)?;
+        let mob_ro = require_f64_2d(mobility, "mobility", Some(expected))?;
+
+        let use_parallel = match mode {
+            "serial" => false,
+            "parallel_soa" => true,
+            "auto" => n > 80,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown mode {other:?}; expected 'auto', 'serial', or 'parallel_soa'"
+                )))
+            }
+        };
+
+        if !(dt_total > 1.0e-12) {
+            return Ok((0.0, 0.0, 0.0, 0));
+        }
+
+        let params = StepParams {
+            dx: self.dx,
+            dt_total,
+            cfl_max,
+            omega,
+            g_eff,
+            leveling_coeff,
+            eff_evap_m_s,
+            tau_chem_s,
+            active_flow,
+            nozzle_x_m,
+            nozzle_y_m,
+            sigma_m,
+            jet_accel_scale,
+            inlet_activity,
+            active_side_flow,
+            side_nozzle_x_m,
+            side_nozzle_y_m,
+            side_jet_accel_scale,
+        };
+
+        self.bufs.h_cur.copy_from_slice(
+            h_rw.as_slice()
+                .map_err(|_| PyValueError::new_err("h must be C-contiguous"))?,
+        );
+        if track_chemistry {
+            self.bufs.c_cur.copy_from_slice(
+                c_rw.as_slice()
+                    .map_err(|_| PyValueError::new_err("c must be C-contiguous"))?,
+            );
+        }
+        let mob_s = mob_ro
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("mobility must be C-contiguous"))?;
+
+        let topo = &self.topo;
+        let x_m = &self.x_m;
+        let y_m = &self.y_m;
+        let coeffs = &mut self.coeffs;
+        let bufs = &mut self.bufs;
+        let pool = &self.pool;
+
+        let res = py.allow_threads(|| {
+            if use_parallel {
+                pool.install(|| {
+                    if track_chemistry {
+                        advance_cfl_parallel_soa::<true>(
+                            topo, x_m, y_m, mob_s, coeffs, bufs, &params,
+                        )
+                    } else {
+                        advance_cfl_parallel_soa::<false>(
+                            topo, x_m, y_m, mob_s, coeffs, bufs, &params,
+                        )
+                    }
+                })
+            } else if track_chemistry {
+                advance_cfl_serial::<true>(topo, x_m, y_m, mob_s, coeffs, bufs, &params)
+            } else {
+                advance_cfl_serial::<false>(topo, x_m, y_m, mob_s, coeffs, bufs, &params)
+            }
+        });
+
+        h_rw.as_slice_mut()
+            .map_err(|_| PyValueError::new_err("h must be C-contiguous"))?
+            .copy_from_slice(&self.bufs.h_cur);
+        if track_chemistry {
+            c_rw.as_slice_mut()
+                .map_err(|_| PyValueError::new_err("c must be C-contiguous"))?
+                .copy_from_slice(&self.bufs.c_cur);
+        }
+        Ok(res)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+fn compute_derived_fields(
+    py: Python<'_>,
+    h: &Bound<'_, PyAny>,
+    ux: &Bound<'_, PyAny>,
+    uy: &Bound<'_, PyAny>,
+    tau_w: &Bound<'_, PyAny>,
+    mobility: &Bound<'_, PyAny>,
+    x_m: &Bound<'_, PyAny>,
+    y_m: &Bound<'_, PyAny>,
+    wafer_mask: &Bound<'_, PyAny>,
+    dx: f64,
+    rho: f64,
+    omega: f64,
+    g_eff: f64,
+    leveling_coeff: f64,
+) -> PyResult<()> {
+    let mask_ro = require_bool_2d(wafer_mask, "wafer_mask", None)?;
+    let n = mask_ro.shape()[0];
+    let expected = [n, n];
+    if !dx.is_finite() || dx <= 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "dx must be finite and > 0, got {dx}"
+        )));
+    }
+    let h_ro = require_f64_2d(h, "h", Some(expected))?;
+    let mut ux_rw = require_f64_2d_mut(ux, "ux", expected)?;
+    let mut uy_rw = require_f64_2d_mut(uy, "uy", expected)?;
+    let mut tau_rw = require_f64_2d_mut(tau_w, "tau_w", expected)?;
+    let mob_ro = require_f64_2d(mobility, "mobility", Some(expected))?;
+    let x_ro = require_f64_2d(x_m, "x_m", Some(expected))?;
+    let y_ro = require_f64_2d(y_m, "y_m", Some(expected))?;
+
+    let h_s = h_ro.as_slice().map_err(|_| PyValueError::new_err("h must be C-contiguous"))?;
+    let mob_s = mob_ro.as_slice().map_err(|_| PyValueError::new_err("mobility must be C-contiguous"))?;
+    let x_s = x_ro.as_slice().map_err(|_| PyValueError::new_err("x_m must be C-contiguous"))?;
+    let y_s = y_ro.as_slice().map_err(|_| PyValueError::new_err("y_m must be C-contiguous"))?;
+    let mask_s = mask_ro.as_slice().map_err(|_| PyValueError::new_err("wafer_mask must be C-contiguous"))?;
+    let ux_s = ux_rw.as_slice_mut().map_err(|_| PyValueError::new_err("ux must be C-contiguous"))?;
+    let uy_s = uy_rw.as_slice_mut().map_err(|_| PyValueError::new_err("uy must be C-contiguous"))?;
+    let tau_s = tau_rw.as_slice_mut().map_err(|_| PyValueError::new_err("tau_w must be C-contiguous"))?;
+
+    py.allow_threads(|| {
+        compute_derived_fields_rs(
+            h_s,
+            ux_s,
+            uy_s,
+            tau_s,
+            mob_s,
+            x_s,
+            y_s,
+            mask_s,
+            n,
+            dx,
+            rho,
+            omega,
+            g_eff,
+            leveling_coeff,
+        );
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (
+    h, t_film_k, mobility, x_m, y_m, wafer_mask, wafer_radius_m, dt_s, rho,
+    mu_base, b_mu, auto_temp_scaling, t_f, t_amb, cp, v_air, omega,
+    active_flow, nozzle_x_m, nozzle_y_m, initialized,
+    active_side_flow = 0.0, side_nozzle_x_m = 0.0, side_nozzle_y_m = 0.0
+))]
+fn update_thermal_and_viscosity(
+    py: Python<'_>,
+    h: &Bound<'_, PyAny>,
+    t_film_k: &Bound<'_, PyAny>,
+    mobility: &Bound<'_, PyAny>,
+    x_m: &Bound<'_, PyAny>,
+    y_m: &Bound<'_, PyAny>,
+    wafer_mask: &Bound<'_, PyAny>,
+    wafer_radius_m: f64,
+    dt_s: f64,
+    rho: f64,
+    mu_base: f64,
+    b_mu: f64,
+    auto_temp_scaling: bool,
+    t_f: f64,
+    t_amb: f64,
+    cp: f64,
+    v_air: f64,
+    omega: f64,
+    active_flow: f64,
+    nozzle_x_m: f64,
+    nozzle_y_m: f64,
+    initialized: bool,
+    active_side_flow: f64,
+    side_nozzle_x_m: f64,
+    side_nozzle_y_m: f64,
+) -> PyResult<()> {
+    let mask_ro = require_bool_2d(wafer_mask, "wafer_mask", None)?;
+    let n = mask_ro.shape()[0];
+    let expected = [n, n];
+    if !wafer_radius_m.is_finite() || wafer_radius_m <= 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "wafer_radius_m must be finite and > 0, got {wafer_radius_m}"
+        )));
+    }
+    let h_ro = require_f64_2d(h, "h", Some(expected))?;
+    let mut t_rw = require_f64_2d_mut(t_film_k, "t_film_k", expected)?;
+    let mut mob_rw = require_f64_2d_mut(mobility, "mobility", expected)?;
+    let x_ro = require_f64_2d(x_m, "x_m", Some(expected))?;
+    let y_ro = require_f64_2d(y_m, "y_m", Some(expected))?;
+
+    let h_s = h_ro.as_slice().map_err(|_| PyValueError::new_err("h must be C-contiguous"))?;
+    let x_s = x_ro.as_slice().map_err(|_| PyValueError::new_err("x_m must be C-contiguous"))?;
+    let y_s = y_ro.as_slice().map_err(|_| PyValueError::new_err("y_m must be C-contiguous"))?;
+    let mask_s = mask_ro.as_slice().map_err(|_| PyValueError::new_err("wafer_mask must be C-contiguous"))?;
+    let t_s = t_rw.as_slice_mut().map_err(|_| PyValueError::new_err("t_film_k must be C-contiguous"))?;
+    let mob_s = mob_rw.as_slice_mut().map_err(|_| PyValueError::new_err("mobility must be C-contiguous"))?;
+
+    py.allow_threads(|| {
+        update_thermal_and_viscosity_rs(
+            h_s,
+            t_s,
+            mob_s,
+            x_s,
+            y_s,
+            mask_s,
+            n,
+            wafer_radius_m,
+            dt_s,
+            rho,
+            mu_base,
+            b_mu,
+            auto_temp_scaling,
+            t_f,
+            t_amb,
+            cp,
+            v_air,
+            omega,
+            active_flow,
+            nozzle_x_m,
+            nozzle_y_m,
+            initialized,
+            active_side_flow,
+            side_nozzle_x_m,
+            side_nozzle_y_m,
+        );
+    });
+    Ok(())
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("ABI_VERSION", ABI_VERSION)?;
+    m.add_class::<FilmKernel>()?;
+    m.add_function(wrap_pyfunction!(compute_derived_fields, m)?)?;
+    m.add_function(wrap_pyfunction!(update_thermal_and_viscosity, m)?)?;
     Ok(())
 }
