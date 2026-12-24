@@ -72,20 +72,39 @@ def test_resolve_por_path_frozen_bundled_and_external_override(
     assert runtime.resolve_por_path() == external_por.resolve()
 
 
-def test_numba_cache_enabled_respects_file_presence_and_override(
+def test_configure_runtime_env_sets_mplconfigdir_without_numba_cache(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    existing_py = tmp_path / "kernel.py"
-    existing_py.write_text("pass\n", encoding="utf-8")
-    missing_py = tmp_path / "missing.py"
+    cache_root = tmp_path / "cache"
+    ext_dir = tmp_path / "ext"
+    ext_dir.mkdir()
 
-    monkeypatch.delenv("EOS_SIM_DISABLE_NUMBA_CACHE", raising=False)
-    assert runtime.numba_cache_enabled(str(existing_py)) is True
-    assert runtime.numba_cache_enabled(str(missing_py)) is False
+    monkeypatch.setenv("EOS_SIM_APP_DIR", str(ext_dir))
+    monkeypatch.setattr(launcher, "get_app_cache_dir", lambda: cache_root)
 
-    monkeypatch.setenv("EOS_SIM_DISABLE_NUMBA_CACHE", "1")
-    assert runtime.numba_cache_enabled(str(existing_py)) is False
+    env: dict[str, str] = {}
+    launcher.configure_runtime_env(env)
+
+    assert not hasattr(runtime, "numba_cache_enabled")
+    assert "NUMBA_CACHE_DIR" not in env
+    assert not (cache_root / "numba_cache").exists()
+    assert env["MPLCONFIGDIR"] == str(cache_root / "mplconfig")
+    assert (cache_root / "mplconfig").is_dir()
+
+
+def test_frozen_native_module_loads_abi_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from eos_sim._native_loader import EXPECTED_ABI_VERSION, load_native_module
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+
+    assert runtime.is_frozen() is True
+    native_mod = load_native_module()
+    assert getattr(native_mod, "ABI_VERSION", None) == EXPECTED_ABI_VERSION
 
 
 def test_configure_no_proxy_preserves_existing_corporate_entries() -> None:

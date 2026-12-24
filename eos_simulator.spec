@@ -15,16 +15,31 @@ if _BUILD_MODE not in {"onedir", "onefile"}:
 
 
 def _collect_package_sources(pkg_dir: Path, dest_root: str) -> list[tuple[str, str]]:
-    """Collect .py source files for Streamlit app loading and Numba cache locators without __pycache__."""
+    """Collect .py source files for Streamlit app loading without __pycache__."""
     collected: list[tuple[str, str]] = []
     for path in pkg_dir.rglob("*"):
         if not path.is_file():
             continue
-        if "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo", ".nbc", ".nbi"}:
+        if "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo", ".so", ".pyd", ".dll", ".dylib"}:
             continue
         rel_parent = path.relative_to(pkg_dir).parent
         dest_dir = dest_root if str(rel_parent) == "." else f"{dest_root}/{rel_parent.as_posix()}"
         collected.append((str(path), dest_dir))
+    return collected
+
+
+def _collect_native_binaries(pkg_dir: Path, dest_root: str) -> list[tuple[str, str]]:
+    """Collect compiled eos_sim._native extension binary (.so / .pyd)."""
+    collected = [
+        (str(path), dest_root)
+        for path in sorted(pkg_dir.iterdir())
+        if path.is_file() and path.name.startswith("_native") and path.suffix in {".so", ".pyd"}
+    ]
+    if not collected:
+        raise FileNotFoundError(
+            f"Could not find compiled eos_sim._native binary in {pkg_dir}. "
+            "Run 'maturin develop --release --manifest-path rust/eos_sim_native/Cargo.toml' first."
+        )
     return collected
 
 
@@ -37,8 +52,6 @@ hiddenimports: list[str] = [
 
 for pkg_name in (
     "streamlit",
-    "numba",
-    "llvmlite",
     "matplotlib",
     "plotly",
     "optuna",
@@ -54,6 +67,7 @@ for meta_pkg in ("streamlit", "optuna"):
 
 hiddenimports.extend(collect_submodules("eos_sim"))
 datas.extend(_collect_package_sources(_ROOT / "eos_sim", "eos_sim"))
+binaries.extend(_collect_native_binaries(_ROOT / "eos_sim", "eos_sim"))
 
 for por_name in ("POR.json", "POR.txt"):
     por_file = _ROOT / por_name
@@ -70,7 +84,8 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["pytest", "_pytest", "mypy"],
+    # pydeck is unused; pyarrow is required at runtime by Streamlit st.dataframe() in eos_sim/ui/app.py.
+    excludes=["pytest", "_pytest", "mypy", "pydeck"],
     noarchive=False,
     optimize=0,
 )

@@ -55,7 +55,7 @@ def _is_writable_dir(path: Path) -> bool:
 
 
 def get_app_cache_dir(app_name: str = "EOS_Simulator") -> Path:
-    """Return a writable per-user cache directory for Numba JIT and Matplotlib."""
+    """Return a writable per-user cache directory for Matplotlib."""
     if sys.platform == "win32":
         base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
     elif sys.platform == "darwin":
@@ -70,11 +70,3 @@ def get_app_cache_dir(app_name: str = "EOS_Simulator") -> Path:
     fallback = Path(tempfile.gettempdir()) / app_name
     fallback.mkdir(parents=True, exist_ok=True)
     return fallback
-
-
-def numba_cache_enabled(module_file: str) -> bool:
-    """Return True only when Numba can safely locate the module source file for disk caching."""
-    disable_flag = os.environ.get("EOS_SIM_DISABLE_NUMBA_CACHE", "").strip().lower()
-    if disable_flag in {"1", "true", "yes"}:
-        return False
-    return Path(module_file).is_file()

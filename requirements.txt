@@ -1,6 +1,5 @@
 # Core scientific & numerical computing
 numpy>=1.26.0
-numba>=0.60.0
 pandas>=2.0.0
 
 # Visualization, video & image export

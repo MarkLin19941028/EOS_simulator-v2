@@ -39,15 +39,12 @@ def configure_runtime_env(environ: MutableMapping[str, str] | None = None) -> No
     env.setdefault("EOS_SIM_APP_DIR", str(get_external_dir()))
 
     cache_root = get_app_cache_dir()
-    numba_cache = cache_root / "numba_cache"
     mpl_cache = cache_root / "mplconfig"
-    for folder in (numba_cache, mpl_cache):
-        try:
-            folder.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
+    try:
+        mpl_cache.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
 
-    env.setdefault("NUMBA_CACHE_DIR", str(numba_cache))
     env.setdefault("MPLCONFIGDIR", str(mpl_cache))
 
     bundle_dir_str = str(get_bundle_dir())

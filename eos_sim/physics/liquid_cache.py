@@ -296,7 +296,7 @@ def _compute_trajectory_process_worker(
     wafer: WaferGeometry | None = None,
     environment: EnvironmentProperties | None = None,
 ) -> LiquidTrajectory | None:
-    """ProcessPool worker executing ContinuumFilmSolver without Numba thread contention."""
+    """ProcessPool worker executing ContinuumFilmSolver in an isolated process."""
     cancel_ev = _FileCancelEvent(cancel_flag_path) if cancel_flag_path is not None else None
     last_write = 0.0
 
