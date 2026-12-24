@@ -372,7 +372,7 @@ impl FilmKernel {
         let use_parallel = match mode {
             "serial" => false,
             "parallel_soa" => true,
-            "auto" => n > 80,
+            "auto" => n >= 48,
             other => {
                 return Err(PyValueError::new_err(format!(
                     "unknown mode {other:?}; expected 'auto', 'serial', or 'parallel_soa'"
