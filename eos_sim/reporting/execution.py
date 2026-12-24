@@ -12,6 +12,7 @@ from typing import Any
 from eos_sim.core.config import SimConfig
 from eos_sim.core.kinematics import build_kinematics_timeline
 from eos_sim.core.models import EnvironmentProperties, MachineConfig, Recipe
+from eos_sim.physics.film_solver import ExecutionMode
 from eos_sim.physics.runner import (
     CoupledPhysicsModule,
     FilmKeyframe,
@@ -65,6 +66,7 @@ class SimulationRunSpec:
     record_keyframes: bool = True
     track_chemistry: bool = True
     progress_file_path: str | Path | None = None
+    execution_mode: ExecutionMode = "auto"
 
 
 def _coupled_video_target(
@@ -163,4 +165,5 @@ def execute_simulation(spec: SimulationRunSpec) -> SimulationResult:
             record_keyframes=spec.record_keyframes,
             track_chemistry=effective_track_chemistry,
             environment=spec.environment,
+            execution_mode=spec.execution_mode,
         )

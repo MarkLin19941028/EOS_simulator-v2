@@ -340,3 +340,137 @@ def test_cli_run_batch_and_calibrate_end_to_end(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0
     assert "calibrate" in proc.stdout and "batch" in proc.stdout
+
+
+def test_batch_export_empty_recipes_returns_empty_report(tmp_path: Path) -> None:
+    report = run_batch_export(
+        [],
+        tmp_path / "empty_out",
+        options=BatchExportOptions(max_workers=4),
+    )
+    assert report.outcomes == ()
+    assert report.succeeded_count == 0
+    assert report.failed_count == 0
+    assert report.cancelled_count == 0
+    assert report.cancelled is False
+    assert report.por_recipe_name is None
+
+
+def test_batch_export_fewer_tasks_than_workers_threadpool_serial_and_main_thread_plots(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import eos_sim.reporting.batch as batch_mod
+
+    def _forbid_process_pool(*args: object, **kwargs: object) -> object:
+        raise AssertionError("ProcessPoolExecutor must not be used in run_batch_export")
+
+    monkeypatch.setattr(batch_mod, "ProcessPoolExecutor", _forbid_process_pool, raising=False)
+
+    plot_threads: list[int] = []
+    orig_render = batch_mod.render_film_summary_png
+
+    def _spy_render(*args: object, **kwargs: object) -> Path:
+        plot_threads.append(threading.get_ident())
+        return orig_render(*args, **kwargs)
+
+    monkeypatch.setattr(batch_mod, "render_film_summary_png", _spy_render)
+
+    cfg = SimConfig(grid_resolution=32, output_fps=5.0, keyframe_fps=5.0)
+    opts = BatchExportOptions(
+        include_film=True,
+        include_etching=False,
+        include_video=False,
+        generate_por_comparison=True,
+        por_recipe_name="Rec_A",
+        max_workers=4,
+        dt_macro_s=0.2,
+    )
+    recipes = [_sample_recipe("Rec_A", rpm=400.0), _sample_recipe("Rec_B", rpm=700.0)]
+    threads_before = threading.active_count()
+    report = run_batch_export(
+        recipes,
+        tmp_path / "fewer_out",
+        machine_config=MachineConfig.eos(),
+        sim_config=cfg,
+        options=opts,
+    )
+
+    assert report.succeeded_count == 2
+    assert report.failed_count == 0
+    main_tid = threading.main_thread().ident
+    assert plot_threads and all(tid == main_tid for tid in plot_threads)
+    assert threading.active_count() <= threads_before
+
+
+def test_batch_export_exception_isolation_no_thread_leak(tmp_path: Path) -> None:
+    import threading
+
+    bad_path = tmp_path / "missing_recipe.json"
+    recipes = [
+        BatchRecipeInput(name="Good_Rec", recipe=_sample_recipe("Good_Rec", rpm=450.0)),
+        BatchRecipeInput(name="Missing_Rec", recipe_path=bad_path),
+    ]
+    cfg = SimConfig(grid_resolution=32, output_fps=5.0, keyframe_fps=5.0)
+    opts = BatchExportOptions(
+        include_film=True,
+        generate_por_comparison=False,
+        max_workers=2,
+        dt_macro_s=0.2,
+    )
+
+    threads_before = threading.active_count()
+    report = run_batch_export(
+        recipes,
+        tmp_path / "err_out",
+        machine_config=MachineConfig.eos(),
+        sim_config=cfg,
+        options=opts,
+    )
+    assert report.succeeded_count == 1
+    assert report.failed_count == 1
+    by_name = {o.recipe_name: o for o in report.outcomes}
+    assert by_name["Good_Rec"].status == "COMPLETED"
+    assert by_name["Missing_Rec"].status == "FAILED"
+    assert by_name["Missing_Rec"].error is not None
+    assert threading.active_count() <= threads_before
+
+
+def test_batch_export_uses_eos_sim_threads_when_max_workers_none(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import eos_sim.reporting.batch as batch_mod
+
+    observed_workers: list[int] = []
+    orig_pool = batch_mod.ThreadPoolExecutor
+
+    class _SpyPool(orig_pool):  # type: ignore[misc]
+        def __init__(self, max_workers: int | None = None, **kwargs: object) -> None:
+            if max_workers is not None:
+                observed_workers.append(max_workers)
+            super().__init__(max_workers=max_workers, **kwargs)
+
+    monkeypatch.setattr(batch_mod, "ThreadPoolExecutor", _SpyPool)
+    monkeypatch.setenv("EOS_SIM_THREADS", "3")
+
+    recipes = [_sample_recipe(f"Rec_{i}", rpm=400.0 + i * 50.0) for i in range(4)]
+    cfg = SimConfig(grid_resolution=32, output_fps=5.0, keyframe_fps=5.0)
+    opts = BatchExportOptions(
+        include_film=True,
+        generate_por_comparison=False,
+        max_workers=None,
+        dt_macro_s=0.2,
+    )
+    report = run_batch_export(
+        recipes,
+        tmp_path / "env_threads_out",
+        machine_config=MachineConfig.eos(),
+        sim_config=cfg,
+        options=opts,
+    )
+    assert report.succeeded_count == 4
+    assert observed_workers == [3]
+
+

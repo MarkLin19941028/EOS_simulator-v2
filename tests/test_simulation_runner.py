@@ -408,3 +408,74 @@ class TestDualNozzleRunner:
         assert all(kf.side_nozzle_pos_wafer_mm is not None for kf in dual_kfs)
         assert all(kf.side_nozzle_pos_chamber_mm is not None for kf in dual_kfs)
 
+
+def test_resolve_eos_sim_threads_invalid_env_logs_warning_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from eos_sim.physics.film_solver import resolve_eos_sim_threads
+
+    monkeypatch.setenv("EOS_SIM_THREADS", "3")
+    assert resolve_eos_sim_threads() == 3
+
+    for bad_val in ("", "abc", "0", "-4"):
+        caplog.clear()
+        monkeypatch.setenv("EOS_SIM_THREADS", bad_val)
+        with caplog.at_level(logging.WARNING):
+            resolved = resolve_eos_sim_threads()
+        assert 4 <= resolved <= 6
+        assert any(rec.levelno == logging.WARNING for rec in caplog.records), (
+            f"Expected warning log for EOS_SIM_THREADS={bad_val!r}"
+        )
+
+
+def test_run_simulation_threadpool_serial_mode_matches_single_thread() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    recipe = Recipe(
+        name="threadpool_serial_test",
+        spin_dir="ccw",
+        processes=[
+            Process(
+                arm_id=1,
+                flow_rate_ml_min=1000.0,
+                total_duration_s=0.4,
+                spin_params=SpinParams(mode="Simple", rpm=500.0),
+                steps=[Step(pos=-30.0, speed=40.0), Step(pos=10.0, speed=40.0)],
+                fluid=FluidProperties.diw(),
+            )
+        ],
+    )
+    machine = MachineConfig.eos()
+    cfg = SimConfig(grid_resolution=32, output_fps=10.0, keyframe_fps=5.0)
+
+    ref = run_simulation(
+        recipe,
+        machine,
+        cfg,
+        dt_macro_s=0.1,
+        record_keyframes=False,
+        execution_mode="serial",
+    )
+
+    def _run_one(_idx: int) -> np.ndarray:
+        res = run_simulation(
+            recipe,
+            machine,
+            cfg,
+            dt_macro_s=0.1,
+            record_keyframes=False,
+            execution_mode="serial",
+        )
+        return np.nan_to_num(res.radial_film_thickness_um.mean, nan=0.0)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_run_one, range(4)))
+
+    ref_arr = np.nan_to_num(ref.radial_film_thickness_um.mean, nan=0.0)
+    for arr in results:
+        np.testing.assert_allclose(arr, ref_arr, rtol=1e-12, atol=1e-14)
+
+

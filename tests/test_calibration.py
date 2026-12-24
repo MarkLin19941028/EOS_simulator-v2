@@ -2555,3 +2555,161 @@ def test_extract_target_radial_profile_re_bins_when_edge_exclusion_overridden() 
         prof_zero_ee, _ = _extract_target_radial_profile(sim_res, cfg, target, edge_exclusion_mm=0.0)
         assert prof_default.r_centers_mm[-1] <= wafer_r - 3.0 + 1e-6
         assert prof_zero_ee.r_centers_mm[-1] > wafer_r - 3.0 + 1e-6
+
+
+def test_calibration_and_sensitivity_use_threadpool_serial_no_thread_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import concurrent.futures
+    import threading
+    import eos_sim.calibration.engine as cal_engine
+    from eos_sim.physics.runner import build_coupled_module
+
+    def _forbid_process_pool(*args: object, **kwargs: object) -> object:
+        raise AssertionError("ProcessPoolExecutor must not be used in calibration engine")
+
+    monkeypatch.setattr(cal_engine, "ProcessPoolExecutor", _forbid_process_pool, raising=False)
+    monkeypatch.setattr(
+        concurrent.futures, "ProcessPoolExecutor", _forbid_process_pool
+    )
+
+    main_tid = threading.main_thread().ident
+    worker_modes: list[str] = []
+    orig_run_sim = cal_engine.run_simulation
+
+    def _spy_run_simulation(*args: object, **kwargs: object) -> object:
+        if threading.get_ident() != main_tid:
+            worker_modes.append(str(kwargs.get("execution_mode", "MISSING")))
+        return orig_run_sim(*args, **kwargs)
+
+    monkeypatch.setattr(cal_engine, "run_simulation", _spy_run_simulation)
+
+    recipe = _make_calibration_recipe("tp_cal_rec", rpm=500.0)
+    base_cfg = SimConfig(grid_resolution=32, etching_tau_s=0.05, etching_impingement_bonus=2.5)
+    sim = orig_run_sim(
+        recipe,
+        MachineConfig.eos(),
+        base_cfg,
+        modules=[build_coupled_module("etching", record_keyframes=False)],
+        dt_macro_s=0.1,
+        record_keyframes=False,
+    )
+    prof = sim.module_outputs["etching"].radial_etch_amount
+    entry = CalibrationDatasetEntry(
+        name="tp_entry",
+        recipe=recipe,
+        exp_radius_mm=prof.r_centers_mm,
+        exp_values=np.nan_to_num(prof.mean, nan=0.0),
+    )
+    params = [
+        TuningParameterSpec("etching_tau_s", low=0.02, high=0.15),
+        TuningParameterSpec("etching_impingement_bonus", low=1.0, high=6.0),
+    ]
+
+    threads_before = threading.active_count()
+    oat = run_sensitivity_analysis(
+        [entry],
+        base_cfg,
+        target="etching",
+        parameters=params,
+        normalization="mean",
+        edge_exclusion_mm=3.0,
+        n_workers=2,
+        calibration_grid_resolution=32,
+        dt_macro_s=0.1,
+    )
+    assert len(oat.items) == 2
+
+    res = run_calibration(
+        [entry],
+        base_cfg,
+        target="etching",
+        parameters=params,
+        normalization="mean",
+        edge_exclusion_mm=3.0,
+        n_trials=4,
+        n_workers=2,
+        calibration_grid_resolution=32,
+        dt_macro_s=0.1,
+        seed=42,
+    )
+    assert res.n_trials_completed == 4
+    assert worker_modes and all(m == "serial" for m in worker_modes)
+    assert threading.active_count() <= threads_before
+
+
+def test_calibration_uses_eos_sim_threads_and_isolates_trial_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import eos_sim.calibration.engine as cal_engine
+    from eos_sim.physics.runner import build_coupled_module
+
+    observed_workers: list[int] = []
+    orig_pool = cal_engine.ThreadPoolExecutor
+
+    class _SpyPool(orig_pool):  # type: ignore[misc]
+        def __init__(self, max_workers: int | None = None, **kwargs: object) -> None:
+            if max_workers is not None:
+                observed_workers.append(max_workers)
+            super().__init__(max_workers=max_workers, **kwargs)
+
+    monkeypatch.setattr(cal_engine, "ThreadPoolExecutor", _SpyPool)
+    monkeypatch.setenv("EOS_SIM_THREADS", "3")
+
+    recipe = _make_calibration_recipe("tp_cal_err_rec", rpm=500.0)
+    base_cfg = SimConfig(grid_resolution=32, etching_tau_s=0.05, etching_impingement_bonus=2.5)
+    sim = cal_engine.run_simulation(
+        recipe,
+        MachineConfig.eos(),
+        base_cfg,
+        modules=[build_coupled_module("etching", record_keyframes=False)],
+        dt_macro_s=0.1,
+        record_keyframes=False,
+    )
+    prof = sim.module_outputs["etching"].radial_etch_amount
+    entry = CalibrationDatasetEntry(
+        name="tp_entry",
+        recipe=recipe,
+        exp_radius_mm=prof.r_centers_mm,
+        exp_values=np.nan_to_num(prof.mean, nan=0.0),
+    )
+    params = [
+        TuningParameterSpec("etching_tau_s", low=0.02, high=0.15),
+        TuningParameterSpec("etching_impingement_bonus", low=1.0, high=6.0),
+    ]
+
+    orig_eval = cal_engine._evaluate_dataset_worker
+    call_count = 0
+    call_lock = threading.Lock()
+
+    def _flaky_eval(*args: object, **kwargs: object) -> object:
+        nonlocal call_count
+        with call_lock:
+            call_count += 1
+            idx = call_count
+        if idx == 2:
+            raise RuntimeError("injected trial failure")
+        return orig_eval(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cal_engine, "_evaluate_dataset_worker", _flaky_eval)
+
+    threads_before = threading.active_count()
+    res = run_calibration(
+        [entry],
+        base_cfg,
+        target="etching",
+        parameters=params,
+        normalization="mean",
+        edge_exclusion_mm=3.0,
+        n_trials=4,
+        n_workers=None,
+        calibration_grid_resolution=32,
+        dt_macro_s=0.1,
+        seed=42,
+    )
+    assert observed_workers == [3]
+    assert res.n_trials_completed == 3
+    assert threading.active_count() <= threads_before
+
+

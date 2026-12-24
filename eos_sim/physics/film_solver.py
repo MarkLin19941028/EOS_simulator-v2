@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import math
-from typing import Any
+import os
+from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -43,6 +45,31 @@ _DEFAULT_CRIT_DEWETTING_M = um_to_m(
 )
 _DEFAULT_EDGE_EXCLUSION_MM = float(WaferGeometry().edge_exclusion_mm)
 _DEFAULT_EOS_SI = MachineConfig.eos().to_si()
+_LOGGER = logging.getLogger(__name__)
+ExecutionMode = Literal["auto", "serial", "parallel_soa"]
+_VALID_EXECUTION_MODES: tuple[str, ...] = ("auto", "serial", "parallel_soa")
+
+
+def resolve_eos_sim_threads(default_min: int = 4, default_max: int = 6) -> int:
+    """Resolve effective worker/thread count from ``EOS_SIM_THREADS`` with safe P-core fallback."""
+    cpu_n = os.cpu_count() or default_min
+    fallback = max(default_min, min(default_max, cpu_n))
+    raw = os.environ.get("EOS_SIM_THREADS")
+    if raw is None:
+        return fallback
+    stripped = raw.strip()
+    try:
+        parsed = int(stripped)
+        if parsed > 0:
+            return parsed
+    except ValueError:
+        pass
+    _LOGGER.warning(
+        "Invalid EOS_SIM_THREADS=%r; falling back to default thread count %d",
+        raw,
+        fallback,
+    )
+    return fallback
 _DEFAULT_IMPINGEMENT_BASE_M = _DEFAULT_EOS_SI.impingement_radius_m()
 _DEFAULT_NOZZLE_RADIUS_M = _DEFAULT_EOS_SI.nozzle_radius_m
 _DEFAULT_DIW_RHO_KG_M3 = 998.0
@@ -227,17 +254,23 @@ class ContinuumFilmSolver:
         wafer_si: WaferGeometrySI | None = None,
         environment_si: EnvironmentPropertiesSI | None = None,
         machine_si: MachineConfigSI | None = None,
+        execution_mode: ExecutionMode = "auto",
     ) -> None:
         if initial_thickness_m < 0.0:
             raise ValueError(f"initial_thickness_m must be >= 0, got {initial_thickness_m}")
         if not (0.0 <= initial_freshness <= 1.0):
             raise ValueError(f"initial_freshness must be in [0, 1], got {initial_freshness}")
+        if execution_mode not in _VALID_EXECUTION_MODES:
+            raise ValueError(
+                f"execution_mode must be one of {_VALID_EXECUTION_MODES}, got {execution_mode!r}"
+            )
 
         self.grid = grid
         self.cfg_si = sim_config_si
         self.wafer_si = wafer_si
         self.environment_si = environment_si
         self.machine_si = machine_si
+        self._execution_mode: ExecutionMode = execution_mode
         self._last_fluid_si: FluidPropertiesSI | None = None
         n = grid.resolution
 
@@ -433,7 +466,7 @@ class ContinuumFilmSolver:
             sny,
             side_jet_accel_scale,
             track_chemistry,
-            "auto",
+            self._execution_mode,
         )
         self.injected_volume_m3 += inj_vol
         self.spun_off_volume_m3 += spun_vol

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
+import logging
 import math
 import threading
 from typing import Callable, Sequence
@@ -51,6 +52,7 @@ from eos_sim.core.models import (
     WaferGeometry,
 )
 from eos_sim.core.units import m_to_mm
+from eos_sim.physics.film_solver import ExecutionMode, resolve_eos_sim_threads
 from eos_sim.physics.liquid_cache import (
     LIQUID_CONFIG_FIELDS,
     LiquidTrajectory,
@@ -88,6 +90,7 @@ _PURE_SCALE_PARAMS_BY_TARGET: dict[CalibrationTarget, frozenset[str]] = {
     "pre": frozenset(),
     "charging": frozenset({"charging_efficiency"}),
 }
+_LOGGER = logging.getLogger(__name__)
 
 UPSTREAM_THIN_FILM_PARAMETERS: tuple[str, ...] = (
     "nozzle_impact_radius_mm",
@@ -325,6 +328,7 @@ def _run_target_radial_profile(
     wafer: WaferGeometry | None = None,
     environment: EnvironmentProperties | None = None,
     edge_exclusion_mm: float | None = None,
+    execution_mode: ExecutionMode = "auto",
 ) -> tuple[RadialProfile, float]:
     if cached_trajectory is not None:
         sim_res = replay_coupled_modules(
@@ -354,6 +358,7 @@ def _run_target_radial_profile(
         dt_macro_s=dt_macro_s,
         initial_film_thickness_um=initial_film_thickness_um,
         record_keyframes=False,
+        execution_mode=execution_mode,
     )
     return _extract_target_radial_profile(
         sim_res, sim_config, target, edge_exclusion_mm=edge_exclusion_mm
@@ -459,15 +464,6 @@ def _weighted_mean_nrmse(evals: Sequence[EntryCalibrationEvaluation]) -> float:
     return float(sum(e.weight * e.nrmse for e in evals) / total_w)
 
 
-_WORKER_CACHED_TRAJECTORIES: dict[str, LiquidTrajectory] | None = None
-
-
-def _init_worker_liquid_cache(trajs: dict[str, LiquidTrajectory] | None) -> None:
-    """Initialize per-process cached liquid trajectories once at worker startup."""
-    global _WORKER_CACHED_TRAJECTORIES
-    _WORKER_CACHED_TRAJECTORIES = trajs
-
-
 def _filter_cached_trajectories(
     entries: Sequence[CalibrationDatasetEntry],
     cached_trajs: dict[str, LiquidTrajectory] | None,
@@ -512,11 +508,10 @@ def _evaluate_dataset_worker(
     spatial_weighting: SpatialWeightingMode = DEFAULT_SPATIAL_WEIGHTING_MODE,
     cached_trajectories: dict[str, LiquidTrajectory] | None = None,
     bin_count_weighting: bool = False,
+    execution_mode: ExecutionMode = "auto",
 ) -> tuple[float, list[EntryCalibrationEvaluation], float | None]:
-    """Top-level picklable worker evaluating a parameter set across DOE entries."""
-    eff_cached = (
-        cached_trajectories if cached_trajectories is not None else _WORKER_CACHED_TRAJECTORIES
-    )
+    """Top-level worker evaluating a parameter set across DOE entries."""
+    eff_cached = cached_trajectories
     profiles: list[tuple[CalibrationDatasetEntry, RadialProfile, float]] = []
     for entry in entries:
         machine = entry.machine_config if entry.machine_config is not None else default_machine
@@ -544,6 +539,7 @@ def _evaluate_dataset_worker(
             wafer=entry.wafer,
             environment=entry.environment,
             edge_exclusion_mm=edge_exclusion_mm,
+            execution_mode=execution_mode,
         )
         profiles.append((entry, profile, wafer_radius_mm))
 
@@ -649,7 +645,7 @@ def run_sensitivity_analysis(
     edge_exclusion_mm: float | None = None,
     default_machine: MachineConfig | None = None,
     default_environment: EnvironmentProperties | None = None,
-    n_workers: int = 1,
+    n_workers: int | None = None,
     calibration_grid_resolution: int | None = None,
     dt_macro_s: float | None = None,
     initial_film_thickness_um: float = 0.0,
@@ -658,8 +654,9 @@ def run_sensitivity_analysis(
     cancel_event: threading.Event | None = None,
 ) -> SensitivityReport:
     """Perform One-at-a-Time (OAT) parameter sensitivity screening on training entries."""
-    if n_workers < 1:
-        raise ValueError(f"n_workers must be >= 1, got {n_workers}")
+    effective_workers = resolve_eos_sim_threads() if n_workers is None else n_workers
+    if effective_workers < 1:
+        raise ValueError(f"n_workers must be >= 1, got {effective_workers}")
     if spatial_weighting not in VALID_SPATIAL_WEIGHTING_MODES:
         raise ValueError(f"Unsupported spatial weighting mode: {spatial_weighting!r}")
     train_entries = _apply_default_environment(
@@ -729,7 +726,7 @@ def run_sensitivity_analysis(
             ]
         ] = []
 
-        if n_workers == 1:
+        if effective_workers == 1:
             for _, _, _, cfg_lo, cfg_hi in probe_jobs:
                 if cancel_event is not None and cancel_event.is_set():
                     break
@@ -769,10 +766,8 @@ def run_sensitivity_analysis(
                 initial_film_thickness_um=initial_film_thickness_um,
                 dt_macro_s=dt_macro_s,
             )
-            with ProcessPoolExecutor(
-                max_workers=n_workers,
-                initializer=_init_worker_liquid_cache,
-                initargs=(train_cached_trajs,),
+            with ThreadPoolExecutor(
+                max_workers=max(1, min(effective_workers, len(probe_jobs) * 2)),
             ) as pool:
                 futures = []
                 for _, _, _, cfg_lo, cfg_hi in probe_jobs:
@@ -790,10 +785,11 @@ def run_sensitivity_analysis(
                                 ctx.edge_exclusion_mm,
                                 dt_macro_s,
                                 initial_film_thickness_um,
-                                None,
-                                spatial_weighting,
-                                None,
-                                use_bin_count_weights,
+                                fixed_scale_factor=None,
+                                spatial_weighting=spatial_weighting,
+                                cached_trajectories=train_cached_trajs,
+                                bin_count_weighting=use_bin_count_weights,
+                                execution_mode="serial",
                             ),
                             pool.submit(
                                 _evaluate_dataset_worker,
@@ -805,10 +801,11 @@ def run_sensitivity_analysis(
                                 ctx.edge_exclusion_mm,
                                 dt_macro_s,
                                 initial_film_thickness_um,
-                                None,
-                                spatial_weighting,
-                                None,
-                                use_bin_count_weights,
+                                fixed_scale_factor=None,
+                                spatial_weighting=spatial_weighting,
+                                cached_trajectories=train_cached_trajs,
+                                bin_count_weighting=use_bin_count_weights,
+                                execution_mode="serial",
                             ),
                         )
                     )
@@ -965,19 +962,24 @@ def _run_optuna_stage(
             if cancel_event is not None and cancel_event.is_set():
                 break
             trial, merged, trial_cfg = _ask_trial_config()
-            loss, _, _ = _evaluate_dataset_worker(
-                train_entries,
-                trial_cfg,
-                ctx.machine,
-                target,
-                normalization,
-                ctx.edge_exclusion_mm,
-                dt_macro_s,
-                initial_film_thickness_um,
-                spatial_weighting=spatial_weighting,
-                cached_trajectories=cached_trajs,
-                bin_count_weighting=bin_count_weighting,
-            )
+            try:
+                loss, _, _ = _evaluate_dataset_worker(
+                    train_entries,
+                    trial_cfg,
+                    ctx.machine,
+                    target,
+                    normalization,
+                    ctx.edge_exclusion_mm,
+                    dt_macro_s,
+                    initial_film_thickness_um,
+                    spatial_weighting=spatial_weighting,
+                    cached_trajectories=cached_trajs,
+                    bin_count_weighting=bin_count_weighting,
+                )
+            except Exception as exc:
+                _LOGGER.warning("Calibration trial %d failed: %s", trial.number, exc)
+                study.tell(trial, state=optuna.trial.TrialState.FAIL)
+                continue
             _record_trial(trial, merged, loss)
     else:
         in_flight: dict[
@@ -986,7 +988,7 @@ def _run_optuna_stage(
         ] = {}
         submitted = 0
 
-        def _submit_next(pool: ProcessPoolExecutor) -> None:
+        def _submit_next(pool: ThreadPoolExecutor) -> None:
             nonlocal submitted
             trial, merged, trial_cfg = _ask_trial_config()
             fut = pool.submit(
@@ -999,10 +1001,11 @@ def _run_optuna_stage(
                 ctx.edge_exclusion_mm,
                 dt_macro_s,
                 initial_film_thickness_um,
-                None,
-                spatial_weighting,
-                None,
-                bin_count_weighting,
+                fixed_scale_factor=None,
+                spatial_weighting=spatial_weighting,
+                cached_trajectories=train_cached_trajs,
+                bin_count_weighting=bin_count_weighting,
+                execution_mode="serial",
             )
             in_flight[fut] = (trial, merged)
             submitted += 1
@@ -1016,10 +1019,8 @@ def _run_optuna_stage(
             initial_film_thickness_um=initial_film_thickness_um,
             dt_macro_s=dt_macro_s,
         )
-        with ProcessPoolExecutor(
-            max_workers=n_workers,
-            initializer=_init_worker_liquid_cache,
-            initargs=(train_cached_trajs,),
+        with ThreadPoolExecutor(
+            max_workers=max(1, min(n_workers, n_trials)),
         ) as pool:
             while submitted < n_trials and len(in_flight) < n_workers:
                 if cancel_event is not None and cancel_event.is_set():
@@ -1035,8 +1036,13 @@ def _run_optuna_stage(
                 done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
                 for fut in done:
                     trial, merged = in_flight.pop(fut)
-                    loss, _, _ = fut.result()
-                    _record_trial(trial, merged, loss)
+                    try:
+                        loss, _, _ = fut.result()
+                    except Exception as exc:
+                        _LOGGER.warning("Calibration trial %d failed: %s", trial.number, exc)
+                        study.tell(trial, state=optuna.trial.TrialState.FAIL)
+                    else:
+                        _record_trial(trial, merged, loss)
                     if submitted < n_trials and not (
                         cancel_event is not None and cancel_event.is_set()
                     ):
@@ -1231,7 +1237,7 @@ def _run_multi_fidelity_verification(
             dt_macro_s=dt_macro_s,
             initial_film_thickness_um=initial_film_thickness_um,
             n_trials=verify_local_refinement_trials,
-            n_workers=n_workers,
+            n_workers=effective_workers,
             seed=seed + 997,
             cached_trajs=fine_cached_trajs,
             bin_count_weighting=False,
@@ -1308,7 +1314,7 @@ def run_calibration(
     default_machine: MachineConfig | None = None,
     default_environment: EnvironmentProperties | None = None,
     n_trials: int = 20,
-    n_workers: int = 1,
+    n_workers: int | None = None,
     calibration_grid_resolution: int | None = None,
     dt_macro_s: float | None = None,
     initial_film_thickness_um: float = 0.0,
@@ -1324,10 +1330,11 @@ def run_calibration(
     cancel_event: threading.Event | None = None,
 ) -> CalibrationResult:
     """Run multi-recipe DOE parameter calibration with Optuna (auto log-scale & multi-worker)."""
+    effective_workers = resolve_eos_sim_threads() if n_workers is None else n_workers
     if n_trials < 1:
         raise ValueError(f"n_trials must be >= 1, got {n_trials}")
-    if n_workers < 1:
-        raise ValueError(f"n_workers must be >= 1, got {n_workers}")
+    if effective_workers < 1:
+        raise ValueError(f"n_workers must be >= 1, got {effective_workers}")
     if spatial_weighting not in VALID_SPATIAL_WEIGHTING_MODES:
         raise ValueError(f"Unsupported spatial weighting mode: {spatial_weighting!r}")
     if verify_top_k < 0:
@@ -1424,7 +1431,7 @@ def run_calibration(
                 dt_macro_s=dt_macro_s,
                 initial_film_thickness_um=initial_film_thickness_um,
                 n_trials=s1_trials,
-                n_workers=n_workers,
+                n_workers=effective_workers,
                 seed=seed,
                 cached_trajs=None,
                 bin_count_weighting=search_bin_count_weighting,
@@ -1466,7 +1473,7 @@ def run_calibration(
                 dt_macro_s=dt_macro_s,
                 initial_film_thickness_um=initial_film_thickness_um,
                 n_trials=s2_trials,
-                n_workers=n_workers,
+                n_workers=effective_workers,
                 seed=seed + 1,
                 cached_trajs=cached_trajs,
                 bin_count_weighting=search_bin_count_weighting,
@@ -1495,7 +1502,7 @@ def run_calibration(
                 dt_macro_s=dt_macro_s,
                 initial_film_thickness_um=initial_film_thickness_um,
                 n_trials=n_trials,
-                n_workers=n_workers,
+                n_workers=effective_workers,
                 seed=seed,
                 cached_trajs=cached_trajs,
                 bin_count_weighting=search_bin_count_weighting,
@@ -1559,7 +1566,7 @@ def run_calibration(
                 verify_top_k=verify_top_k,
                 drift_warning_threshold=drift_warning_threshold,
                 verify_local_refinement_trials=verify_local_refinement_trials,
-                n_workers=n_workers,
+                n_workers=effective_workers,
                 seed=seed,
                 fine_cached_trajs=fine_cached_trajs,
                 coarse_cached_trajs=cached_trajs,
@@ -1752,7 +1759,7 @@ def run_calibration(
         baseline_validation_evaluations=tuple(baseline_val_evals),
         trial_history=sorted_history,
         n_trials_completed=len(trial_history),
-        n_workers=n_workers,
+        n_workers=effective_workers,
         global_scale_factor=best_k_star,
         spatial_weighting=spatial_weighting,
         boundary_warnings=boundary_warnings,

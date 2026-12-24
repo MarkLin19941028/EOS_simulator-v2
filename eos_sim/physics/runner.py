@@ -31,6 +31,7 @@ from eos_sim.core.models import (
 from eos_sim.core.units import m3_to_ml, m_to_mm, m_to_um, um_to_m
 from eos_sim.physics.film_solver import (
     ContinuumFilmSolver,
+    ExecutionMode,
     FilmSolverState,
     resolve_edge_exclusion_mm,
     resolve_nozzle_footprint_m,
@@ -377,6 +378,7 @@ def run_simulation(
     frame_callback: Callable[[FilmKeyframe], None] | None = None,
     record_keyframes: bool = True,
     track_chemistry: bool = True,
+    execution_mode: ExecutionMode = "auto",
 ) -> SimulationResult:
     """Execute a full headless 2D continuum thin-film simulation for a Recipe."""
     base_machine = machine_config if machine_config is not None else MachineConfig.eos()
@@ -411,6 +413,7 @@ def run_simulation(
         wafer_si=wafer_si,
         environment_si=env_si,
         machine_si=machine_si,
+        execution_mode=execution_mode,
     )
 
     fluid_cache = FluidSICache()

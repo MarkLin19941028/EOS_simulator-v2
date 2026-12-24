@@ -1,8 +1,8 @@
-"""Multi-core ProcessPool batch export engine and cancellable background job manager."""
+"""Multi-core ThreadPool batch export engine and cancellable background job manager."""
 
 from __future__ import annotations
 
-from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -15,6 +15,7 @@ from eos_sim.core.config import SimConfig
 from eos_sim.core.jobs import JobLauncher, ThreadJobRecord, ThreadJobStore
 from eos_sim.core.models import EnvironmentProperties, MachineConfig, Recipe
 from eos_sim.core.recipe_io import load_recipe_bundle
+from eos_sim.physics.film_solver import ExecutionMode, resolve_eos_sim_threads
 from eos_sim.physics.runner import SimulationResult
 from eos_sim.reporting.comparison import (
     PORComparisonReport,
@@ -83,7 +84,7 @@ class BatchExportOptions:
     include_video: bool = False
     por_recipe_name: str | None = None
     generate_por_comparison: bool = True
-    max_workers: int = 2
+    max_workers: int | None = None
     video_frame_size: tuple[int, int] = (480, 480)
     video_vmax_um: float = 100.0
     dt_macro_s: float | None = None
@@ -93,7 +94,7 @@ class BatchExportOptions:
     environment: EnvironmentProperties | None = None
 
     def __post_init__(self) -> None:
-        if self.max_workers < 1:
+        if self.max_workers is not None and self.max_workers < 1:
             raise ValueError(f"max_workers must be >= 1, got {self.max_workers}")
 
 
@@ -172,24 +173,99 @@ def load_recipe_bundle_from_path(
     return bundle.recipe, bundle.machine_config, bundle.sim_config
 
 
-def simulate_and_export_recipe(
+def _resolve_batch_item(
+    item: BatchRecipeInput,
+    machine_override: MachineConfig | None,
+    sim_config_override: SimConfig | None,
+) -> tuple[Recipe, MachineConfig, SimConfig]:
+    if item.recipe is not None:
+        recipe = item.recipe
+        machine = item.machine_config or machine_override or MachineConfig.eos()
+        sim_cfg = item.sim_config or sim_config_override or SimConfig()
+    else:
+        assert item.recipe_path is not None
+        loaded_recipe, loaded_machine, loaded_cfg = load_recipe_bundle_from_path(
+            item.recipe_path
+        )
+        recipe = loaded_recipe
+        machine = item.machine_config or machine_override or loaded_machine
+        sim_cfg = item.sim_config or sim_config_override or loaded_cfg
+
+    if recipe.name != item.name:
+        recipe = replace(recipe, name=item.name)
+    return recipe, machine, sim_cfg
+
+
+def _export_batch_artifacts(
     recipe: Recipe,
     machine_config: MachineConfig,
-    sim_config: SimConfig,
+    effective_cfg: SimConfig,
+    sim_result: SimulationResult,
     recipe_output_dir: Path,
     options: BatchExportOptions,
-    *,
-    environment: EnvironmentProperties | None = None,
-) -> tuple[SimulationResult, dict[str, Path]]:
-    """Simulate a single recipe and export all selected CSV, PNG, and streaming MP4 artifacts."""
+    output_files: dict[str, Path] | None = None,
+) -> dict[str, Path]:
+    """Export CSVs and Matplotlib PNGs on the main thread."""
+    files = dict(output_files) if output_files is not None else {}
     recipe_output_dir.mkdir(parents=True, exist_ok=True)
-    effective_cfg = (
-        replace(sim_config, grid_resolution=options.grid_resolution_override)
-        if options.grid_resolution_override is not None
-        else sim_config
-    )
-    output_files: dict[str, Path] = {}
-    enabled_modules = tuple(
+
+    if options.include_film:
+        files["film_radial_csv"] = export_radial_profile_csv(
+            recipe_output_dir / "film_radial.csv", sim_result
+        )
+        files["film_timeseries_csv"] = export_time_series_csv(
+            recipe_output_dir / "film_timeseries.csv", sim_result
+        )
+        files["film_summary_png"] = render_film_summary_png(
+            recipe_output_dir / "film_summary.png", sim_result
+        )
+
+    if options.include_etching:
+        files["etching_radial_csv"] = export_etching_radial_csv(
+            recipe_output_dir / "etching_radial.csv", sim_result
+        )
+        files["etching_summary_png"] = render_etching_summary_png(
+            recipe_output_dir / "etching_summary.png", sim_result
+        )
+
+    if options.include_pre:
+        files["pre_radial_csv"] = export_pre_radial_csv(
+            recipe_output_dir / "pre_radial.csv", sim_result
+        )
+        files["pre_defect_map_csv"] = export_defect_map_csv(
+            recipe_output_dir / "pre_defect_map.csv", sim_result
+        )
+        files["pre_summary_png"] = render_pre_summary_png(
+            recipe_output_dir / "pre_summary.png", sim_result
+        )
+
+    if options.include_charging:
+        files["charging_radial_csv"] = export_charging_radial_csv(
+            recipe_output_dir / "charging_radial.csv", sim_result
+        )
+        files["charging_summary_png"] = render_charging_summary_png(
+            recipe_output_dir / "charging_summary.png", sim_result
+        )
+
+    if options.include_moving_pattern:
+        files["moving_pattern_csv"] = export_moving_pattern_csv(
+            recipe_output_dir / "moving_pattern.csv", recipe, machine_config, effective_cfg
+        )
+        files["moving_pattern_png"] = render_moving_pattern_png(
+            recipe_output_dir / "moving_pattern.png", recipe, machine_config, effective_cfg
+        )
+
+    return files
+
+
+def _effective_sim_config(sim_config: SimConfig, options: BatchExportOptions) -> SimConfig:
+    if options.grid_resolution_override is not None:
+        return replace(sim_config, grid_resolution=options.grid_resolution_override)
+    return sim_config
+
+
+def _enabled_modules_from_options(options: BatchExportOptions) -> tuple[str, ...]:
+    return tuple(
         mod_key
         for enabled, mod_key in (
             (options.include_etching, "etching"),
@@ -198,6 +274,23 @@ def simulate_and_export_recipe(
         )
         if enabled
     )
+
+
+def simulate_and_export_recipe(
+    recipe: Recipe,
+    machine_config: MachineConfig,
+    sim_config: SimConfig,
+    recipe_output_dir: Path,
+    options: BatchExportOptions,
+    *,
+    environment: EnvironmentProperties | None = None,
+    execution_mode: ExecutionMode = "auto",
+) -> tuple[SimulationResult, dict[str, Path]]:
+    """Simulate a single recipe and export all selected CSV, PNG, and streaming MP4 artifacts."""
+    recipe_output_dir.mkdir(parents=True, exist_ok=True)
+    effective_cfg = _effective_sim_config(sim_config, options)
+    output_files: dict[str, Path] = {}
+    enabled_modules = _enabled_modules_from_options(options)
 
     film_mp4: Path | None = None
     if options.include_video and options.include_film:
@@ -230,56 +323,51 @@ def simulate_and_export_recipe(
             initial_freshness=options.initial_freshness,
             record_keyframes=False,
             environment=environment if environment is not None else options.environment,
+            execution_mode=execution_mode,
         )
     )
 
-    if options.include_film:
-        output_files["film_radial_csv"] = export_radial_profile_csv(
-            recipe_output_dir / "film_radial.csv", sim_result
-        )
-        output_files["film_timeseries_csv"] = export_time_series_csv(
-            recipe_output_dir / "film_timeseries.csv", sim_result
-        )
-        output_files["film_summary_png"] = render_film_summary_png(
-            recipe_output_dir / "film_summary.png", sim_result
-        )
+    files = _export_batch_artifacts(
+        recipe,
+        machine_config,
+        effective_cfg,
+        sim_result,
+        recipe_output_dir,
+        options,
+        output_files=output_files,
+    )
+    return sim_result, files
 
-    if options.include_etching:
-        output_files["etching_radial_csv"] = export_etching_radial_csv(
-            recipe_output_dir / "etching_radial.csv", sim_result
-        )
-        output_files["etching_summary_png"] = render_etching_summary_png(
-            recipe_output_dir / "etching_summary.png", sim_result
-        )
 
-    if options.include_pre:
-        output_files["pre_radial_csv"] = export_pre_radial_csv(
-            recipe_output_dir / "pre_radial.csv", sim_result
+def _simulate_batch_recipe_only(
+    item: BatchRecipeInput,
+    machine_override: MachineConfig | None,
+    sim_config_override: SimConfig | None,
+    options: BatchExportOptions,
+    execution_mode: ExecutionMode = "serial",
+) -> tuple[Recipe, MachineConfig, SimConfig, SimulationResult]:
+    """Thread-safe pure physics simulation worker without Matplotlib or OpenCV calls."""
+    recipe, machine, sim_cfg = _resolve_batch_item(
+        item, machine_override, sim_config_override
+    )
+    effective_cfg = _effective_sim_config(sim_cfg, options)
+    enabled_modules = _enabled_modules_from_options(options)
+    sim_result = execute_simulation(
+        SimulationRunSpec(
+            recipe=recipe,
+            machine_config=machine,
+            sim_config=effective_cfg,
+            enabled_modules=enabled_modules,
+            video=VideoOutputSpec(),
+            dt_macro_s=options.dt_macro_s,
+            initial_film_thickness_um=options.initial_film_thickness_um,
+            initial_freshness=options.initial_freshness,
+            record_keyframes=False,
+            environment=item.environment if item.environment is not None else options.environment,
+            execution_mode=execution_mode,
         )
-        output_files["pre_defect_map_csv"] = export_defect_map_csv(
-            recipe_output_dir / "pre_defect_map.csv", sim_result
-        )
-        output_files["pre_summary_png"] = render_pre_summary_png(
-            recipe_output_dir / "pre_summary.png", sim_result
-        )
-
-    if options.include_charging:
-        output_files["charging_radial_csv"] = export_charging_radial_csv(
-            recipe_output_dir / "charging_radial.csv", sim_result
-        )
-        output_files["charging_summary_png"] = render_charging_summary_png(
-            recipe_output_dir / "charging_summary.png", sim_result
-        )
-
-    if options.include_moving_pattern:
-        output_files["moving_pattern_csv"] = export_moving_pattern_csv(
-            recipe_output_dir / "moving_pattern.csv", recipe, machine_config, effective_cfg
-        )
-        output_files["moving_pattern_png"] = render_moving_pattern_png(
-            recipe_output_dir / "moving_pattern.png", recipe, machine_config, effective_cfg
-        )
-
-    return sim_result, output_files
+    )
+    return recipe, machine, effective_cfg, sim_result
 
 
 def _run_batch_recipe_worker(
@@ -289,25 +377,12 @@ def _run_batch_recipe_worker(
     sim_config_override: SimConfig | None,
     options: BatchExportOptions,
 ) -> tuple[BatchRecipeOutcome, SimulationResult | None]:
-    """Top-level picklable worker executing and isolating one batch recipe."""
+    """Sequential helper executing simulation and export for one batch recipe."""
     t0 = time.monotonic()
     try:
-        if item.recipe is not None:
-            recipe = item.recipe
-            machine = item.machine_config or machine_override or MachineConfig.eos()
-            sim_cfg = item.sim_config or sim_config_override or SimConfig()
-        else:
-            assert item.recipe_path is not None
-            loaded_recipe, loaded_machine, loaded_cfg = load_recipe_bundle_from_path(
-                item.recipe_path
-            )
-            recipe = loaded_recipe
-            machine = item.machine_config or machine_override or loaded_machine
-            sim_cfg = item.sim_config or sim_config_override or loaded_cfg
-
-        if recipe.name != item.name:
-            recipe = replace(recipe, name=item.name)
-
+        recipe, machine, sim_cfg = _resolve_batch_item(
+            item, machine_override, sim_config_override
+        )
         sim_result, files = simulate_and_export_recipe(
             recipe=recipe,
             machine_config=machine,
@@ -361,7 +436,7 @@ def _normalize_batch_inputs(
     recipes: Sequence[BatchRecipeInput | Recipe | Path | str],
 ) -> list[tuple[BatchRecipeInput, str]]:
     if not recipes:
-        raise ValueError("Batch export requires at least one recipe")
+        return []
 
     normalized: list[tuple[BatchRecipeInput, str]] = []
     used_names: set[str] = set()
@@ -456,6 +531,18 @@ def run_batch_export(
 
     normalized = _normalize_batch_inputs(recipes)
     total = len(normalized)
+    if total == 0:
+        return BatchExportReport(
+            output_dir=out_root,
+            options=opts,
+            outcomes=(),
+            por_recipe_name=None,
+            comparison_reports={},
+            comparison_files={},
+            cancelled=False,
+            total_duration_s=time.monotonic() - t_start,
+        )
+
     outcomes_by_idx: dict[int, BatchRecipeOutcome] = {}
     results_by_idx: dict[int, SimulationResult] = {}
     completed_count = 0
@@ -472,7 +559,11 @@ def run_batch_export(
         if outcome_callback is not None:
             outcome_callback(completed_count, total, outcome)
 
-    if opts.max_workers == 1:
+    effective_max_workers = (
+        opts.max_workers if opts.max_workers is not None else resolve_eos_sim_threads()
+    )
+
+    if effective_max_workers == 1 or opts.include_video:
         for idx, (item, slug) in enumerate(normalized):
             if cancel_event is not None and cancel_event.is_set():
                 was_cancelled = True
@@ -488,10 +579,12 @@ def run_batch_export(
             )
             _emit_completion(idx, outcome, sim_res)
     else:
-        with ProcessPoolExecutor(max_workers=opts.max_workers) as pool:
+        pool_workers = max(1, min(effective_max_workers, total))
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
             pending_idx = 0
             in_flight: dict[
-                Future[tuple[BatchRecipeOutcome, SimulationResult | None]], int
+                Future[tuple[Recipe, MachineConfig, SimConfig, SimulationResult]],
+                tuple[int, float],
             ] = {}
 
             def _submit_next() -> bool:
@@ -502,19 +595,19 @@ def run_batch_export(
                     return False
                 idx_now = pending_idx
                 pending_idx += 1
-                item, slug = normalized[idx_now]
+                item, _ = normalized[idx_now]
                 fut = pool.submit(
-                    _run_batch_recipe_worker,
+                    _simulate_batch_recipe_only,
                     item,
-                    out_root / slug,
                     machine_config,
                     sim_config,
                     opts,
+                    "serial",
                 )
-                in_flight[fut] = idx_now
+                in_flight[fut] = (idx_now, time.monotonic())
                 return True
 
-            while len(in_flight) < opts.max_workers and _submit_next():
+            while len(in_flight) < pool_workers and _submit_next():
                 pass
 
             while in_flight:
@@ -522,7 +615,7 @@ def run_batch_export(
                     was_cancelled = True
                     for fut in list(in_flight.keys()):
                         if fut.cancel():
-                            idx_c = in_flight.pop(fut)
+                            idx_c, _ = in_flight.pop(fut)
                             outcomes_by_idx[idx_c] = _cancelled_outcome(
                                 normalized[idx_c][0].name, "Cancelled before execution"
                             )
@@ -531,15 +624,31 @@ def run_batch_export(
 
                 done, _ = wait(in_flight.keys(), timeout=0.1, return_when=FIRST_COMPLETED)
                 for fut in done:
-                    idx_done = in_flight.pop(fut)
-                    item_done = normalized[idx_done][0]
+                    idx_done, t0_item = in_flight.pop(fut)
+                    item_done, slug_done = normalized[idx_done]
+                    recipe_dir = out_root / slug_done
                     try:
-                        outcome, sim_res = fut.result()
+                        recipe_done, machine_done, cfg_done, sim_res = fut.result()
+                        files = _export_batch_artifacts(
+                            recipe_done,
+                            machine_done,
+                            cfg_done,
+                            sim_res,
+                            recipe_dir,
+                            opts,
+                        )
+                        outcome = BatchRecipeOutcome(
+                            recipe_name=item_done.name,
+                            status="COMPLETED",
+                            duration_s=time.monotonic() - t0_item,
+                            output_dir=recipe_dir,
+                            output_files=files,
+                        )
                     except Exception as exc:
                         outcome = BatchRecipeOutcome(
                             recipe_name=item_done.name,
                             status="FAILED",
-                            duration_s=0.0,
+                            duration_s=time.monotonic() - t0_item,
                             output_dir=None,
                             output_files={},
                             error=f"{type(exc).__name__}: {exc}",
@@ -582,7 +691,7 @@ def run_batch_export(
 
 
 class BatchJobManager:
-    """Thread-backed async batch job manager allowing run_batch_export to spawn ProcessPool."""
+    """Thread-backed async batch job manager allowing run_batch_export to spawn ThreadPool."""
 
     def __init__(self, *, launcher: JobLauncher | None = None) -> None:
         self._store: ThreadJobStore[_BatchJobMeta, BatchExportReport] = ThreadJobStore(
