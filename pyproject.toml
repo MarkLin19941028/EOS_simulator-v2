@@ -27,6 +27,7 @@ ui = [
 dev = [
     "pytest>=8.0",
     "mypy>=1.10",
+    "maturin>=1.7,<2.0",
 ]
 
 [project.scripts]

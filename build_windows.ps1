@@ -17,15 +17,25 @@ if (-not $cargoExe) {
     exit 1
 }
 
-& python -m maturin --version *> $null
-if ($LASTEXITCODE -ne 0) {
+function Test-PythonModule {
+    param([scriptblock]$CheckCommand)
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $CheckCommand *> $null
+        return ($LASTEXITCODE -eq 0)
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+}
+
+if (-not (Test-PythonModule { python -m maturin --version })) {
     Write-Host "maturin is not installed in the current Python environment." -ForegroundColor Red
-    Write-Host "Run: pip install `"maturin>=1.7,<2.0`"" -ForegroundColor Yellow
+    Write-Host 'Run: pip install "maturin>=1.7,<2.0"' -ForegroundColor Yellow
     exit 1
 }
 
-& python -m PyInstaller --version *> $null
-if ($LASTEXITCODE -ne 0) {
+if (-not (Test-PythonModule { python -m PyInstaller --version })) {
     Write-Host "PyInstaller is not installed in the current Python environment." -ForegroundColor Red
     Write-Host "Run: pip install pyinstaller" -ForegroundColor Yellow
     exit 1
@@ -59,4 +69,4 @@ if ($OneFile) {
     Write-Host "Output folder    : $PSScriptRoot\dist\EOS_Simulator\"
     Write-Host "Output executable: $PSScriptRoot\dist\EOS_Simulator\EOS_Simulator.exe"
 }
-Write-Host "Tip: Place a custom POR.txt next to EOS_Simulator.exe to override the bundled default recipe without rebuilding."
+Write-Host "Tip: Place a custom POR.json (or POR.txt) next to EOS_Simulator.exe to override the bundled default recipe without rebuilding."
